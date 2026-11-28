@@ -1,0 +1,91 @@
+package com.formation.eda.order.infrastructure.persistence;
+
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.Id;
+import jakarta.persistence.Table;
+
+import java.math.BigDecimal;
+import java.time.Instant;
+
+/**
+ * Etat d'une commande, en base.
+ *
+ * <p><b>Volontairement maigre, et jetable.</b> La phase 8 remplace cet etat par l'histoire de
+ * l'agregat (P8-T1 : table {@code order_events}, P8-T2 : agregat reconstruit par
+ * {@code apply()}). Modeliser ici une commande complete serait du travail a jeter.
+ *
+ * <p>WHY elle existe quand meme : sans etat en base, il n'y a pas de dual-write. C'est cet
+ * {@code INSERT} et celui de l'outbox qui doivent tenir dans une seule transaction, et c'est
+ * tout l'objet de la phase 5.
+ *
+ * <p>WHY pas de Lombok ici alors que CLAUDE.md §4 le tolere sur les entites : six champs et un
+ * constructeur, l'annotation couterait plus a lire qu'elle n'economise. Les records
+ * d'evenements, eux, ne peuvent de toute facon pas en avoir.
+ *
+ * <p>WHY {@code orderId} en cle primaire {@code text} et non un identifiant genere par la
+ * base : l'identite est decidee AVANT l'ecriture, parce qu'elle est aussi la cle de partition
+ * Kafka. Un identifiant attribue par la base obligerait a publier sans cle — donc a perdre
+ * l'ordre — ou a attendre l'insert.
+ */
+@Entity
+@Table(name = "orders")
+public class OrderEntity {
+
+    @Id
+    @Column(name = "order_id")
+    private String orderId;
+
+    @Column(name = "customer_id", nullable = false)
+    private String customerId;
+
+    @Column(nullable = false)
+    private String status;
+
+    @Column(name = "total_amount", nullable = false)
+    private BigDecimal totalAmount;
+
+    @Column(nullable = false, length = 3)
+    private String currency;
+
+    @Column(name = "created_at", nullable = false)
+    private Instant createdAt;
+
+    /** Requis par JPA. */
+    protected OrderEntity() {
+    }
+
+    public OrderEntity(String orderId, String customerId, String status,
+                       BigDecimal totalAmount, String currency, Instant createdAt) {
+        this.orderId = orderId;
+        this.customerId = customerId;
+        this.status = status;
+        this.totalAmount = totalAmount;
+        this.currency = currency;
+        this.createdAt = createdAt;
+    }
+
+    public String getOrderId() {
+        return orderId;
+    }
+
+    public String getCustomerId() {
+        return customerId;
+    }
+
+    public String getStatus() {
+        return status;
+    }
+
+    public BigDecimal getTotalAmount() {
+        return totalAmount;
+    }
+
+    public String getCurrency() {
+        return currency;
+    }
+
+    public Instant getCreatedAt() {
+        return createdAt;
+    }
+}
