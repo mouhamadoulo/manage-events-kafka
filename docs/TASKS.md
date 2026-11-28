@@ -306,6 +306,14 @@ Objectif : résoudre le dual-write problem — base et Kafka ne peuvent pas part
 
 - [ ] **P5-T1** **Démontrer le problème** : commit base + crash avant `send()` → événement perdu. Reproductible par test.
 - [ ] **P5-T2** Table `outbox` (`id`, `aggregate_id`, `event_type`, `payload`, `headers`, `created_at`, `published_at`).
+      *Écart acté le 2026-11-28* : la colonne `headers` est remplacée par des colonnes
+      explicites — `event_id`, `correlation_id`, `partition_key`, `topic`. Un blob de headers
+      sérialisés n'est ni interrogeable ni vérifiable, et les trois headers de contrat sont
+      connus et stables (`EventHeaders`). S'ajoutent `aggregate_sequence` (la garantie d'ordre :
+      `id` est attribué à l'`INSERT`, pas au `COMMIT`, donc il ne la donne pas), `attempts` /
+      `last_error` / `quarantined_at` (une ligne impossible à publier arrêterait sinon toute
+      l'outbox sans trace), et une table `outbox_progress` qui porte la borne de contiguïté —
+      elle ne peut pas vivre dans `outbox`, que la purge vide.
 - [ ] **P5-T3** Écriture état + outbox dans **une seule** transaction JPA.
 - [ ] **P5-T4** Publisher par polling (`@Scheduled` + `FOR UPDATE SKIP LOCKED`), au moins une fois.
 - [ ] **P5-T5** Purge des lignes publiées + métrique d'âge de la plus vieille ligne non publiée.
