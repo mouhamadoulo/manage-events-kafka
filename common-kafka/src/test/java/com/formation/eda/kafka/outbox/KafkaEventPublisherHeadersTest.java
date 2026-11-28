@@ -1,4 +1,4 @@
-package com.formation.eda.order.infrastructure.kafka;
+package com.formation.eda.kafka.outbox;
 
 import com.formation.eda.events.EventHeaders;
 import org.junit.jupiter.api.DisplayName;

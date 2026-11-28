@@ -1,4 +1,4 @@
-package com.formation.eda.order.application;
+package com.formation.eda.kafka.outbox;
 
 /**
  * La publication a echoue et le producteur l'a dit.

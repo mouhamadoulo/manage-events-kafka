@@ -1,5 +1,7 @@
 package com.formation.eda.order.application;
 
+import com.formation.eda.kafka.outbox.EventPublisher;
+
 import com.formation.eda.events.Topics;
 import com.formation.eda.events.order.OrderLine;
 import com.formation.eda.events.order.OrderPlaced;

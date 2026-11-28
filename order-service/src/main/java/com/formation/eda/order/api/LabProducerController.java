@@ -1,5 +1,7 @@
 package com.formation.eda.order.api;
 
+import com.formation.eda.kafka.outbox.EventPublisher;
+
 import com.formation.eda.events.EventHeaders;
 import com.formation.eda.events.Topics;
 import com.formation.eda.events.order.OrderLine;

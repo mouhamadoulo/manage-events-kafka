@@ -1,6 +1,8 @@
 package com.formation.eda.order.api;
 
-import com.formation.eda.order.application.EventPublicationFailedException;
+import com.formation.eda.kafka.outbox.EventPublisher;
+
+import com.formation.eda.kafka.outbox.EventPublicationFailedException;
 import com.formation.eda.order.application.PlaceOrderService;
 import com.formation.eda.order.application.PlaceOrderService.PlacedOrder;
 import jakarta.validation.Valid;

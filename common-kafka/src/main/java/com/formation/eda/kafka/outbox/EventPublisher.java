@@ -1,4 +1,4 @@
-package com.formation.eda.order.application;
+package com.formation.eda.kafka.outbox;
 
 import com.formation.eda.events.DomainEvent;
 
