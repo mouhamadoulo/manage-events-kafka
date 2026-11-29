@@ -1,29 +1,39 @@
 package com.formation.eda.kafka.outbox;
 
+import com.formation.eda.events.EventTypeRegistry;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.kafka.core.DefaultKafkaProducerFactory;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.core.ProducerFactory;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import tools.jackson.databind.ObjectMapper;
+
+import jakarta.annotation.PreDestroy;
+import java.util.HashMap;
+import java.util.Map;
 
 /**
  * L'outbox transactionnel, pour les services qui ecrivent un etat en base.
  *
  * <p>WHY une configuration importee et non un scan de composants : ces classes vivent dans
- * {@code common-kafka}, donc hors du scan des services. C'est la meme decision que pour la
- * mecanique de fiabilite de la phase 4, et pour la meme raison — ce qui vient de
- * {@code common-kafka} s'active par une ligne qu'on peut lire. Le deplacement de
- * {@code KafkaEventPublisher} l'a d'ailleurs demontre a nos frais : un {@code @Component} y est
- * invisible, et le contexte echoue au demarrage.
- *
- * <p>Elle importe {@link PublicationConfiguration} : l'outbox n'a de sens que si quelqu'un sait
- * publier.
+ * {@code common-kafka}, donc hors du scan des services. Le deplacement de
+ * {@code KafkaEventPublisher} l'a demontre a nos frais — un {@code @Component} y est invisible
+ * et le contexte echoue au demarrage. C'est la meme decision que pour la mecanique de
+ * fiabilite de la phase 4.
  *
  * <p>Le service doit fournir une {@link JdbcClient} — donc avoir une base — et poser
  * {@code @EnableScheduling} s'il veut que le publisher tourne. Activer l'ordonnancement est une
  * decision du service, pas de cette bibliotheque.
  */
 @Configuration(proxyBeanMethods = false)
+@EnableConfigurationProperties(OutboxProperties.class)
 @Import(PublicationConfiguration.class)
 public class OutboxConfiguration {
 
@@ -35,5 +45,126 @@ public class OutboxConfiguration {
     @Bean
     OutboxWriter outboxWriter(OutboxRepository outboxRepository, ObjectMapper objectMapper) {
         return new OutboxWriter(outboxRepository, objectMapper);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(EventTypeRegistry.class)
+    EventTypeRegistry eventTypeRegistry() {
+        return EventTypeRegistry.standard();
+    }
+
+    @Bean
+    OutboxRowPublisher outboxRowPublisher(OutboxRepository outboxRepository,
+                                          EventPublisher eventPublisher,
+                                          EventTypeRegistry eventTypeRegistry,
+                                          ObjectMapper objectMapper) {
+        return new TransactionalOutboxRowPublisher(
+                outboxRepository, eventPublisher, eventTypeRegistry, objectMapper);
+    }
+
+    @Bean
+    OutboxPublisher outboxPublisher(OutboxRepository outboxRepository,
+                                    OutboxRowPublisher outboxRowPublisher,
+                                    OutboxProperties properties) {
+        return new OutboxPublisher(outboxRepository, outboxRowPublisher, properties.batchSize());
+    }
+
+    /**
+     * Declenche la boucle de publication.
+     *
+     * <p>WHY {@code scheduler = "outboxScheduler"} au lieu de laisser Boot choisir : le
+     * {@code taskScheduler} de Boot n'est cree que s'il n'existe AUCUN autre bean
+     * {@code TaskScheduler}. Or {@code ConsumerReliabilityConfiguration} de la phase 4 declare
+     * deja {@code retryPauseScheduler}. Aujourd'hui aucun service n'importe les deux, donc ca
+     * marcherait par chance — mais des la phase 6, un service qui importe la fiabilite ET
+     * l'outbox ferait tourner le polling sur le thread de reprise des partitions, ou un envoi
+     * bloque retarderait les {@code resume}. La garantie d'ordre ne doit pas dependre d'un
+     * defaut.
+     *
+     * <p>WHY cette methode est ici et non sur {@code OutboxPublisher} : l'ordonnancement est une
+     * decision de cablage, pas une propriete du publisher. {@code OutboxPublisherTest} appelle
+     * donc {@code publishPending()} directement, sans contexte Spring.
+     */
+    @Bean
+    OutboxPollingTrigger outboxPollingTrigger(OutboxPublisher outboxPublisher) {
+        return new OutboxPollingTrigger(outboxPublisher);
+    }
+
+    /** Un seul thread : l'ordre des sequences est donc l'ordre de publication. */
+    @Bean
+    ThreadPoolTaskScheduler outboxScheduler() {
+        ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
+        scheduler.setPoolSize(1);
+        scheduler.setThreadNamePrefix("outbox-");
+        scheduler.setWaitForTasksToCompleteOnShutdown(true);
+        scheduler.setAwaitTerminationSeconds(10);
+        return scheduler;
+    }
+
+    /**
+     * Le producteur du publisher, aux horloges COURTES.
+     *
+     * <p>WHY un producteur a part : la transaction de publication reste ouverte pendant l'envoi.
+     * Avec les horloges d'{@code order-service} ({@code delivery.timeout.ms: 120000},
+     * {@code max.block.ms} au defaut de 60 s), une seule ligne en echec tiendrait une connexion
+     * Hikari et un verrou de ligne pendant DEUX MINUTES, toutes les 500 ms. Ici, un echec coute
+     * au pire quelques secondes et laisse la ligne pour le tour suivant.
+     *
+     * <p>WHY la fabrique n'est pas un bean : {@link DefaultKafkaProducerFactory} EST un
+     * {@code ProducerFactory}, et le bean de Boot est
+     * {@code @ConditionalOnMissingBean(ProducerFactory.class)}. En declarer un ici supprimerait
+     * celui de Boot — piege rencontre en phase 4 avec {@code KafkaTemplate}. Elle est donc
+     * gardee en champ et fermee par {@link #closeOutboxProducerFactory()} : construite dans une
+     * methode, elle echapperait sinon au cycle de vie du conteneur et ses threads
+     * {@code producer-N} survivraient a la fermeture du contexte.
+     */
+    @Bean
+    KafkaTemplate<String, Object> outboxKafkaTemplate(ProducerFactory<?, ?> producerFactory) {
+        Map<String, Object> configs = new HashMap<>(producerFactory.getConfigurationProperties());
+        // Temps d'attente quand le buffer est plein ou que les metadonnees manquent. Defaut 60 s.
+        configs.put(ProducerConfig.MAX_BLOCK_MS_CONFIG, 2_000);
+        // Budget d'UNE tentative reseau. Defaut 30 s.
+        configs.put(ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG, 3_000);
+        // Budget TOTAL, reessais compris. Defaut 120 s. C'est lui qui bornait la transaction.
+        configs.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, 5_000);
+        this.outboxProducerFactory = new DefaultKafkaProducerFactory<>(configs);
+        return new KafkaTemplate<>(typed(this.outboxProducerFactory));
+    }
+
+    private DefaultKafkaProducerFactory<?, ?> outboxProducerFactory;
+
+    @PreDestroy
+    void closeOutboxProducerFactory() {
+        if (outboxProducerFactory != null) {
+            outboxProducerFactory.destroy();
+            outboxProducerFactory = null;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static ProducerFactory<String, Object> typed(ProducerFactory<?, ?> factory) {
+        return (ProducerFactory<String, Object>) factory;
+    }
+
+    /**
+     * Le seul role de cette classe est de porter l'annotation d'ordonnancement.
+     *
+     * <p>Elle garde {@code OutboxPublisher} testable sans Spring, et rend visible en un endroit
+     * la frequence du polling et le thread sur lequel il tourne.
+     */
+    public static class OutboxPollingTrigger {
+
+        private final OutboxPublisher publisher;
+
+        OutboxPollingTrigger(OutboxPublisher publisher) {
+            this.publisher = publisher;
+        }
+
+        @Scheduled(
+                fixedDelayString = "${eda.outbox.poll-interval:500ms}",
+                scheduler = "outboxScheduler")
+        public void poll() {
+            publisher.publishPending();
+        }
     }
 }

@@ -1,0 +1,54 @@
+package com.formation.eda.events;
+
+import com.formation.eda.events.order.OrderPlaced;
+
+import java.util.Map;
+import java.util.Optional;
+
+/**
+ * Correspondance {@code eventType} vers classe Java.
+ *
+ * <p>Le payload stocke dans l'outbox est du JSON : il dit ce que l'evenement contient, pas
+ * quelle classe construire pour le relire. Seul l'{@code event_type} le dit, et c'est pour
+ * cela qu'il est une colonne a part.
+ *
+ * <p>WHY declare explicitement et non par scan du classpath : le contrat ne doit pas dependre
+ * de ce qui se trouve sur le classpath au moment du demarrage. Un scan rendrait la relecture
+ * d'une ligne tributaire d'un jar present ou absent, et un renommage de package changerait
+ * silencieusement ce qui est relisible.
+ *
+ * <p>WHY la cle est l'{@code eventType} du contrat et non le nom de classe : renommer la classe
+ * Java ne doit pas casser la relecture des lignes deja ecrites. C'est la meme raison qui fait
+ * que {@code OrderPlaced.TYPE} existe depuis la phase 1.
+ *
+ * <p>La phase 8 (P8-T8, upcasting v1 vers v2) etendra ce registre : une meme classe pourra
+ * avoir plusieurs versions de contrat, et c'est ici que la correspondance vivra.
+ */
+public final class EventTypeRegistry {
+
+    private final Map<String, Class<? extends DomainEvent>> types;
+
+    private EventTypeRegistry(Map<String, Class<? extends DomainEvent>> types) {
+        this.types = Map.copyOf(types);
+    }
+
+    /** Le registre du projet. Une ligne par type d'evenement publie. */
+    public static EventTypeRegistry standard() {
+        return new EventTypeRegistry(Map.of(OrderPlaced.TYPE, OrderPlaced.class));
+    }
+
+    public static EventTypeRegistry of(Map<String, Class<? extends DomainEvent>> types) {
+        return new EventTypeRegistry(types);
+    }
+
+    /**
+     * @return la classe a construire, ou vide si ce type est inconnu de ce deploiement.
+     *
+     * <p>Rend vide plutot que de lever : un type inconnu est une ligne a mettre en quarantaine,
+     * pas une raison de faire echouer la boucle de polling et de bloquer tous les autres
+     * agregats.
+     */
+    public Optional<Class<? extends DomainEvent>> classFor(String eventType) {
+        return Optional.ofNullable(eventType).map(types::get);
+    }
+}

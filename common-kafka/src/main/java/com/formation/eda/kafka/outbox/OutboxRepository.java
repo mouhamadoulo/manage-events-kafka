@@ -1,5 +1,7 @@
 package com.formation.eda.kafka.outbox;
 
+import java.util.List;
+import java.util.Optional;
 import java.util.OptionalLong;
 
 /**
@@ -37,4 +39,57 @@ public interface OutboxRepository {
      * sequence qu'il ne verrait plus jamais, et l'agregat se bloquerait <b>en silence</b>.
      */
     OptionalLong lastPublishedSequence(String aggregateId);
+
+    /**
+     * Lignes a publier : non publiees, non en quarantaine, et dont l'agregat n'a aucune ligne
+     * en quarantaine — publier les lignes suivantes d'un agregat bloque casserait son ordre.
+     *
+     * <p>Triees par {@code (aggregate_id, aggregate_sequence)}. WHY pas par {@code id} : un
+     * {@code bigserial} est attribue a l'{@code INSERT}, pas au {@code COMMIT}, donc il ne
+     * donne pas l'ordre d'ecriture. C'est la sequence qui le donne.
+     *
+     * <p>La contiguite, elle, n'est PAS decidee ici : la requete rend tout ce qui est en
+     * attente, et {@link OutboxPublisher} ne retient que la tete contigue de chaque agregat.
+     * Ce choix rend l'ordre testable sans base.
+     */
+    List<OutboxRecord> pendingCandidates(int limit);
+
+    /**
+     * Verrouille une ligne pour publication, ou rend vide si une autre instance la tient deja.
+     *
+     * <p>{@code for update skip locked} : deux instances du service ne publient jamais la meme
+     * ligne. A appeler <b>dans</b> une transaction, sinon le verrou est relache aussitot.
+     */
+    default Optional<OutboxRecord> lockForPublication(long id) {
+        throw new UnsupportedOperationException("implemente par JdbcOutboxRepository");
+    }
+
+    /**
+     * Marque la ligne publiee et avance la borne de contiguite de son agregat, dans la
+     * <b>meme</b> transaction.
+     *
+     * <p>Les deux ecritures doivent etre atomiques : marquer sans avancer la borne ferait
+     * republier la ligne au tour suivant, avancer sans marquer la ferait sauter.
+     */
+    default void markPublished(long id, String aggregateId, long aggregateSequence) {
+        throw new UnsupportedOperationException("implemente par JdbcOutboxRepository");
+    }
+
+    /**
+     * Prend le verrou consultatif du publisher, ou rend {@code false} si une autre instance le
+     * tient.
+     *
+     * <p>WHY un verrou <b>transactionnel</b> ({@code pg_try_advisory_xact_lock}) et non de
+     * session : un verrou de session survit au retour de la connexion dans le pool Hikari. Un
+     * publisher qui leve laisserait alors l'outbox bloquee <b>definitivement</b>, et aucun
+     * redemarrage de l'application ne la debloquerait tant que la connexion vit. Le verrou
+     * transactionnel est relache au commit comme au rollback.
+     *
+     * <p>WHY un verrou en plus de {@code SKIP LOCKED} : {@code SKIP LOCKED} empeche le doublon
+     * mais pas le desordre — l'instance B saute les lignes verrouillees par A et publie donc
+     * des sequences posterieures avant elles. Une seule instance doit publier.
+     */
+    default boolean tryAcquirePublisherLock() {
+        throw new UnsupportedOperationException("implemente par JdbcOutboxRepository");
+    }
 }

@@ -92,6 +92,13 @@ class PlaceOrderServiceTest {
         public OptionalLong lastPublishedSequence(String aggregateId) {
             return OptionalLong.empty();
         }
+
+        @Override
+        public List<OutboxRecord> pendingCandidates(int limit) {
+            // Ce double ne sert qu'a l'ECRITURE : la lecture est testee par
+            // OutboxPublisherTest, avec son propre double.
+            throw new UnsupportedOperationException();
+        }
     }
 
     private static final class CapturingOrders implements OrderRepository {
