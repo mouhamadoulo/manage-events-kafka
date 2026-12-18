@@ -29,7 +29,11 @@ class OutboxPublisherTest {
     void setUp() {
         repository = new FakeRepository();
         rows = new RecordingRowPublisher();
-        publisher = new OutboxPublisher(repository, rows, 100);
+        // La vraie quarantaine, pas un double : son comportement est teste a part par
+        // OutboxQuarantineTest, et ce qu'on veut verifier ici est que la boucle l'APPELLE.
+        // Ce qu'aucun des deux tests ne peut prouver, c'est le REQUIRES_NEW — il demande
+        // une vraie transaction, donc OutboxMaintenanceIT.
+        publisher = new OutboxPublisher(repository, rows, new OutboxQuarantine(repository, 10), 100);
     }
 
     @Test
@@ -118,6 +122,47 @@ class OutboxPublisherTest {
     }
 
     @Test
+    @DisplayName("un echec est enregistre sur la ligne, sinon elle reboucle pour toujours")
+    void aFailureIsRecordedOnTheRow() {
+        // Sans cet appel, `attempts` n'augmente jamais : la ligne n'atteint jamais
+        // max-attempts, ne part jamais en quarantaine, et la boucle la reessaie toutes les
+        // 500 ms indefiniment sans que rien ne le dise.
+        repository.pending(row(1, "order-a", 1));
+        rows.failOn(1L);
+
+        publisher.publishPending();
+
+        assertThat(repository.failures).containsExactly(1L);
+        assertThat(repository.quarantined).isEmpty();
+    }
+
+    @Test
+    @DisplayName("l'echec d'un agregat n'enregistre rien sur les lignes des autres")
+    void aFailureIsNotRecordedOnOtherAggregatesRows() {
+        repository.pending(row(1, "order-a", 1), row(2, "order-b", 1));
+        rows.failOn(1L);
+
+        publisher.publishPending();
+
+        assertThat(repository.failures).containsExactly(1L);
+        assertThat(rows.publishedIds).containsExactly(2L);
+    }
+
+    @Test
+    @DisplayName("un trou dans la sequence n'est pas un echec de la ligne")
+    void aGapIsNotRecordedAsAFailureOfTheRow() {
+        // La ligne 2 est parfaitement saine : c'est la 1 qui manque. Compter l'attente comme
+        // un echec enverrait, au bout de max-attempts tours de polling, une ligne valide en
+        // quarantaine — et arreterait son agregat pour de bon.
+        repository.pending(row(2, "order-1", 2));
+
+        publisher.publishPending();
+
+        assertThat(repository.failures).isEmpty();
+        assertThat(repository.quarantined).isEmpty();
+    }
+
+    @Test
     @DisplayName("les lignes sont publiees dans l'ordre des sequences, pas des ids")
     void rowsArePublishedInSequenceOrderNotIdOrder() {
         // Le cas que `order by id` rate : la sequence 1 a recu un id PLUS GRAND que la
@@ -139,6 +184,8 @@ class OutboxPublisherTest {
 
         private final List<OutboxRecord> pending = new ArrayList<>();
         private final java.util.Map<String, Long> publishedSequences = new java.util.HashMap<>();
+        private final List<Long> failures = new ArrayList<>();
+        private final List<Long> quarantined = new ArrayList<>();
 
         void pending(OutboxRecord... records) {
             pending.addAll(List.of(records));
@@ -167,6 +214,16 @@ class OutboxPublisherTest {
         @Override
         public List<OutboxRecord> pendingCandidates(int limit) {
             return List.copyOf(pending);
+        }
+
+        @Override
+        public void recordFailure(long id, String cause) {
+            failures.add(id);
+        }
+
+        @Override
+        public void quarantine(long id, String cause) {
+            quarantined.add(id);
         }
     }
 

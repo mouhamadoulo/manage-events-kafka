@@ -204,6 +204,13 @@ class IdempotentRecordInterceptorTest {
             marks.remove(eventId + "|" + consumerGroup);
         }
 
+        @Override
+        public int purgeBefore(java.time.Instant threshold, int limit) {
+            // Ce double ne garde pas d'horodatage : la purge se verifie contre un vrai Postgres,
+            // ou `processed_at` existe. Repondre 0 ici serait un mensonge testable.
+            throw new UnsupportedOperationException("verifie par OutboxMaintenanceIT");
+        }
+
         int size() {
             return marks.size();
         }

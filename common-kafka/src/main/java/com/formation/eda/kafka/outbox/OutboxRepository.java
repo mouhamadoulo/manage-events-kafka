@@ -92,4 +92,41 @@ public interface OutboxRepository {
     default boolean tryAcquirePublisherLock() {
         throw new UnsupportedOperationException("implemente par JdbcOutboxRepository");
     }
+
+    /** Incremente {@code attempts} et ecrit {@code last_error}. La ligne reste retentable. */
+    default void recordFailure(long id, String cause) {
+        throw new UnsupportedOperationException("implemente par JdbcOutboxRepository");
+    }
+
+    /**
+     * Pose {@code quarantined_at} : la ligne n'est plus retentee, et son agregat entier est mis
+     * de cote par {@link #pendingCandidates(int)}.
+     */
+    default void quarantine(long id, String cause) {
+        throw new UnsupportedOperationException("implemente par JdbcOutboxRepository");
+    }
+
+    /** @return le nombre de lignes publiees supprimees. */
+    default int purgePublishedBefore(java.time.Instant threshold, int limit) {
+        throw new UnsupportedOperationException("implemente par JdbcOutboxRepository");
+    }
+
+    /**
+     * Age de la plus vieille ligne en attente, en secondes, ou 0 si la file est vide.
+     *
+     * <p>WHY l'age et non le nombre comme indicateur : 10 000 lignes qui defilent en une
+     * seconde vont bien ; une seule ligne bloquee depuis dix minutes est une panne. Le nombre ne
+     * distingue pas les deux.
+     */
+    default double oldestPendingAgeSeconds() {
+        throw new UnsupportedOperationException("implemente par JdbcOutboxRepository");
+    }
+
+    default long pendingCount() {
+        throw new UnsupportedOperationException("implemente par JdbcOutboxRepository");
+    }
+
+    default long quarantinedCount() {
+        throw new UnsupportedOperationException("implemente par JdbcOutboxRepository");
+    }
 }

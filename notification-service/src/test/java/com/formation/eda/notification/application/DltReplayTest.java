@@ -436,6 +436,14 @@ class DltReplayTest {
                 public void forget(UUID eventId, String consumerGroup) {
                     marks.remove(eventId + "|" + consumerGroup);
                 }
+
+                @Override
+                public int purgeBefore(java.time.Instant threshold, int limit) {
+                    // Ce double ne garde pas d'horodatage. Le rejeu DLT ne purge pas, donc
+                    // lever est plus honnete que repondre 0 : si une evolution faisait purger
+                    // ce chemin, le test le dirait.
+                    throw new UnsupportedOperationException("hors sujet pour le rejeu DLT");
+                }
             };
         }
     }

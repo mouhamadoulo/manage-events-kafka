@@ -23,10 +23,11 @@ import java.time.Duration;
  *                              ligne publiee est la seule preuve LOCALE de ce qui est parti,
  *                              et c'est ce qu'on regarde quand un consumer pretend n'avoir
  *                              rien recu.
- * @param idempotenceRetention  duree de conservation de {@code processed_event}. Plus longue
- *                              que celle de l'outbox, parce qu'elle borne la fenetre de
- *                              deduplication : purger trop tot, c'est accepter de retraiter un
- *                              rejeu tardif.
+ *
+ * <p>La retention de {@code processed_event} n'est PAS ici, bien que le plan l'y ait prevue :
+ * cette table est celle du registre d'idempotence de la phase 4, et les services qui l'ont
+ * sans avoir d'outbox ({@code notification-service} aujourd'hui) ne lisent pas ce prefixe. Elle
+ * vit sous {@code eda.idempotence.retention}, la ou sa purge est cablee.
  */
 @ConfigurationProperties("eda.outbox")
 public record OutboxProperties(
@@ -34,8 +35,7 @@ public record OutboxProperties(
         @DefaultValue("500ms") Duration pollInterval,
         @DefaultValue("100") int batchSize,
         @DefaultValue("10") int maxAttempts,
-        @DefaultValue("7d") Duration retention,
-        @DefaultValue("30d") Duration idempotenceRetention) {
+        @DefaultValue("7d") Duration retention) {
 
     public OutboxProperties {
         if (batchSize < 1) {

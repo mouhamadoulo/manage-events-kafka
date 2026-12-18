@@ -62,11 +62,59 @@ public class OutboxConfiguration {
                 outboxRepository, eventPublisher, eventTypeRegistry, objectMapper);
     }
 
+    /**
+     * WHY un bean a part et non un champ d'{@code OutboxPublisher} : {@code recordFailure} est
+     * {@code @Transactional(REQUIRES_NEW)}. Appelee par auto-invocation, elle contournerait le
+     * proxy et ecrirait dans la transaction annulee — donc nulle part. Le passage par un bean
+     * rend l'appel inter-proxy obligatoire, comme pour {@link OutboxRowPublisher}.
+     */
+    @Bean
+    OutboxQuarantine outboxQuarantine(OutboxRepository outboxRepository, OutboxProperties properties) {
+        return new OutboxQuarantine(outboxRepository, properties.maxAttempts());
+    }
+
     @Bean
     OutboxPublisher outboxPublisher(OutboxRepository outboxRepository,
                                     OutboxRowPublisher outboxRowPublisher,
+                                    OutboxQuarantine outboxQuarantine,
                                     OutboxProperties properties) {
-        return new OutboxPublisher(outboxRepository, outboxRowPublisher, properties.batchSize());
+        return new OutboxPublisher(outboxRepository, outboxRowPublisher, outboxQuarantine,
+                properties.batchSize());
+    }
+
+    /**
+     * Purges et metriques.
+     *
+     * <p>{@code Clock.systemUTC()} et non un {@code Clock} injecte : aucun autre bean de ce
+     * module n'en declare un, et en declarer un ici le rendrait visible — donc injectable — par
+     * tout le service, pour le seul besoin d'un test. {@code OutboxMaintenanceIT} construit la
+     * classe a la main avec une horloge fixe.
+     */
+    @Bean
+    OutboxMaintenance outboxMaintenance(OutboxRepository outboxRepository,
+                                        OutboxProperties properties,
+                                        io.micrometer.core.instrument.MeterRegistry meterRegistry) {
+        OutboxMaintenance maintenance =
+                new OutboxMaintenance(outboxRepository, properties, java.time.Clock.systemUTC());
+        maintenance.registerMetrics(meterRegistry);
+        return maintenance;
+    }
+
+    /**
+     * Declenche la purge, une fois par heure.
+     *
+     * <p>WHY sur le MEME {@code outboxScheduler} que le polling, a un seul thread : une purge
+     * et une publication ne doivent pas se marcher dessus sur les memes lignes. C'est
+     * precisement pourquoi la purge est bornee a
+     * {@value OutboxMaintenance#PURGE_BATCH} lignes — sur ce thread, une purge longue retarde
+     * la publication d'autant.
+     *
+     * <p>WHY {@code initialDelay} : au demarrage, le thread doit servir le polling, pas un
+     * balayage de la table.
+     */
+    @Bean
+    OutboxPurgeTrigger outboxPurgeTrigger(OutboxMaintenance outboxMaintenance) {
+        return new OutboxPurgeTrigger(outboxMaintenance);
     }
 
     /**
@@ -165,6 +213,24 @@ public class OutboxConfiguration {
                 scheduler = "outboxScheduler")
         public void poll() {
             publisher.publishPending();
+        }
+    }
+
+    /** Idem pour la purge : l'annotation vit au cablage, la logique dans la classe metier. */
+    public static class OutboxPurgeTrigger {
+
+        private final OutboxMaintenance maintenance;
+
+        OutboxPurgeTrigger(OutboxMaintenance maintenance) {
+            this.maintenance = maintenance;
+        }
+
+        @Scheduled(
+                fixedDelayString = "PT1H",
+                initialDelayString = "PT1M",
+                scheduler = "outboxScheduler")
+        public void purge() {
+            maintenance.purgePublished();
         }
     }
 }

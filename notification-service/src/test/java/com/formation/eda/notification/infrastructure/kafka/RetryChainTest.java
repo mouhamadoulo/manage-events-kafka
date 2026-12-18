@@ -267,6 +267,14 @@ class RetryChainTest {
                 public void forget(UUID eventId, String consumerGroup) {
                     marks.remove(eventId + "|" + consumerGroup);
                 }
+
+                @Override
+                public int purgeBefore(java.time.Instant threshold, int limit) {
+                    // Ce double ne garde pas d'horodatage, et la chaine de retry ne purge pas.
+                    // Lever plutot que repondre 0 : un 0 silencieux masquerait une evolution
+                    // qui ferait purger ce chemin.
+                    throw new UnsupportedOperationException("hors sujet pour la chaine de retry");
+                }
             };
         }
     }

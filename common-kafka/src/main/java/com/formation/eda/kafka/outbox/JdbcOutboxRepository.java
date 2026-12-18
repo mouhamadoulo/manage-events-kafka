@@ -92,6 +92,48 @@ public class JdbcOutboxRepository implements OutboxRepository {
             select pg_try_advisory_xact_lock(?)
             """;
 
+    private static final String RECORD_FAILURE = """
+            update outbox
+               set attempts = attempts + 1,
+                   last_error = ?
+             where id = ?
+            """;
+
+    private static final String QUARANTINE = """
+            update outbox
+               set attempts = attempts + 1,
+                   last_error = ?,
+                   quarantined_at = clock_timestamp()
+             where id = ?
+            """;
+
+    // Purge bornee : la purge partage le thread du polling, donc une purge longue retarde la
+    // publication. L'index partiel outbox_published_idx sert ce where.
+    private static final String PURGE_PUBLISHED = """
+            delete from outbox
+             where id in (
+                 select id from outbox
+                  where published_at is not null and published_at < ?
+                  limit ?
+             )
+            """;
+
+    // coalesce : une file vide donne 0, pas null — une gauge ne doit pas disparaitre quand tout
+    // va bien. L'index partiel outbox_pending_age_idx sert ce min().
+    private static final String OLDEST_PENDING_AGE = """
+            select coalesce(extract(epoch from (clock_timestamp() - min(created_at))), 0)
+              from outbox
+             where published_at is null and quarantined_at is null
+            """;
+
+    private static final String PENDING_COUNT = """
+            select count(*) from outbox where published_at is null and quarantined_at is null
+            """;
+
+    private static final String QUARANTINED_COUNT = """
+            select count(*) from outbox where quarantined_at is not null
+            """;
+
     /** Cle arbitraire mais STABLE du verrou du publisher. */
     private static final long PUBLISHER_LOCK_KEY = 5_000_001L;
 
@@ -143,6 +185,37 @@ public class JdbcOutboxRepository implements OutboxRepository {
         return Boolean.TRUE.equals(
                 jdbcClient.sql(TRY_PUBLISHER_LOCK).param(PUBLISHER_LOCK_KEY)
                         .query(Boolean.class).single());
+    }
+
+    @Override
+    public void recordFailure(long id, String cause) {
+        jdbcClient.sql(RECORD_FAILURE).param(cause).param(id).update();
+    }
+
+    @Override
+    public void quarantine(long id, String cause) {
+        jdbcClient.sql(QUARANTINE).param(cause).param(id).update();
+    }
+
+    @Override
+    public int purgePublishedBefore(java.time.Instant threshold, int limit) {
+        return jdbcClient.sql(PURGE_PUBLISHED)
+                .param(java.sql.Timestamp.from(threshold)).param(limit).update();
+    }
+
+    @Override
+    public double oldestPendingAgeSeconds() {
+        return jdbcClient.sql(OLDEST_PENDING_AGE).query(Double.class).single();
+    }
+
+    @Override
+    public long pendingCount() {
+        return jdbcClient.sql(PENDING_COUNT).query(Long.class).single();
+    }
+
+    @Override
+    public long quarantinedCount() {
+        return jdbcClient.sql(QUARANTINED_COUNT).query(Long.class).single();
     }
 
     @Override

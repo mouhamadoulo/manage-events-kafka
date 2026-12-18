@@ -45,11 +45,16 @@ public class OutboxPublisher {
 
     private final OutboxRepository repository;
     private final OutboxRowPublisher rowPublisher;
+    private final OutboxQuarantine quarantine;
     private final int batchSize;
 
-    public OutboxPublisher(OutboxRepository repository, OutboxRowPublisher rowPublisher, int batchSize) {
+    public OutboxPublisher(OutboxRepository repository,
+                           OutboxRowPublisher rowPublisher,
+                           OutboxQuarantine quarantine,
+                           int batchSize) {
         this.repository = repository;
         this.rowPublisher = rowPublisher;
+        this.quarantine = quarantine;
         this.batchSize = batchSize;
     }
 
@@ -89,8 +94,15 @@ public class OutboxPublisher {
                 rowPublisher.publishOne(candidate);
                 expected.put(aggregateId, next + 1);
             } catch (RuntimeException e) {
-                // L'echec est enregistre par OutboxRowPublisher, dans sa propre transaction.
-                // Ici on ne fait qu'une chose : arreter CET agregat, et continuer les autres.
+                // WHY l'echec est enregistre ICI et non dans OutboxRowPublisher : la
+                // transaction de publication vient d'etre annulee. Toute ecriture faite DANS
+                // cette transaction le serait aussi — attempts n'augmenterait jamais et la
+                // ligne reboucherait pour toujours sans atteindre maxAttempts. A ce point,
+                // aucune transaction n'est active, donc le REQUIRES_NEW de la quarantaine
+                // ouvre bien la sienne.
+                quarantine.recordFailure(candidate, e);
+
+                // Puis une seule chose : arreter CET agregat, et continuer les autres.
                 log.warn("agregat {} arrete sur la sequence {} : {}",
                         aggregateId, candidate.aggregateSequence(), e.toString());
                 stalled.add(aggregateId);
