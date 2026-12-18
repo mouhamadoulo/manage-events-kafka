@@ -2,7 +2,7 @@
 
 **Source de vérité de l'avancement du projet.** Toute tâche terminée est cochée ici, datée, avec sa commande de vérification exécutée.
 
-Dernière mise à jour : **2026-11-23**
+Dernière mise à jour : **2026-12-18**
 
 ## Légende
 
@@ -26,7 +26,7 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 2 | Contrats & JSON Schema | 7 | 7 | **terminée** |
 | 3 | Fiabilité producer | 6 | 6 | **terminée** |
 | 4 | Fiabilité consumer : retry, DLQ, idempotence | 8 | 8 | **terminée** |
-| 5 | Outbox transactionnel | 6 | 0 | à faire |
+| 5 | Outbox transactionnel | 6 | 5 | **en cours** |
 | 6 | Saga chorégraphiée & compensation | 9 | 0 | à faire |
 | 7 | Transactions Kafka & exactly-once | 6 | 0 | à faire |
 | 8 | Event sourcing & CQRS | 9 | 0 | à faire |
@@ -35,7 +35,7 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 11 | Observabilité & exploitation | 8 | 0 | à faire |
 | 12 | Prod-readiness & sécurité | 8 | 0 | à faire |
 | 13 | Synthèse & restitution | 5 | 0 | à faire |
-| | **Total** | **105** | **38** | |
+| | **Total** | **105** | **43** | |
 
 ---
 
@@ -304,8 +304,16 @@ Objectif : un consumer qui survit à un message empoisonné et à un rejeu.
 
 Objectif : résoudre le dual-write problem — base et Kafka ne peuvent pas partager une transaction.
 
-- [ ] **P5-T1** **Démontrer le problème** : commit base + crash avant `send()` → événement perdu. Reproductible par test.
-- [ ] **P5-T2** Table `outbox` (`id`, `aggregate_id`, `event_type`, `payload`, `headers`, `created_at`, `published_at`).
+- [x] **P5-T1** **Démontrer le problème** : commit base + crash avant `send()` → événement perdu. Reproductible par test.
+      *Vérif (2026-11-28)* : `DualWriteLossIT` → **2 tests verts**, les deux moitiés du
+      problème prouvées — état commité sans événement, puis événement publié sans état.
+      Commit `10910d9`.
+      Trois précautions sans lesquelles le test serait vert sans rien prouver : un
+      `TransactionTemplate` **fermé** avant l'envoi (sinon l'exception du publisher annulerait
+      l'écriture et le test démontrerait l'inverse), une vérification lue depuis une **autre**
+      connexion, et un `@BeforeEach` qui remet le double à zéro — il avait manqué, et le test
+      était effectivement vert par accident.
+- [x] **P5-T2** Table `outbox` (`id`, `aggregate_id`, `event_type`, `payload`, `headers`, `created_at`, `published_at`).
       *Écart acté le 2026-11-28* : la colonne `headers` est remplacée par des colonnes
       explicites — `event_id`, `correlation_id`, `partition_key`, `topic`. Un blob de headers
       sérialisés n'est ni interrogeable ni vérifiable, et les trois headers de contrat sont
@@ -314,9 +322,56 @@ Objectif : résoudre le dual-write problem — base et Kafka ne peuvent pas part
       `last_error` / `quarantined_at` (une ligne impossible à publier arrêterait sinon toute
       l'outbox sans trace), et une table `outbox_progress` qui porte la borne de contiguïté —
       elle ne peut pas vivre dans `outbox`, que la purge vide.
-- [ ] **P5-T3** Écriture état + outbox dans **une seule** transaction JPA.
-- [ ] **P5-T4** Publisher par polling (`@Scheduled` + `FOR UPDATE SKIP LOCKED`), au moins une fois.
-- [ ] **P5-T5** Purge des lignes publiées + métrique d'âge de la plus vieille ligne non publiée.
+      *Vérif (2026-11-28)* : `OutboxSchemaIT` → **7 tests verts**. Les index partiels sont
+      vérifiés par `explain`, et non par leur simple existence : celui du polling porte sur
+      `(aggregate_id, aggregate_sequence)` et ne sert **pas** `min(created_at)`. Commit `db2e5b8`.
+- [x] **P5-T3** Écriture état + outbox dans **une seule** transaction JPA.
+      *Vérif (2026-12-06)* : `SingleTransactionIT` → **3 tests verts** ; `./mvnw clean verify`
+      → 9 modules, **128 tests**, 0 échec. Commit `6919992`.
+      `@Transactional` est **public** par nécessité : Spring ignore en silence l'annotation sur
+      une méthode non publique, et les deux écritures tomberaient chacune dans sa propre
+      transaction sans aucun signal. Le test force un `flush()` avant l'échec — sans lui,
+      l'`INSERT orders` resterait dans le contexte de persistance et le test ne distinguerait
+      pas un rollback réussi d'une écriture jamais partie. `POST /orders` ne renvoie plus
+      partition ni offset (ils n'existent pas encore) mais `outboxSequence`.
+- [x] **P5-T4** Publisher par polling (`@Scheduled` + `FOR UPDATE SKIP LOCKED`), au moins une fois.
+      *Vérif (2026-12-13)* : `OutboxPublisherIT` → **5 tests verts** ; `./mvnw clean verify` →
+      9 modules, **139 tests**, 0 échec. 20 événements d'un même agrégat : l'ordre des offsets
+      Kafka est **identique** à l'ordre des séquences, et `occurredAt` part bien en ISO-8601.
+      Commit `6a74c03`.
+      Deux beans et non deux méthodes : l'auto-invocation d'un `publishOne()` annoté
+      contournerait le proxy et la transaction par ligne **n'existerait pas**, sans signal.
+      `pg_try_advisory_xact_lock` et non un verrou de **session** : celui-ci survit au retour de
+      la connexion dans le pool Hikari et bloquerait l'outbox définitivement. `SKIP LOCKED`
+      empêche le doublon, **pas** le désordre.
+- [x] **P5-T5** Purge des lignes publiées + métrique d'âge de la plus vieille ligne non publiée.
+      *Vérif (2026-12-18)* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS**, 9 modules,
+      **188 tests**, 0 échec — dont `OutboxQuarantineTest` (7), `OutboxMaintenanceIT` (9),
+      `ProcessedEventMaintenanceTest` (3), `JdbcProcessedEventStoreIT` (10). Commit `3ce0e4b`.
+      Sur **infra réelle** (compose + `order-service` en profil `lab`) : les trois gauges
+      répondent sur `/actuator/metrics`. Ligne insérée avec un **trou de séquence** (2 sans 1)
+      et `created_at` à −600 s → `eda.outbox.oldest.unpublished.age.seconds = 612,39`,
+      `eda.outbox.pending = 1`, et `attempts` **reste à 0** : le publisher attend la séquence
+      manquante au lieu de compter un échec. Ligne supprimée → retour à 0.
+      *Écart acté le 2026-12-18* : la tâche ne prévoyait que purge + métrique d'âge. S'ajoutent
+      (a) **deux métriques** de plus, `eda.outbox.pending` et `eda.outbox.quarantined` —
+      l'âge seul ne distingue pas une file vide d'une file arrêtée ; (b) `OutboxQuarantine`,
+      qui compte les échecs et met une ligne définitivement de côté au-delà de `maxAttempts`
+      (immédiatement pour un `event_type` inconnu). Sans elle, les colonnes `attempts` /
+      `last_error` / `quarantined_at` créées en P5-T2 n'étaient jamais écrites : la purge
+      aurait donc tourné pendant qu'une seule ligne impossible arrêtait son agrégat **sans
+      trace de la cause**. Sortir de quarantaine reste une opération humaine — l'équivalent du
+      rejeu DLT de la phase 4 n'est pas au périmètre ; (c) la purge de `processed_event`, qui
+      vit dans `notification-service` et non dans `common-kafka` : ce qui est spécifique au
+      service n'est pas le SQL mais son **ordonnancement**.
+      Piège trouvé en route, et il ne pouvait pas l'être plus tôt : `order-service` refusait de
+      démarrer sur une base **ayant un passé** —
+      `FlywayValidateException: Detected resolved migration not applied to database: 2`. `V1` et
+      `V100` étaient appliquées depuis le 2026-11-28, `V2__outbox.sql` est née après, en P5-T2.
+      Le découpage « 1-99 partagé / ≥ 100 local » garantit donc que toute **nouvelle** migration
+      partagée arrive sous le `V100` déjà appliqué. Les tests d'intégration partent d'une base
+      vierge et ne peuvent pas voir ce défaut. Corrigé par `spring.flyway.out-of-order: true`,
+      sans danger ici : une migration partagée ne dépend jamais d'une locale.
 - [ ] **P5-T6** `docs/patterns/05-outbox-transactionnel.md` + `docs/adr/ADR-003-outbox-polling-vs-cdc.md` (pourquoi pas Debezium ici).
 
 ---
