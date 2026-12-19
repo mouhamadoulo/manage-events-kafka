@@ -27,7 +27,7 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 3 | Fiabilité producer | 6 | 6 | **terminée** |
 | 4 | Fiabilité consumer : retry, DLQ, idempotence | 8 | 8 | **terminée** |
 | 5 | Outbox transactionnel | 6 | 6 | **terminée** |
-| 6 | Saga chorégraphiée & compensation | 9 | 2 | **en cours** |
+| 6 | Saga chorégraphiée & compensation | 9 | 3 | **en cours** |
 | 7 | Transactions Kafka & exactly-once | 6 | 0 | à faire |
 | 8 | Event sourcing & CQRS | 9 | 0 | à faire |
 | 9 | Kafka Streams | 9 | 0 | à faire |
@@ -35,7 +35,7 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 11 | Observabilité & exploitation | 8 | 0 | à faire |
 | 12 | Prod-readiness & sécurité | 8 | 0 | à faire |
 | 13 | Synthèse & restitution | 5 | 0 | à faire |
-| | **Total** | **105** | **46** | |
+| | **Total** | **105** | **47** | |
 
 ---
 
@@ -456,7 +456,36 @@ Objectif : le cœur du fil rouge. Une transaction métier répartie sur 4 servic
       deux types exige d'abord un désérialiseur qui aiguille sur l'en-tête `eventType`
       ([docs/saga-commande.md](saga-commande.md) §7). La colonne `authorization_id` et la
       contrainte `payment_authorized_shape` sont déjà en place pour lui.
-- [ ] **P6-T3** `inventory-service` : consomme `PaymentAuthorized`, publie `StockReserved` / `StockUnavailable`.
+- [x] **P6-T3** `inventory-service` : consomme `PaymentAuthorized`, publie `StockReserved` / `StockUnavailable`.
+      *Fait le 2026-12-19* — commit `<a venir>`.
+      Réservation **tout ou rien** dans une seule transaction Postgres (`stock` verrouillé
+      `for update`, sans `skip locked`, `order by sku`), un fait **par article** clé sur `sku`, et
+      `StockUnavailable` nommant l'article fautif, le demandé et le disponible.
+      *Vérif* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS, 9 modules, Total time
+      01:58 min** (inventory-service 11 tests + 9 IT, common-kafka 102, common-events 31).
+      Sur l'infra réelle : rejeu de l'historique par le nouveau groupe → **15 commandes retenues,
+      6 réservées, 7 en rupture, 0 erreur** ; puis deux commandes neuves → la servie publie
+      **2** `StockReserved` (clés `SKU-1`, `SKU-P6T3`), celle en rupture publie **1**
+      `StockUnavailable` et **ne touche pas** au stock de sa ligne servie (tout ou rien vérifié en
+      base).
+      Deux tests qu'aucun test unitaire ne peut rendre : deux connexions Postgres concurrentes sur
+      le dernier article (la seconde attend le verrou puis lit **0**), et un `PaymentAuthorized`
+      orphelin rejoué, qui traverse `.retry-1`, `.retry-2` puis la DLT.
+      **Trois défauts trouvés en vérifiant** : (a) `json.value.type` ne désigne qu'une classe, donc
+      `PaymentDeclined` serait parti en DLT en se faisant passer pour une panne → nouveau
+      `EventTypeRoutingDeserializer`, qui aiguille sur l'en-tête `eventType` ; (b) un message
+      abandonné ne laissait **aucune** trace (`WARN : 0, ERROR : 0` sur la trace complète, alors que
+      la DLT recevait bien le message) → `LoggingDeadLetterPublishingRecoverer`, WARN pour un
+      report et ERROR pour un abandon ; (c) redéfinir `accept(record, exception)` sur un
+      `DeadLetterPublishingRecoverer` ne fait **rien** — le conteneur appelle la version à trois
+      arguments —, défaut payé deux fois et désormais couvert par un test qui entre par le même
+      point que le framework.
+      **Décision structurante** :
+      [ADR-005](adr/ADR-005-projection-locale-et-attente-causale.md) — projection locale des lignes
+      de commande, et attente d'un événement causal par les étages de retry plutôt que par un
+      tampon en mémoire. Y est noté que le délai d'un étage est une **échéance** et non une durée :
+      un événement vieux d'une heure traverse les deux étages et la DLT en **40 ms**, donc rejouer
+      `shop.order.events.v1` avant les topics qui en dépendent.
 - [ ] **P6-T4** `shipping-service` : consomme `StockReserved`, publie `ShipmentCreated`.
 - [ ] **P6-T5** `order-service` consomme les retours et fait avancer l'agrégat jusqu'à `OrderCompleted`.
 - [ ] **P6-T6** Branche de compensation : `StockUnavailable` → `RefundPayment` → `OrderCancelled`.

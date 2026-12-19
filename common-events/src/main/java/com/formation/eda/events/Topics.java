@@ -31,6 +31,17 @@ public final class Topics {
     public static final String ORDER_EVENTS_RETRY_2 = ORDER_EVENTS + ".retry-2";
     public static final String ORDER_EVENTS_DLT = ORDER_EVENTS + ".dlt";
 
+    /**
+     * Topics derives de {@link #PAYMENT_EVENTS}, pour les memes raisons.
+     *
+     * <p>Ils naissent en P6-T3 : {@code inventory-service} est le premier service a consommer le
+     * topic de paiement, donc le premier a avoir besoin de ses etages de retry. Un etage sans
+     * listener est un topic ou les echecs s'accumulent sans que personne ne les relise.
+     */
+    public static final String PAYMENT_EVENTS_RETRY_1 = PAYMENT_EVENTS + ".retry-1";
+    public static final String PAYMENT_EVENTS_RETRY_2 = PAYMENT_EVENTS + ".retry-2";
+    public static final String PAYMENT_EVENTS_DLT = PAYMENT_EVENTS + ".dlt";
+
     /** Topic de rejeu etage (phase 4). {@code n} commence a 1. */
     public static String retry(String topic, int n) {
         return topic + ".retry-" + n;

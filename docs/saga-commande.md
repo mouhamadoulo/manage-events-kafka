@@ -270,7 +270,7 @@ service à traiter l'événement le marquerait pour tous les autres.
 | Tâche | Livrable, en une phrase |
 |---|---|
 | **P6-T2** | `payment-service` : base + outbox + listener `OrderPlaced` → `PaymentAuthorized` / `PaymentDeclined` (§5.1). **Fait le 2026-12-19.** Le listener `OrderCancelled` → `PaymentRefunded` est reporté en P6-T6 : voir la note ci-dessous |
-| **P6-T3** | `inventory-service` : stock en base, réservation **tout ou rien** par commande, faits par `sku` (§6.3) |
+| **P6-T3** | `inventory-service` : stock en base, réservation **tout ou rien** par commande, faits par `sku` (§6.3). **Fait le 2026-12-19.** A exigé un désérialiseur qui aiguille sur `eventType` et une projection locale des lignes de commande : [ADR-005](adr/ADR-005-projection-locale-et-attente-causale.md) |
 | **P6-T4** | `shipping-service` : `StockReserved` complets → `ShipmentCreated` |
 | **P6-T5** | la machine à états de l'agrégat `Order`, tolérante au désordre, avec le **comptage idempotent** des réservations (§6.2) |
 | **P6-T6** | la branche de compensation complète, `StockReleased` compris (§5.2, §5.3) |

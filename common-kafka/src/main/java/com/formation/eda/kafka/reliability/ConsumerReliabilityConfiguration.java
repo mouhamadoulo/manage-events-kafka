@@ -303,8 +303,13 @@ public class ConsumerReliabilityConfiguration {
         templates.put(byte[].class, byteArrayDltTemplate);
         templates.put(Object.class, eventDltTemplate);
 
+        // WHY une sous-classe qui journalise : spring-kafka annonce ces decisions en DEBUG, et
+        // personne ne tourne en DEBUG en production. Constate en P6-T3 sur l'infra reelle — un
+        // evenement orphelin a traverse les deux etages puis la DLT en laissant « WARN : 0,
+        // ERROR : 0 » dans la trace du service. La mecanique qui doit rendre les pannes visibles
+        // etait elle-meme muette.
         DeadLetterPublishingRecoverer recoverer =
-                new DeadLetterPublishingRecoverer(templates, destinationResolver(props));
+                new LoggingDeadLetterPublishingRecoverer(templates, destinationResolver(props));
         recoverer.setHeadersFunction(diagnosticHeaders);
         recoverer.setAppendOriginalHeaders(false);
         // WHY: sans cela, une publication en DLT qui echoue est journalisee et oubliee. Le
