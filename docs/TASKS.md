@@ -457,7 +457,7 @@ Objectif : le cœur du fil rouge. Une transaction métier répartie sur 4 servic
       ([docs/saga-commande.md](saga-commande.md) §7). La colonne `authorization_id` et la
       contrainte `payment_authorized_shape` sont déjà en place pour lui.
 - [x] **P6-T3** `inventory-service` : consomme `PaymentAuthorized`, publie `StockReserved` / `StockUnavailable`.
-      *Fait le 2026-12-19* — commit `<a venir>`.
+      *Fait le 2026-12-19* — commit `8962754`.
       Réservation **tout ou rien** dans une seule transaction Postgres (`stock` verrouillé
       `for update`, sans `skip locked`, `order by sku`), un fait **par article** clé sur `sku`, et
       `StockUnavailable` nommant l'article fautif, le demandé et le disponible.
