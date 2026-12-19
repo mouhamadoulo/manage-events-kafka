@@ -486,7 +486,50 @@ Objectif : le cœur du fil rouge. Une transaction métier répartie sur 4 servic
       tampon en mémoire. Y est noté que le délai d'un étage est une **échéance** et non une durée :
       un événement vieux d'une heure traverse les deux étages et la DLT en **40 ms**, donc rejouer
       `shop.order.events.v1` avant les topics qui en dépendent.
-- [ ] **P6-T4** `shipping-service` : consomme `StockReserved`, publie `ShipmentCreated`.
+- [x] **P6-T4** `shipping-service` : consomme `StockReserved`, publie `ShipmentCreated`.
+      *Fait le 2026-12-19.*
+      **Premier traitement de la saga qui naisse d'un COMPTAGE** et non d'un fait unique : une
+      commande de n articles produit n `StockReserved`, sur jusqu'a n partitions, dans un ordre
+      quelconque. L'expedition ne nait qu'au dernier. Le comptage se fait sur des `sku`
+      **distincts** (cle primaire `(order_id, sku)` + `on conflict do nothing`), jamais par un
+      compteur incremente — un compteur atteindrait le total avec moins d'articles des qu'un
+      evenement est rejoue, et rien ne le dirait. Trois tables locales : `expected_line` (la
+      projection des articles attendus, alimentee par `OrderPlaced`), `reserved_line` (le comptage)
+      et `shipment` (un colis par commande).
+      *Verif build* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS, 9 modules, Total time
+      02:13 min**, dont `CreateShipmentServiceTest` 6, `ShippingServiceApplicationTest`
+      5 et `JdbcShippingIT` 8 (Testcontainers). Tests ecrits **avant** l'implementation.
+      *Verif sur l'infra reelle*, les 4 services lances : les **24** sujets du Schema Registry
+      enregistres (`register-schemas.ps1`, 4 suffixes de topic x 6 types). Le groupe neuf a rejoue
+      l'historique : **7 expeditions creees, 1 commande en attente, 0 erreur**. Puis une commande
+      neuve de **3 lignes** → les 3 `StockReserved` sont arrives des partitions **2, 0 puis 1** (le
+      desordre de §6.2, constate et non suppose) et le service a journalise `WAITING` 1/3,
+      `WAITING` 2/3, puis `CREATED` : **un seul** `ShipmentCreated`, cle `orderId`. Latence de bout
+      en bout **2,4 s** du `POST /orders` a la publication, soit 4 sauts d'outbox a 500 ms de
+      polling.
+      **Le rejeu qui justifie la table `shipment`** : les 38 marques `processed_event` du groupe
+      effacees (ce qu'un rejeu manuel depuis la DLT fait de fait), offsets de
+      `shop.inventory.events.v1` remis a `earliest`, service redemarre → **11
+      `ALREADY_SHIPPED`, 0 `WARN`, 0 `ERROR`**, offsets du topic d'expedition **inchanges**
+      (1/5/2), 8 colis, 8 lignes d'outbox. La deduplication par evenement contournee, c'est la cle
+      primaire sur `order_id` qui a tenu.
+      **Defaut trouve en verifiant, et silencieux en sequentiel** : `on conflict (order_id) do
+      nothing` ne designe qu'**un** arbitre, et la table portait une **seconde** contrainte unique
+      (`shipment_id ... unique`, qui ne faisait que redire ce que la cle primaire garantit deja,
+      `shipmentId` etant derive de l'`orderId`). En sequentiel : rien a signaler. En concurrence :
+      les deux insertions passent la pre-verification sur l'arbitre, les deux inserent, et la
+      perdante leve `duplicate key value violates unique constraint "shipment_shipment_id_key"` au
+      lieu d'ecrire 0 ligne — donc transaction annulee et trajet par les etages de retry pour une
+      situation normale. Vu **uniquement** par le test concurrent sur vraie base
+      (`twoConcurrentLastArticlesCreateOneShipment`). Contrainte retiree, index non unique a la
+      place, et un test garde-fou verifie par `pg_indexes` que `shipment` n'a qu'un seul index
+      unique. Note en CLAUDE.md §5.
+      **Hors perimetre, acte** : `StockUnavailable` ne declenche **rien** ici et sort normalement —
+      aucun colis n'a ete engage, donc rien a defaire ; l'annulation est le travail d'`order-service`
+      (P6-T5) et les compensations partent d'`OrderCancelled` (ADR-004). Et les six listeners
+      (2 topics x 3 etages) repetent ceux d'`inventory-service` : la factorisation attend P6-T9 et
+      les cinq services ecrits, l'attribut `topics` d'un `@KafkaListener` exigeant des constantes de
+      compilation.
 - [ ] **P6-T5** `order-service` consomme les retours et fait avancer l'agrégat jusqu'à `OrderCompleted`.
 - [ ] **P6-T6** Branche de compensation : `StockUnavailable` → `RefundPayment` → `OrderCancelled`.
 - [ ] **P6-T7** Timeout de saga : commande bloquée en `PENDING_PAYMENT` au-delà de N minutes → annulation.

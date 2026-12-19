@@ -42,6 +42,17 @@ public final class Topics {
     public static final String PAYMENT_EVENTS_RETRY_2 = PAYMENT_EVENTS + ".retry-2";
     public static final String PAYMENT_EVENTS_DLT = PAYMENT_EVENTS + ".dlt";
 
+    /**
+     * Topics derives de {@link #INVENTORY_EVENTS}, pour les memes raisons.
+     *
+     * <p>Ils naissent en P6-T4 : {@code shipping-service} est le premier service a consommer les
+     * evenements de stock, et il en consomme n par commande — c'est precisement par ces etages que
+     * passe l'attente du dernier article.
+     */
+    public static final String INVENTORY_EVENTS_RETRY_1 = INVENTORY_EVENTS + ".retry-1";
+    public static final String INVENTORY_EVENTS_RETRY_2 = INVENTORY_EVENTS + ".retry-2";
+    public static final String INVENTORY_EVENTS_DLT = INVENTORY_EVENTS + ".dlt";
+
     /** Topic de rejeu etage (phase 4). {@code n} commence a 1. */
     public static String retry(String topic, int n) {
         return topic + ".retry-" + n;
