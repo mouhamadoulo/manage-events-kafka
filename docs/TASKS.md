@@ -27,7 +27,7 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 3 | Fiabilité producer | 6 | 6 | **terminée** |
 | 4 | Fiabilité consumer : retry, DLQ, idempotence | 8 | 8 | **terminée** |
 | 5 | Outbox transactionnel | 6 | 6 | **terminée** |
-| 6 | Saga chorégraphiée & compensation | 9 | 0 | à faire |
+| 6 | Saga chorégraphiée & compensation | 9 | 1 | **en cours** |
 | 7 | Transactions Kafka & exactly-once | 6 | 0 | à faire |
 | 8 | Event sourcing & CQRS | 9 | 0 | à faire |
 | 9 | Kafka Streams | 9 | 0 | à faire |
@@ -35,7 +35,7 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 11 | Observabilité & exploitation | 8 | 0 | à faire |
 | 12 | Prod-readiness & sécurité | 8 | 0 | à faire |
 | 13 | Synthèse & restitution | 5 | 0 | à faire |
-| | **Total** | **105** | **44** | |
+| | **Total** | **105** | **45** | |
 
 ---
 
@@ -408,7 +408,28 @@ Objectif : résoudre le dual-write problem — base et Kafka ne peuvent pas part
 
 Objectif : le cœur du fil rouge. Une transaction métier répartie sur 4 services, sans coordinateur.
 
-- [ ] **P6-T1** Cartographier la saga : états, événements, transitions, compensations. Schéma dans `docs/`.
+- [x] **P6-T1** Cartographier la saga : états, événements, transitions, compensations. Schéma dans `docs/`.
+      *Vérif (2026-12-19)* : [docs/saga-commande.md](saga-commande.md) et
+      [ADR-004](adr/ADR-004-compensation-par-evenements.md) écrits **avant** tout listener. Contrôles
+      exécutés : les 4 topics cités existent tous dans `Topics.java` et dans
+      `infra/topics/create-topics.sh` ; les 6 liens relatifs des deux documents résolvent ; état du
+      code confirmé par lecture — seul `OrderPlaced` existe, les 3 participants sont des squelettes
+      (`@SpringBootApplication` + Actuator). Aucun code produit par cette tâche, donc aucun test :
+      la vérification porte sur la cohérence, pas sur un build. Commit `<à compléter>`.
+      La carte fixe **5 états** (`PENDING_PAYMENT`, `PENDING_STOCK`, `PENDING_SHIPMENT`,
+      `COMPLETED`, `CANCELLED` — seul le premier existe en base aujourd'hui), **10 événements** dont
+      1 écrit, les 3 chemins de compensation, et les 5 pièges d'ordre partiel que P6-T5 devra
+      absorber (aucune garantie d'ordre **entre** topics ; n réponses de stock sur n partitions ;
+      comptage idempotent obligatoire ; réponse en retard après un état terminal ; 1 événement lu
+      par 3 groupes).
+      *Écarts actés le 2026-12-19* : (a) **`RefundPayment` n'existera pas** — une commande à
+      l'impératif sur un topic d'événements viole CLAUDE.md §4, et un `order-service` qui commande
+      aux autres est un orchestrateur écrit sans le dire. Remplacée par le fait `PaymentRefunded`,
+      déclenché par `OrderCancelled` (ADR-004) ; (b) **`StockReleased` s'ajoute** aux événements
+      prévus : sans lui, une commande annulée après une réservation réussie laisse du stock réservé
+      pour toujours ; (c) **deux états intermédiaires** au lieu d'un : « faire avancer l'agrégat »
+      suppose de savoir où il en est, et « attend le stock » ne se compense pas comme « attend
+      l'expédition ».
 - [ ] **P6-T2** `payment-service` : consomme `OrderPlaced`, publie `PaymentAuthorized` / `PaymentDeclined`.
 - [ ] **P6-T3** `inventory-service` : consomme `PaymentAuthorized`, publie `StockReserved` / `StockUnavailable`.
 - [ ] **P6-T4** `shipping-service` : consomme `StockReserved`, publie `ShipmentCreated`.
