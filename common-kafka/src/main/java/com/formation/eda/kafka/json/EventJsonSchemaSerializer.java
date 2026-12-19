@@ -1,6 +1,7 @@
 package com.formation.eda.kafka.json;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
@@ -51,9 +52,19 @@ public class EventJsonSchemaSerializer implements Serializer<DomainEvent> {
 
     // Jackson 2, comme les serdes Confluent. Ce mapper decide du format du payload, puisque
     // l'evenement est converti en JsonNode ici avant d'etre passe au delegue.
+    //
+    // WHY withExactBigDecimals(true) : par defaut, JsonNodeFactory appelle stripTrailingZeros()
+    // sur chaque BigDecimal converti en noeud. Un montant de 120,00 EUR devenait donc
+    // "amount":1.2E+2 sur le fil — echelle NEGATIVE, d'ou la notation scientifique de
+    // BigDecimal.toString(). Le message restait valide au regard du schema ("type":"number") et
+    // lisible par tout parseur JSON : la perte est silencieuse, et c'est pourquoi elle n'a ete vue
+    // qu'en lisant le topic de paiement a la main (P6-T2). Pour de la monnaie, l'echelle fait
+    // partie de l'information : 120 et 120,00 ne se presentent pas de la meme facon, et un
+    // consumer qui arrondit a l'echelle recue ne voit plus les centimes.
     private final ObjectMapper jackson2 = new ObjectMapper()
             .registerModule(new JavaTimeModule())
-            .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+            .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
+            .setNodeFactory(JsonNodeFactory.withExactBigDecimals(true));
 
     private KafkaJsonSchemaSerializer<Object> delegate;
 

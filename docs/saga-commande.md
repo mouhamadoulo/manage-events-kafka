@@ -269,7 +269,7 @@ service à traiter l'événement le marquerait pour tous les autres.
 
 | Tâche | Livrable, en une phrase |
 |---|---|
-| **P6-T2** | `payment-service` : base + outbox + listener `OrderPlaced` → `PaymentAuthorized` / `PaymentDeclined`, plus le listener `OrderCancelled` → `PaymentRefunded` (§5.2, §6.4) |
+| **P6-T2** | `payment-service` : base + outbox + listener `OrderPlaced` → `PaymentAuthorized` / `PaymentDeclined` (§5.1). **Fait le 2026-12-19.** Le listener `OrderCancelled` → `PaymentRefunded` est reporté en P6-T6 : voir la note ci-dessous |
 | **P6-T3** | `inventory-service` : stock en base, réservation **tout ou rien** par commande, faits par `sku` (§6.3) |
 | **P6-T4** | `shipping-service` : `StockReserved` complets → `ShipmentCreated` |
 | **P6-T5** | la machine à états de l'agrégat `Order`, tolérante au désordre, avec le **comptage idempotent** des réservations (§6.2) |
@@ -277,6 +277,25 @@ service à traiter l'événement le marquerait pour tous les autres.
 | **P6-T7** | le balayage des commandes expirées, et le traitement des réponses en retard (§6.4) |
 | **P6-T8** | `correlationId` / `causationId` sur toute la chaîne, vérifiés de bout en bout dans Kafka UI |
 | **P6-T9** | la fiche `docs/patterns/06-saga-choregraphiee.md` |
+
+### Note de P6-T2 : pourquoi le remboursement attend P6-T6
+
+Le listener `OrderCancelled` → `PaymentRefunded` était annoncé ici dans la livraison de P6-T2.
+Il en est retiré pour deux raisons constatées en écrivant le service.
+
+1. **Rien ne publie encore `OrderCancelled`** — il naît en P6-T5. Un listener écrit maintenant ne
+   serait vérifiable que par un message injecté à la main : on testerait le listener, pas la
+   compensation.
+2. **Un consumer ne lit aujourd'hui qu'UN type par topic.** `json.value.type` désigne une seule
+   classe Java, et `shop.order.events.v1` portera `OrderPlaced` **et** `OrderCancelled`. Il faudra
+   donc aiguiller sur l'en-tête `eventType` via `EventTypeRegistry`, c'est-à-dire un
+   désérialiseur de routage dans `common-kafka` — une pièce d'infrastructure à part entière, qui
+   servira aussi à `order-service` (le topic de paiement porte déjà deux types). Elle appartient à
+   la tâche qui en a besoin, pas à celle-ci.
+
+Ce que P6-T2 a **déjà** préparé pour ce remboursement : la colonne `authorization_id`, qui est la
+seule chose qu'un remboursement annule, et la contrainte `payment_authorized_shape`, qui garantit
+qu'une autorisation en porte toujours une.
 
 ### Ce qu'il faudra créer avant d'écrire une ligne de listener
 

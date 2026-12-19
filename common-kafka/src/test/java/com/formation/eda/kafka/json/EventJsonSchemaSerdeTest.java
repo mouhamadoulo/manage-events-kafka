@@ -58,6 +58,29 @@ class EventJsonSchemaSerdeTest {
     }
 
     @Test
+    @DisplayName("un montant garde son echelle : 120.00, pas 1.2E+2")
+    void amountsKeepTheirScale() {
+        // CONSTAT du 2026-12-19, en verifiant P6-T2 sur l'infra reelle : un PaymentAuthorized de
+        // 120,00 EUR partait avec "amount":1.2E+2 — valide au regard du schema ("type":"number"),
+        // lisible par tout parseur JSON, et pourtant faux pour de la monnaie : l'echelle, donc
+        // les centimes, a disparu du message.
+        //
+        // La cause n'est ni Kafka ni le schema : valueToTree passe par JsonNodeFactory, dont le
+        // defaut appelle stripTrailingZeros() sur chaque BigDecimal. 120.00 devient alors 1.2E+2
+        // (echelle NEGATIVE, d'ou la notation scientifique de BigDecimal.toString). Reglage :
+        // JsonNodeFactory.withExactBigDecimals(true).
+        byte[] bytes;
+        try (EventJsonSchemaSerializer serializer = serializer()) {
+            bytes = serializer.serialize(TOPIC, OrderPlaced.of("order-1", "customer-7",
+                    List.of(new OrderLine("SKU-1", 1, new BigDecimal("120.00"))), "EUR"));
+        }
+
+        String payload = new String(bytes, 5, bytes.length - 5, StandardCharsets.UTF_8);
+        assertThat(payload).contains("\"totalAmount\":120.00");
+        assertThat(payload).doesNotContain("E+");
+    }
+
+    @Test
     @DisplayName("le message porte l'octet magique 0, l'id du schema, puis le JSON")
     void wireFormatCarriesTheSchemaId() throws Exception {
         int expectedId = registry.getLatestSchemaMetadata(SUBJECT).getId();

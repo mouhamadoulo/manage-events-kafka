@@ -27,7 +27,7 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 3 | Fiabilité producer | 6 | 6 | **terminée** |
 | 4 | Fiabilité consumer : retry, DLQ, idempotence | 8 | 8 | **terminée** |
 | 5 | Outbox transactionnel | 6 | 6 | **terminée** |
-| 6 | Saga chorégraphiée & compensation | 9 | 1 | **en cours** |
+| 6 | Saga chorégraphiée & compensation | 9 | 2 | **en cours** |
 | 7 | Transactions Kafka & exactly-once | 6 | 0 | à faire |
 | 8 | Event sourcing & CQRS | 9 | 0 | à faire |
 | 9 | Kafka Streams | 9 | 0 | à faire |
@@ -35,7 +35,7 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 11 | Observabilité & exploitation | 8 | 0 | à faire |
 | 12 | Prod-readiness & sécurité | 8 | 0 | à faire |
 | 13 | Synthèse & restitution | 5 | 0 | à faire |
-| | **Total** | **105** | **45** | |
+| | **Total** | **105** | **46** | |
 
 ---
 
@@ -430,7 +430,32 @@ Objectif : le cœur du fil rouge. Une transaction métier répartie sur 4 servic
       pour toujours ; (c) **deux états intermédiaires** au lieu d'un : « faire avancer l'agrégat »
       suppose de savoir où il en est, et « attend le stock » ne se compense pas comme « attend
       l'expédition ».
-- [ ] **P6-T2** `payment-service` : consomme `OrderPlaced`, publie `PaymentAuthorized` / `PaymentDeclined`.
+- [x] **P6-T2** `payment-service` : consomme `OrderPlaced`, publie `PaymentAuthorized` / `PaymentDeclined`.
+      *Vérif (2026-12-19)* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS**, 9 modules,
+      0 échec, 02:18 min, dont `AuthorizationPolicyTest` 5, `AuthorizePaymentServiceTest` 5,
+      `PaymentServiceApplicationTest` 6 et `JdbcPaymentLedgerIT` 6 (Testcontainers). Tests écrits
+      **avant** l'implémentation (CLAUDE.md §6 règle 5).
+      Vérification sur l'infra réelle, les deux services lancés : les 12 sujets du Schema Registry
+      enregistrés (`register-schemas.ps1`, 4 suffixes de topic × 3 types) ; 3 commandes posées par
+      `POST /orders` → `AUTHORIZED` 120,00 / `DECLINED LIMIT_EXCEEDED` 600,00 /
+      `DECLINED INSUFFICIENT_FUNDS` 10,00 en base `payments`, et les 3 événements correspondants
+      lus sur `shop.payment.events.v1` avec le `correlationId` de la commande et le `causationId`
+      pointant son `eventId`. Latence outbox mesurée : **0,416 / 0,445 / 0,447 s** (polling 500 ms).
+      Au démarrage, le groupe neuf a rejoué l'historique du topic : **11 autorisées, 1
+      « déjà décidée »** — l'idempotence métier (`on conflict (order_id) do nothing`) s'est donc
+      vérifiée sur un doublon réel, pas sur un cas forgé.
+      Deux défauts trouvés en chemin, tous deux **silencieux**, corrigés et documentés en
+      CLAUDE.md §5 : (a) importer l'outbox **et** la fiabilité donne deux beans
+      `KafkaTemplate<String, Object>` — `payment-service` est le premier service dans ce cas, et le
+      contexte refusait de démarrer ; le résoudre par `@Primary` aurait fait publier l'outbox avec
+      les horloges longues de la DLT ; (b) `valueToTree` d'un `BigDecimal` perd l'échelle
+      (`JsonNodeFactory` appelle `stripTrailingZeros`) : 120,00 EUR partait en `"amount":1.2E+2`,
+      valide au regard du schéma et parfaitement muet.
+      **Hors périmètre, actré** : le listener `OrderCancelled` → `PaymentRefunded`, annoncé par la
+      carte de P6-T1, passe en P6-T6 — rien ne publie encore `OrderCancelled`, et un topic portant
+      deux types exige d'abord un désérialiseur qui aiguille sur l'en-tête `eventType`
+      ([docs/saga-commande.md](saga-commande.md) §7). La colonne `authorization_id` et la
+      contrainte `payment_authorized_shape` sont déjà en place pour lui.
 - [ ] **P6-T3** `inventory-service` : consomme `PaymentAuthorized`, publie `StockReserved` / `StockUnavailable`.
 - [ ] **P6-T4** `shipping-service` : consomme `StockReserved`, publie `ShipmentCreated`.
 - [ ] **P6-T5** `order-service` consomme les retours et fait avancer l'agrégat jusqu'à `OrderCompleted`.

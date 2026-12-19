@@ -1,6 +1,8 @@
 package com.formation.eda.events;
 
 import com.formation.eda.events.order.OrderPlaced;
+import com.formation.eda.events.payment.PaymentAuthorized;
+import com.formation.eda.events.payment.PaymentDeclined;
 
 import java.util.Map;
 import java.util.Optional;
@@ -32,9 +34,20 @@ public final class EventTypeRegistry {
         this.types = Map.copyOf(types);
     }
 
-    /** Le registre du projet. Une ligne par type d'evenement publie. */
+    /**
+     * Le registre du projet. Une ligne par type d'evenement publie.
+     *
+     * <p>WHY un seul registre pour tous les services, et non un par service : la table est lue
+     * par le publisher d'outbox, qui doit savoir reconstruire <b>ce que ce service a ecrit</b>.
+     * Un type absent met la ligne en quarantaine immediate (P5-T5), donc oublier d'inscrire un
+     * nouvel evenement ici arrete l'agregat qui l'a produit. Un registre par service rendrait cet
+     * oubli local et plus difficile a voir ; un registre commun le rend visible par un test.
+     */
     public static EventTypeRegistry standard() {
-        return new EventTypeRegistry(Map.of(OrderPlaced.TYPE, OrderPlaced.class));
+        return new EventTypeRegistry(Map.of(
+                OrderPlaced.TYPE, OrderPlaced.class,
+                PaymentAuthorized.TYPE, PaymentAuthorized.class,
+                PaymentDeclined.TYPE, PaymentDeclined.class));
     }
 
     public static EventTypeRegistry of(Map<String, Class<? extends DomainEvent>> types) {
