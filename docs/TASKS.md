@@ -2,7 +2,7 @@
 
 **Source de vérité de l'avancement du projet.** Toute tâche terminée est cochée ici, datée, avec sa commande de vérification exécutée.
 
-Dernière mise à jour : **2026-12-18**
+Dernière mise à jour : **2026-12-19**
 
 ## Légende
 
@@ -26,7 +26,7 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 2 | Contrats & JSON Schema | 7 | 7 | **terminée** |
 | 3 | Fiabilité producer | 6 | 6 | **terminée** |
 | 4 | Fiabilité consumer : retry, DLQ, idempotence | 8 | 8 | **terminée** |
-| 5 | Outbox transactionnel | 6 | 5 | **en cours** |
+| 5 | Outbox transactionnel | 6 | 6 | **terminée** |
 | 6 | Saga chorégraphiée & compensation | 9 | 0 | à faire |
 | 7 | Transactions Kafka & exactly-once | 6 | 0 | à faire |
 | 8 | Event sourcing & CQRS | 9 | 0 | à faire |
@@ -35,7 +35,7 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 11 | Observabilité & exploitation | 8 | 0 | à faire |
 | 12 | Prod-readiness & sécurité | 8 | 0 | à faire |
 | 13 | Synthèse & restitution | 5 | 0 | à faire |
-| | **Total** | **105** | **43** | |
+| | **Total** | **105** | **44** | |
 
 ---
 
@@ -351,8 +351,12 @@ Objectif : résoudre le dual-write problem — base et Kafka ne peuvent pas part
       Sur **infra réelle** (compose + `order-service` en profil `lab`) : les trois gauges
       répondent sur `/actuator/metrics`. Ligne insérée avec un **trou de séquence** (2 sans 1)
       et `created_at` à −600 s → `eda.outbox.oldest.unpublished.age.seconds = 612,39`,
-      `eda.outbox.pending = 1`, et `attempts` **reste à 0** : le publisher attend la séquence
-      manquante au lieu de compter un échec. Ligne supprimée → retour à 0.
+      `eda.outbox.pending = 1`, et `attempts` **reste à 0**. Ligne supprimée → retour à 0.
+      *Correction apportée le 2026-12-19* : ce `attempts = 0` avait été lu comme « le publisher
+      attend la séquence manquante ». C'était faux — **le publisher ne tournait pas du tout**
+      (`@EnableScheduling` manquant, cf. P5-T6). Les deux causes donnent exactement la même
+      observation, ce qui est précisément le piège. Le comportement d'attente est désormais
+      vérifié avec un publisher vivant (mesures dans la fiche 05).
       *Écart acté le 2026-12-18* : la tâche ne prévoyait que purge + métrique d'âge. S'ajoutent
       (a) **deux métriques** de plus, `eda.outbox.pending` et `eda.outbox.quarantined` —
       l'âge seul ne distingue pas une file vide d'une file arrêtée ; (b) `OutboxQuarantine`,
@@ -372,7 +376,31 @@ Objectif : résoudre le dual-write problem — base et Kafka ne peuvent pas part
       partagée arrive sous le `V100` déjà appliqué. Les tests d'intégration partent d'une base
       vierge et ne peuvent pas voir ce défaut. Corrigé par `spring.flyway.out-of-order: true`,
       sans danger ici : une migration partagée ne dépend jamais d'une locale.
-- [ ] **P5-T6** `docs/patterns/05-outbox-transactionnel.md` + `docs/adr/ADR-003-outbox-polling-vs-cdc.md` (pourquoi pas Debezium ici).
+- [x] **P5-T6** `docs/patterns/05-outbox-transactionnel.md` + `docs/adr/ADR-003-outbox-polling-vs-cdc.md` (pourquoi pas Debezium ici).
+      *Vérif (2026-12-19)* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS**, 9 modules,
+      **189 tests**, 0 échec. Commits `3195b57` (le correctif) et `b68a31e` (la fiche et l'ADR).
+      **Défaut majeur trouvé en écrivant la fiche**, et c'est la raison d'être de l'exigence
+      « vérifier sur l'infra réelle » : `order-service` ne portait **pas** `@EnableScheduling`.
+      Les deux `@Scheduled` de la phase — le polling (P5-T4) et la purge (P5-T5) — étaient donc
+      **inertes et muets** depuis quatre tâches. Observé : `POST /orders` → 202, ligne d'outbox
+      écrite, `attempts = 0`, âge qui monte, **topic vide**, aucun log. Aucun test ne pouvait le
+      voir : tous appellent `publishPending()` directement. Corrigé, plus un test de câblage
+      (`theOutboxPollingAndPurgeAreActuallyScheduled`) qui échoue sans l'annotation.
+      *Effet de bord de cette correction, trouvé dans la foulée* : un `fixedDelay` part
+      **immédiatement** au démarrage du contexte, donc `./mvnw test` a publié dans le vrai
+      broker une ligne en attente de la base de développement. D'où `eda.outbox.initial-delay`,
+      poussé à `1h` par ce test — la tâche reste enregistrée, donc vérifiable, mais ne part pas.
+      Mesures de la fiche, toutes prises sur l'infra réelle avec un publisher vivant :
+      latence de publication **110–385 ms** (moyenne 242 ms ≈ la moitié de l'intervalle de
+      500 ms) ; trou de séquence → agrégat arrêté, `attempts` à 0, puis les deux lignes publiées
+      **dans le même tour** à 40 ms d'écart, séquence 1 à l'offset 6715 et séquence 2 à l'offset
+      6716 alors que son `occurredAt` est **18 s antérieur** (l'ordre des offsets suit la
+      séquence, pas l'horodatage) ; `event_type` inconnu → quarantaine **immédiate**
+      (`attempts = 1`, pas 10), `eda.outbox.quarantined = 1`, et la séquence 2 pourtant valide
+      reste bloquée ; reprise manuelle → les deux publiées dans l'ordre, gauge de retour à 0.
+      Coût d'un tour à vide, `explain (analyze, buffers)` : **1 page lue, 0,088 ms**, par
+      `outbox_pending_idx` — l'index **partiel** est ce qui rend le polling constant quand la
+      table grossit, et donc ce qui rend l'ADR-003 valide.
 
 ---
 
