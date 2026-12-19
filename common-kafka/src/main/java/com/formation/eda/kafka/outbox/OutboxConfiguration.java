@@ -208,8 +208,18 @@ public class OutboxConfiguration {
             this.publisher = publisher;
         }
 
+        /**
+         * WHY un {@code initialDelay} configurable, alors que zero est le bon defaut en
+         * production : un {@code fixedDelay} s'execute une premiere fois <b>immediatement</b>
+         * au demarrage du contexte. Un test qui monte le contexte complet publiait donc, en un
+         * tour, les lignes en attente de la base de DEVELOPPEMENT vers le vrai broker —
+         * constate le 2026-12-19 : {@code ./mvnw test} a publie une ligne qu'aucun test n'avait
+         * ecrite. Un test qui verifie le cablage de l'ordonnanceur met cette propriete a {@code 1h}
+         * : la tache reste enregistree, donc verifiable, mais ne part pas.
+         */
         @Scheduled(
                 fixedDelayString = "${eda.outbox.poll-interval:500ms}",
+                initialDelayString = "${eda.outbox.initial-delay:0s}",
                 scheduler = "outboxScheduler")
         public void poll() {
             publisher.publishPending();
