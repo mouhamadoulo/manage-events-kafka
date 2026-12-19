@@ -415,7 +415,7 @@ Objectif : le cœur du fil rouge. Une transaction métier répartie sur 4 servic
       `infra/topics/create-topics.sh` ; les 6 liens relatifs des deux documents résolvent ; état du
       code confirmé par lecture — seul `OrderPlaced` existe, les 3 participants sont des squelettes
       (`@SpringBootApplication` + Actuator). Aucun code produit par cette tâche, donc aucun test :
-      la vérification porte sur la cohérence, pas sur un build. Commit `<à compléter>`.
+      la vérification porte sur la cohérence, pas sur un build. Commit `d48f429`.
       La carte fixe **5 états** (`PENDING_PAYMENT`, `PENDING_STOCK`, `PENDING_SHIPMENT`,
       `COMPLETED`, `CANCELLED` — seul le premier existe en base aujourd'hui), **10 événements** dont
       1 écrit, les 3 chemins de compensation, et les 5 pièges d'ordre partiel que P6-T5 devra
