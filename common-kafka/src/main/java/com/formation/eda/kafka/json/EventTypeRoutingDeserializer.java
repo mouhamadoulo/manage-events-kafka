@@ -132,26 +132,51 @@ public class EventTypeRoutingDeserializer implements Deserializer<DomainEvent> {
     }
 
     /**
-     * Le header d'abord, le payload ensuite.
+     * Le header d'abord, le payload ensuite — et <b>les deux doivent s'accorder</b>.
      *
      * <p>WHY cet ordre : le header se lit sans parcourir l'arbre, et c'est lui que posent nos
      * producteurs. Mais il reste une commodite de transport — l'enveloppe du payload est le
      * contrat, et elle tranche quand le header manque.
+     *
+     * <p><b>WHY exiger l'accord des deux (differentiel de parseur).</b> Le delegue Confluent valide
+     * le payload contre le schema dont l'<b>id est inscrit dans le message</b>, pas contre celui du
+     * type annonce par le header. Le header, lui, voyage <b>hors</b> du payload : il n'est couvert
+     * par aucune validation. Un message valide au regard du schema de {@code PaymentAuthorized},
+     * mais portant un header {@code eventType: StockReserved}, serait donc valide d'un cote et
+     * construit de l'autre comme une autre classe : la validation porterait sur un contrat et
+     * l'interpretation sur un autre. L'enveloppe, elle, est <b>dans</b> le payload valide. Les
+     * comparer ferme l'ecart sans un seul appel reseau de plus.
+     *
+     * <p>En cas de desaccord, c'est une {@code SerializationException} — donc un classement
+     * non-retryable, donc la DLT : reessayer ne changerait rien a un message dont l'en-tete ment.
      */
     private static String eventTypeOf(Headers headers, JsonNode payload) {
+        String fromHeader = null;
         if (headers != null) {
             Header header = headers.lastHeader(EventHeaders.EVENT_TYPE);
             if (header != null && header.value() != null) {
-                return new String(header.value(), StandardCharsets.UTF_8);
+                fromHeader = new String(header.value(), StandardCharsets.UTF_8);
             }
         }
+
         JsonNode envelope = payload == null ? null : payload.get("envelope");
         JsonNode eventType = envelope == null ? null : envelope.get("eventType");
-        if (eventType == null || !eventType.isTextual()) {
+        String fromPayload = eventType != null && eventType.isTextual() ? eventType.asText() : null;
+
+        if (fromHeader != null && fromPayload != null && !fromHeader.equals(fromPayload)) {
+            throw new SerializationException(
+                    "header eventType=" + fromHeader + " contredit envelope.eventType="
+                            + fromPayload + " : seul le payload est couvert par la validation de "
+                            + "schema, un header qui le contredit est refuse");
+        }
+        if (fromHeader != null) {
+            return fromHeader;
+        }
+        if (fromPayload == null) {
             throw new SerializationException(
                     "ni header eventType ni envelope.eventType : impossible de choisir une classe");
         }
-        return eventType.asText();
+        return fromPayload;
     }
 
     @Override

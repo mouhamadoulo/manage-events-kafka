@@ -116,6 +116,30 @@ class EventTypeRoutingDeserializerTest {
     }
 
     @Test
+    @DisplayName("un header qui contredit l'enveloppe est refuse")
+    void aHeaderContradictingTheEnvelopeIsRefused() {
+        // DIFFERENTIEL DE PARSEUR. Le delegue valide le payload contre le schema dont l'id est
+        // inscrit DANS le message ; le header, lui, voyage hors du payload et n'est couvert par
+        // aucune validation. Un message valide comme PaymentAuthorized mais annonce
+        // StockReserved serait donc valide sous un contrat et construit sous un autre. Seule
+        // l'enveloppe est dans le payload valide : les comparer ferme l'ecart.
+        byte[] bytes;
+        try (EventJsonSchemaSerializer serializer = serializer()) {
+            bytes = serializer.serialize(PAYMENT_TOPIC, authorized());
+        }
+
+        Headers menteur = new RecordHeaders();
+        menteur.add(EventHeaders.EVENT_TYPE, "StockReserved".getBytes(StandardCharsets.UTF_8));
+
+        try (EventTypeRoutingDeserializer deserializer = deserializer()) {
+            assertThatThrownBy(() -> deserializer.deserialize(PAYMENT_TOPIC, menteur, bytes))
+                    .isInstanceOf(org.apache.kafka.common.errors.SerializationException.class)
+                    .hasMessageContaining("StockReserved")
+                    .hasMessageContaining("PaymentAuthorized");
+        }
+    }
+
+    @Test
     @DisplayName("le payload suffit : sans header eventType, l'enveloppe tranche")
     void thePayloadAloneIsEnough() {
         // WHY cette retombee : le header est une commodite de transport, le payload est le
