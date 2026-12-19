@@ -531,7 +531,7 @@ Objectif : le cœur du fil rouge. Une transaction métier répartie sur 4 servic
       les cinq services ecrits, l'attribut `topics` d'un `@KafkaListener` exigeant des constantes de
       compilation.
 - [x] **P6-T5** `order-service` consomme les retours et fait avancer l'agrégat jusqu'à `OrderCompleted`.
-      *Fait le 2026-12-19.*
+      *Fait le 2026-12-19* — commit `7f23b44`.
       **La boucle de la saga se ferme** : `order-service` cesse d'etre seulement producteur. Il
       consomme les **trois** topics des trois autres domaines (9 listeners : 3 topics x 3 etages),
       fait avancer l'agregat `PENDING_PAYMENT` -> `PENDING_STOCK` -> `PENDING_SHIPMENT` ->
