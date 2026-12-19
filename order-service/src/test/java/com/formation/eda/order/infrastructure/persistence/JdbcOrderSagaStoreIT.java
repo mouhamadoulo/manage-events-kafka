@@ -1,0 +1,361 @@
+package com.formation.eda.order.infrastructure.persistence;
+
+import com.formation.eda.order.domain.OrderSaga;
+import com.formation.eda.order.domain.OrderSagaStore;
+import com.formation.eda.order.domain.OrderStatus;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+
+import javax.sql.DataSource;
+import java.sql.Connection;
+import java.time.OffsetDateTime;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * L'etat de la saga contre un vrai Postgres.
+ *
+ * <p>Ce que ce test cherche ne se voit <b>que</b> sur une vraie base : que deux reponses
+ * <b>concurrentes</b> de la saga — deux topics, deux threads du conteneur — ne fassent pas avancer
+ * la commande deux fois. Les doublures en memoire d'{@code AdvanceOrderServiceTest} ne peuvent rien
+ * en dire : elles n'ont pas de verrou de ligne parce qu'elles n'ont pas de lignes.
+ */
+class JdbcOrderSagaStoreIT {
+
+    @SuppressWarnings("resource")
+    private static final PostgreSQLContainer POSTGRES =
+            new PostgreSQLContainer("postgres:18-alpine")
+                    .withDatabaseName("orders")
+                    .withUsername("eda")
+                    .withPassword("eda");
+
+    private static JdbcClient jdbc;
+    private static OrderSagaStore store;
+
+    @BeforeAll
+    static void migrate() {
+        POSTGRES.start();
+        // Les MEMES emplacements que l'application : recopier le DDL ici validerait un schema que
+        // la production n'a pas.
+        Flyway.configure()
+                .dataSource(dataSource())
+                .locations("classpath:db/migration/shared", "classpath:db/migration/order")
+                .load()
+                .migrate();
+        jdbc = JdbcClient.create(dataSource());
+        store = new JdbcOrderSagaStore(jdbc);
+    }
+
+    @AfterAll
+    static void stop() {
+        POSTGRES.stop();
+    }
+
+    @BeforeEach
+    void clean() {
+        jdbc.sql("truncate table order_reservation, order_line, orders").update();
+    }
+
+    private static DataSource dataSource() {
+        DriverManagerDataSource dataSource = new DriverManagerDataSource();
+        dataSource.setUrl(POSTGRES.getJdbcUrl());
+        dataSource.setUsername(POSTGRES.getUsername());
+        dataSource.setPassword(POSTGRES.getPassword());
+        return dataSource;
+    }
+
+    /** Pose une commande et ses lignes, comme {@code PlaceOrderService} le fait. */
+    private static void givenOrder(String orderId, OrderStatus status, String... skus) {
+        jdbc.sql("""
+                        insert into orders (order_id, customer_id, status, total_amount, currency)
+                        values (?, ?, ?, 10.00, 'EUR')
+                        """)
+                .param(1, orderId).param(2, "customer-7").param(3, status.name())
+                .update();
+        for (int i = 0; i < skus.length; i++) {
+            jdbc.sql("""
+                            insert into order_line (order_id, line_no, sku, quantity, unit_price)
+                            values (?, ?, ?, 1, 10.00)
+                            """)
+                    .param(1, orderId).param(2, i).param(3, skus[i])
+                    .update();
+        }
+    }
+
+    private static OffsetDateTime statusChangedAt(String orderId) {
+        return jdbc.sql("select status_changed_at from orders where order_id = ?")
+                .param(1, orderId).query(OffsetDateTime.class).single();
+    }
+
+    private static OrderStatus statusOf(String orderId) {
+        return OrderStatus.valueOf(
+                jdbc.sql("select status from orders where order_id = ?")
+                        .param(1, orderId).query(String.class).single());
+    }
+
+    @Test
+    @DisplayName("les migrations partagees et locales cohabitent")
+    void allMigrationsCoexist() {
+        List<String> applied = jdbc
+                .sql("select script from flyway_schema_history order by installed_rank")
+                .query(String.class).list();
+
+        assertThat(applied).containsExactly(
+                "V1__processed_event.sql", "V2__outbox.sql",
+                "V100__orders.sql", "V101__order_saga.sql");
+    }
+
+    @Test
+    @DisplayName("une commande inconnue n'est pas verrouillee, et ce n'est pas une erreur")
+    void anUnknownOrderIsSimplyAbsent() {
+        assertThat(store.lock("order-inconnue")).isEmpty();
+    }
+
+    @Test
+    @DisplayName("la transition exige l'etat attendu, et le dit par son nombre de lignes")
+    void theTransitionDemandsTheExpectedState() {
+        givenOrder("order-1", OrderStatus.PENDING_PAYMENT, "SKU-A");
+
+        assertThat(store.advance("order-1", OrderStatus.PENDING_PAYMENT, OrderStatus.PENDING_STOCK))
+                .isTrue();
+        // Rejouee, la MEME transition est refusee : la commande n'est plus dans l'etat attendu.
+        // C'est la ceinture qui protege un etat terminal d'un ecrasement en silence.
+        assertThat(store.advance("order-1", OrderStatus.PENDING_PAYMENT, OrderStatus.PENDING_STOCK))
+                .isFalse();
+
+        assertThat(statusOf("order-1")).isEqualTo(OrderStatus.PENDING_STOCK);
+    }
+
+    @Test
+    @DisplayName("status_changed_at avance avec l'etat, pas avec la commande")
+    void theStatusTimestampFollowsTheState() {
+        // WHY cette colonne et pas created_at : P6-T7 cherchera les commandes BLOQUEES. Une
+        // commande qui vient de passer en PENDING_STOCK n'est pas en retard parce qu'elle a ete
+        // passee il y a longtemps.
+        givenOrder("order-2", OrderStatus.PENDING_PAYMENT, "SKU-A");
+        // WHY OffsetDateTime et non Instant : le pilote Postgres ne sait pas rendre un timestamptz
+        // en Instant par getObject — il connait LocalDateTime, OffsetDateTime, LocalDate, LocalTime.
+        OffsetDateTime avant = statusChangedAt("order-2");
+
+        store.advance("order-2", OrderStatus.PENDING_PAYMENT, OrderStatus.PENDING_STOCK);
+
+        assertThat(statusChangedAt("order-2")).isAfter(avant);
+    }
+
+    @Test
+    @DisplayName("une reservation relivree ne cree pas une deuxieme ligne")
+    void aRedeliveredReservationIsNotCountedTwice() {
+        // LE piege §6.2, cote base : la cle primaire (order_id, sku) rend le comptage idempotent
+        // par construction. Un compteur incremente atteindrait le total avec moins d'articles des
+        // qu'un evenement est rejoue, et rien ne le dirait.
+        givenOrder("order-3", OrderStatus.PENDING_STOCK, "SKU-A", "SKU-B");
+
+        assertThat(store.recordReservation("order-3", "SKU-A", 2)).isTrue();
+        assertThat(store.recordReservation("order-3", "SKU-A", 2)).isFalse();
+        // Meme avec une autre quantite : c'est l'article qui compte. La decision tout ou rien a
+        // deja eu lieu chez inventory-service (§6.3).
+        assertThat(store.recordReservation("order-3", "SKU-A", 99)).isFalse();
+
+        assertThat(store.reservedSkus("order-3")).containsExactly("SKU-A");
+        assertThat(store.expectedSkus("order-3")).containsExactly("SKU-A", "SKU-B");
+    }
+
+    @Test
+    @DisplayName("deux lignes sur le meme article n'attendent qu'une reservation")
+    void twoLinesOnTheSameSkuExpectOneReservation() {
+        // La cle primaire d'order_line est (order_id, line_no) : les deux lignes EXISTENT, aucune
+        // n'est perdue. Mais la question posee a ces lignes porte sur les sku DISTINCTS, parce
+        // qu'inventory-service ne publiera qu'un fait pour cet article.
+        givenOrder("order-4", OrderStatus.PENDING_STOCK, "SKU-A", "SKU-A");
+
+        assertThat(jdbc.sql("select count(*) from order_line where order_id = 'order-4'")
+                .query(Long.class).single()).isEqualTo(2L);
+        assertThat(store.expectedSkus("order-4")).containsExactly("SKU-A");
+    }
+
+    @Test
+    @DisplayName("deux reponses concurrentes : la seconde attend le verrou, puis voit l'etat change")
+    void twoConcurrentAnswersAreSerializedByTheRowLock() throws Exception {
+        // Scenario reel : le dernier StockReserved et un ShipmentCreated en avance arrivent sur
+        // deux topics, donc deux threads du conteneur, en meme temps. Les deux liraient
+        // PENDING_STOCK — la lecture serait juste — et les deux feraient avancer l'etat : la
+        // commande sauterait a COMPLETED sans etre passee par PENDING_SHIPMENT, et un
+        // OrderCompleted partirait pour une commande non servie.
+        //
+        // WHY ce test ne peut PAS etre unitaire : ce qui est verifie est que le second `lock`
+        // BLOQUE jusqu'au commit du premier. Une doublure en memoire n'a aucun moyen de bloquer.
+        givenOrder("order-5", OrderStatus.PENDING_STOCK, "SKU-A");
+
+        // Le premier tient le verrou pendant cette duree avant de committer. Elle est ce qui rend
+        // le test DETERMINISTE : sans elle, le premier pourrait committer avant que le second ne
+        // demande le verrou, et le test passerait sans avoir rien prouve.
+        long holdMillis = 600;
+
+        CountDownLatch firstHoldsTheLock = new CountDownLatch(1);
+        AtomicReference<OrderStatus> seenBySecond = new AtomicReference<>();
+        AtomicLong secondWaitedMillis = new AtomicLong();
+        AtomicInteger advanced = new AtomicInteger();
+        AtomicReference<Exception> failure = new AtomicReference<>();
+
+        Runnable premier = () -> {
+            try (Connection connection = dataSource().getConnection()) {
+                connection.setAutoCommit(false);
+                OrderSagaStore locking = new JdbcOrderSagaStore(
+                        JdbcClient.create(new SingleConnectionSource(connection)));
+
+                Optional<OrderSaga> saga = locking.lock("order-5");
+                assertThat(saga).isPresent();
+                firstHoldsTheLock.countDown();
+
+                Thread.sleep(holdMillis);
+                if (locking.advance("order-5", OrderStatus.PENDING_STOCK,
+                        OrderStatus.PENDING_SHIPMENT)) {
+                    advanced.incrementAndGet();
+                }
+                connection.commit();
+            } catch (Exception e) {
+                failure.set(e);
+            }
+        };
+
+        Runnable second = () -> {
+            try (Connection connection = dataSource().getConnection()) {
+                connection.setAutoCommit(false);
+                OrderSagaStore locking = new JdbcOrderSagaStore(
+                        JdbcClient.create(new SingleConnectionSource(connection)));
+
+                firstHoldsTheLock.await(10, TimeUnit.SECONDS);
+                long debut = System.nanoTime();
+                // Cet appel BLOQUE jusqu'au commit du premier : c'est tout l'objet du test.
+                seenBySecond.set(locking.lock("order-5").orElseThrow().status());
+                secondWaitedMillis.set((System.nanoTime() - debut) / 1_000_000);
+
+                // Et il voit l'etat DEJA change, donc sa transition est refusee au lieu d'ecraser
+                // celle du premier.
+                if (locking.advance("order-5", OrderStatus.PENDING_STOCK,
+                        OrderStatus.PENDING_SHIPMENT)) {
+                    advanced.incrementAndGet();
+                }
+                connection.commit();
+            } catch (Exception e) {
+                failure.set(e);
+            }
+        };
+
+        Thread t1 = new Thread(premier, "reponse-1");
+        Thread t2 = new Thread(second, "reponse-2");
+        t1.start();
+        t2.start();
+        t1.join(20_000);
+        t2.join(20_000);
+
+        assertThat(failure.get()).isNull();
+        assertThat(secondWaitedMillis.get())
+                .as("le second doit avoir ATTENDU le verrou, pas lu un instantane obsolete")
+                .isGreaterThan(holdMillis / 2);
+        assertThat(seenBySecond.get())
+                .as("il voit l'etat APRES le commit du premier")
+                .isEqualTo(OrderStatus.PENDING_SHIPMENT);
+        assertThat(advanced.get())
+                .as("une seule transition appliquee")
+                .isEqualTo(1);
+        assertThat(statusOf("order-5")).isEqualTo(OrderStatus.PENDING_SHIPMENT);
+    }
+
+    @Test
+    @DisplayName("une reservation pour une commande inexistante est refusee par la base")
+    void aReservationForAnUnknownOrderIsRefused() {
+        // La cle etrangere est une ceinture : le service verifie deja la commande avant d'ecrire.
+        // Mais un INSERT peut venir d'ailleurs que de ce chemin de code.
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> store.recordReservation("order-fantome", "SKU-A", 1))
+                .hasMessageContaining("order_reservation_order_id_fkey");
+    }
+
+    /**
+     * Une {@code DataSource} qui rend toujours la MEME connexion, pour tenir une transaction ouverte
+     * pendant qu'un autre thread travaille.
+     *
+     * <p>WHY pas {@code SingleConnectionDataSource} de Spring : il faudrait lui interdire de fermer
+     * la connexion, ce qui se dit en une ligne ici et se comprend mieux.
+     */
+    private record SingleConnectionSource(Connection connection)
+            implements DataSource {
+
+        @Override
+        public Connection getConnection() {
+            return new NonClosingConnection(connection).proxy();
+        }
+
+        @Override
+        public Connection getConnection(String username, String password) {
+            return getConnection();
+        }
+
+        @Override
+        public java.io.PrintWriter getLogWriter() {
+            return null;
+        }
+
+        @Override
+        public void setLogWriter(java.io.PrintWriter out) {
+        }
+
+        @Override
+        public void setLoginTimeout(int seconds) {
+        }
+
+        @Override
+        public int getLoginTimeout() {
+            return 0;
+        }
+
+        @Override
+        public java.util.logging.Logger getParentLogger() {
+            return java.util.logging.Logger.getGlobal();
+        }
+
+        @Override
+        public <T> T unwrap(Class<T> iface) {
+            return iface.cast(this);
+        }
+
+        @Override
+        public boolean isWrapperFor(Class<?> iface) {
+            return iface.isInstance(this);
+        }
+    }
+
+    /**
+     * {@code JdbcClient} ferme la connexion qu'il emprunte apres chaque requete. Ici elle doit
+     * survivre : c'est elle qui tient le verrou de ligne jusqu'au commit.
+     */
+    private record NonClosingConnection(Connection delegate) {
+
+        Connection proxy() {
+            return (Connection) java.lang.reflect.Proxy.newProxyInstance(
+                    Connection.class.getClassLoader(),
+                    new Class<?>[]{Connection.class},
+                    (proxy, method, args) -> {
+                        if ("close".equals(method.getName())) {
+                            return null;
+                        }
+                        return method.invoke(delegate, args);
+                    });
+        }
+    }
+}

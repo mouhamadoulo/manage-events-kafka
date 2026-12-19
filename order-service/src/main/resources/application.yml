@@ -152,9 +152,47 @@ spring:
         # remplissent pas — d'ou le lien direct avec linger.ms.
         compression.type: zstd
     consumer:
+      # Groupe propre a ce service : il recoit donc les MEMES evenements qu'inventory-service,
+      # shipping-service et notification-service, et non une part d'entre eux (§6.5). C'est aussi
+      # ce qui rend la cle d'idempotence composite (event_id, consumer_group) indispensable.
+      group-id: ${CONSUMER_GROUP:order-service}
       # earliest en dev : un nouveau consumer group rejoue tout l'historique du topic.
       # Defaut Kafka = latest, qui masquerait les messages deja publies.
       auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      # ErrorHandlingDeserializer delegue, attrape l'echec et produit un record a valeur NULLE
+      # portant l'exception en header : la partition avance au lieu de bloquer.
+      value-deserializer: ${VALUE_DESERIALIZER:org.springframework.kafka.support.serializer.ErrorHandlingDeserializer}
+      properties:
+        # Aiguillage sur l'en-tete eventType : ce service lit TROIS topics portant quatre types
+        # (PaymentAuthorized, PaymentDeclined, StockReserved, StockUnavailable, ShipmentCreated).
+        # json.value.type ne designe qu'UNE classe : les autres arriveraient au constructeur compact
+        # du mauvais record et partiraient en DLT en se faisant passer pour une panne.
+        spring.deserializer.value.delegate.class: com.formation.eda.kafka.json.EventTypeRoutingDeserializer
+        # Defaut FALSE : sans cela, un message hors contrat passe sans un mot (CLAUDE.md §5).
+        json.fail.invalid.schema: true
+        # Defaut true : un champ inconnu ferait echouer la lecture. A false, un consumer qui n'a pas
+        # encore le nouveau schema ignore les champs ajoutes — c'est ce qui rend l'evolution
+        # BACKWARD supportable (cf. P2-T5).
+        json.fail.unknown.properties: false
+
+eda:
+  outbox:
+    # La latence moyenne de publication vaut la moitie de cet intervalle (mesure en P5-T6).
+    poll-interval: ${OUTBOX_POLL_INTERVAL:500ms}
+
+  reliability:
+    # Un delai par etage : .retry-1 puis .retry-2, comptes depuis la publication d'origine.
+    #
+    # C'est par ces etages que passe le DESORDRE ENTRE TOPICS, et ce service est celui qui en
+    # souffre le plus : il consomme trois topics alimentes par trois services, et un
+    # ShipmentCreated peut precéder le PaymentAuthorized qui l'a cause. Il y attend 5 s, puis 30 s.
+    stage-delays: ${RETRY_STAGE_DELAYS:5s,30s}
+    blocking-retries: 2
+    blocking-initial-interval: 200ms
+    blocking-multiplier: 2.0
+    # Sans jitter, N instances du meme groupe reessaient a la meme milliseconde.
+    blocking-jitter: 50ms
 
 server:
   # Lie au LOOPBACK, pas a toutes les interfaces.

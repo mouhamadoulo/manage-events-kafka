@@ -110,7 +110,7 @@ class DualWriteLossIT {
     }
 
     private void truncateOrders() {
-        jdbcFromAnotherConnection().sql("truncate table orders").update();
+        jdbcFromAnotherConnection().sql("truncate table order_reservation, order_line, orders").update();
     }
 
     private long ordersFromAnotherConnection() {

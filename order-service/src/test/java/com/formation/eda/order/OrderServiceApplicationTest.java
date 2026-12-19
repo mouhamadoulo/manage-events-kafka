@@ -1,19 +1,26 @@
 package com.formation.eda.order;
 
+import com.formation.eda.events.Topics;
 import com.formation.eda.kafka.outbox.EventPublisher;
+import com.formation.eda.kafka.reliability.IdempotentRecordInterceptor;
+import com.formation.eda.kafka.reliability.ProcessedEventStore;
+import com.formation.eda.order.application.AdvanceOrderService;
 import com.formation.eda.order.application.PlaceOrderService;
+import com.formation.eda.order.domain.OrderSagaStore;
 import com.formation.eda.order.infrastructure.persistence.OrderRepository;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.ApplicationContext;
+import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.scheduling.config.ScheduledTask;
 import org.springframework.scheduling.config.ScheduledTaskHolder;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.util.ClassUtils;
 
 import javax.sql.DataSource;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.Set;
 
@@ -29,6 +36,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 @SpringBootTest(properties = {
         "spring.flyway.enabled=false",
+        // P6-T5 : ce service a DES listeners, desormais. Sans cette ligne, le contexte de test
+        // ouvrirait neuf conteneurs sur le vrai broker, rejouerait l'historique des trois topics
+        // et ecrirait dans la base de developpement. Les conteneurs restent ENREGISTRES, donc
+        // l'assertion sur les neuf topics tient : seul leur demarrage est supprime.
+        "spring.kafka.listener.auto-startup=false",
         // Un fixedDelay part IMMEDIATEMENT au demarrage du contexte. Sans cette ligne, ce test
         // publie les lignes en attente de la base de developpement vers le vrai broker — ce
         // qu'il a fait le 2026-12-19, en publiant une ligne qu'aucun test n'avait ecrite. La
@@ -51,6 +63,21 @@ class OrderServiceApplicationTest {
 
     @Autowired
     private Map<String, DataSource> dataSources;
+
+    @Autowired
+    private AdvanceOrderService advanceOrderService;
+
+    @Autowired
+    private OrderSagaStore orderSagaStore;
+
+    @Autowired
+    private ProcessedEventStore processedEventStore;
+
+    @Autowired
+    private IdempotentRecordInterceptor idempotentRecordInterceptor;
+
+    @Autowired
+    private KafkaListenerEndpointRegistry listenerRegistry;
 
     // WHY ApplicationContext et non Map<String, ScheduledTaskHolder> : une Map injectee est une
     // dependance REQUISE. Sans @EnableScheduling, aucun bean de ce type n'existe, le contexte
@@ -126,5 +153,59 @@ class OrderServiceApplicationTest {
                 .as("les deux taches de l'outbox doivent etre enregistrees : %s", scheduled)
                 .anyMatch(task -> task.contains("OutboxPollingTrigger.poll"))
                 .anyMatch(task -> task.contains("OutboxPurgeTrigger.purge"));
+    }
+
+    // --- P6-T5 : ce service consomme, maintenant -------------------------------------------
+
+    @Test
+    @DisplayName("la machine a etats de la saga et son registre sont cables")
+    void theSagaStateMachineIsWiredIn() {
+        assertThat(advanceOrderService).isNotNull();
+        assertThat(orderSagaStore).isNotNull();
+        // Viennent de ConsumerReliabilityConfiguration, importee en P6-T5 : sans elle, les
+        // listeners tourneraient sans idempotence, sans etages de retry et sans DLT.
+        assertThat(processedEventStore).isNotNull();
+        assertThat(idempotentRecordInterceptor).isNotNull();
+    }
+
+    @Test
+    @DisplayName("les neuf listeners sont enregistres : trois topics, trois etages chacun")
+    void theNineListenersAreRegistered() {
+        // WHY verifier les neuf : un etage de retry sans listener est un topic ou les echecs
+        // s'accumulent sans que personne ne les relise, et c'est muet. Ce service est celui qui en
+        // a le plus besoin — il consomme trois topics alimentes par trois services, et c'est par
+        // ces etages que passe le desordre entre eux.
+        Set<String> topics = listenerRegistry.getListenerContainers().stream()
+                .flatMap(container -> Arrays.stream(container.getContainerProperties().getTopics()))
+                .collect(java.util.stream.Collectors.toSet());
+
+        assertThat(topics).containsExactlyInAnyOrder(
+                Topics.PAYMENT_EVENTS,
+                Topics.PAYMENT_EVENTS_RETRY_1,
+                Topics.PAYMENT_EVENTS_RETRY_2,
+                Topics.INVENTORY_EVENTS,
+                Topics.INVENTORY_EVENTS_RETRY_1,
+                Topics.INVENTORY_EVENTS_RETRY_2,
+                Topics.SHIPPING_EVENTS,
+                Topics.SHIPPING_EVENTS_RETRY_1,
+                Topics.SHIPPING_EVENTS_RETRY_2);
+        // Et surtout PAS son propre topic : ce service n'a rien a apprendre de ses propres faits,
+        // il les a ecrits. C'est la phase 8 qui l'y abonnera, pour reconstruire l'agregat.
+        assertThat(topics).doesNotContain(Topics.ORDER_EVENTS);
+    }
+
+    @Test
+    @DisplayName("le deserialiseur configure est celui qui aiguille sur le type")
+    void theConfiguredDeserializerRoutesOnTheEventType() {
+        // Ce service lit trois topics portant CINQ types. Avec json.value.type, quatre d'entre eux
+        // arriveraient au constructeur compact du mauvais record et partiraient en DLT en se
+        // faisant passer pour une panne. La configuration est la seule chose qui l'empeche, et une
+        // configuration ne se compile pas.
+        String delegate = context.getEnvironment().getProperty(
+                "spring.kafka.consumer.properties.spring.deserializer.value.delegate.class");
+
+        assertThat(delegate)
+                .isEqualTo("com.formation.eda.kafka.json.EventTypeRoutingDeserializer");
+        assertThat(ClassUtils.isPresent(delegate, getClass().getClassLoader())).isTrue();
     }
 }

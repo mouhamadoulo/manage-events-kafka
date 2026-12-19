@@ -106,7 +106,7 @@ class OutboxPublisherIT {
     void clean() {
         jdbc().sql("truncate table outbox").update();
         jdbc().sql("truncate table outbox_progress").update();
-        jdbc().sql("truncate table orders").update();
+        jdbc().sql("truncate table order_reservation, order_line, orders").update();
     }
 
     @Test

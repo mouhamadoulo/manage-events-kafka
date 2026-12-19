@@ -530,7 +530,58 @@ Objectif : le cœur du fil rouge. Une transaction métier répartie sur 4 servic
       (2 topics x 3 etages) repetent ceux d'`inventory-service` : la factorisation attend P6-T9 et
       les cinq services ecrits, l'attribut `topics` d'un `@KafkaListener` exigeant des constantes de
       compilation.
-- [ ] **P6-T5** `order-service` consomme les retours et fait avancer l'agrégat jusqu'à `OrderCompleted`.
+- [x] **P6-T5** `order-service` consomme les retours et fait avancer l'agrégat jusqu'à `OrderCompleted`.
+      *Fait le 2026-12-19.*
+      **La boucle de la saga se ferme** : `order-service` cesse d'etre seulement producteur. Il
+      consomme les **trois** topics des trois autres domaines (9 listeners : 3 topics x 3 etages),
+      fait avancer l'agregat `PENDING_PAYMENT` -> `PENDING_STOCK` -> `PENDING_SHIPMENT` ->
+      `COMPLETED`, et publie `OrderCompleted` dans la **meme transaction** que le changement d'etat.
+      **Une machine a etats, pas une sequence.** Chaque reponse est classee par rapport a l'etat
+      courant, et il n'y a que trois cas : l'etat vise est celui qu'on a (on applique), il est
+      **devant** (evenement arrive trop tot : on **leve** une exception transitoire, et l'attente
+      devient un etage de retry), il est **derriere** (relivraison : rien a faire, sortie normale).
+      C'est la dissymetrie qui compte — sortir normalement d'un chemin ou il reste du travail
+      laisserait la marque d'idempotence en place et bloquerait la commande pour toujours, tandis
+      que lever sur une relivraison enverrait un evenement sain en DLT en le faisant passer pour une
+      panne.
+      Trois tables ajoutees par `V101__order_saga.sql` : `order_line` (ce que la commande attend,
+      ecrit par `PlaceOrderService` dans la transaction de la commande), `order_reservation` (le
+      comptage, cle primaire `(order_id, sku)`) et la colonne `status_changed_at`, que P6-T7 lira.
+      Les transitions passent par `select ... for update` **sans** `skip locked` : trois threads de
+      conteneur peuvent traiter trois evenements de la **meme** commande en parallele.
+      *Verif build* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS, 9 modules, Total time
+      02:16 min**, dont `AdvanceOrderServiceTest` 13, `OrderCompletedTest` 5,
+      `OrderServiceApplicationTest` 7 et `JdbcOrderSagaStoreIT` 8 (Testcontainers). Tests ecrits
+      **avant** l'implementation.
+      *Verif sur l'infra reelle*, les 4 services lances : **28** sujets au Schema Registry (4
+      suffixes x 7 types). Commande neuve de **3 lignes** → `ADVANCED` sur `PaymentAuthorized`,
+      puis `WAITING` 1/3, `WAITING` 2/3, `ADVANCED` au 3e article, puis `ADVANCED` sur
+      `ShipmentCreated` : **COMPLETED**, un seul `OrderCompleted` publie, **2,9 s** de bout en bout
+      (5 sauts d'outbox a 500 ms). Les trois reponses sont arrivees sur **trois threads de
+      conteneur differents** (`#7` paiement, `#6` stock, `#8` expedition) — la concurrence que le
+      verrou de ligne protege, constatee et non supposee. Le `correlationId` de l'`OrderCompleted`
+      publie est **l'`eventId` de l'`OrderPlaced` racine** : la trace survit a 4 services, 3 topics
+      et 2 changements de cle de partition.
+      **Le desordre entre topics, observe pour de vrai** : au rejeu des trois topics par le groupe
+      neuf, **40** reports « arrive trop tot » et des `ShipmentCreated` traversant
+      `shop.shipping.events.v1.retry-1` (**8**) puis `.retry-2` (**8**) — exactement le chemin
+      qu'ADR-005 decrit, sur des evenements reels et non forges.
+      **Defaut trouve en ecrivant le garde-fou, et qui serait parti en production** : « contient
+      tous les articles attendus » est trivialement **vrai** quand il n'y en a aucun. Une commande
+      sans `order_line` serait donc passee a `PENDING_SHIPMENT` des la premiere reservation venue,
+      puis a `COMPLETED`, et un `OrderCompleted` serait parti pour une commande dont **rien** n'a
+      ete servi. Le cas n'est pas theorique : les **16** commandes de la base de developpement sont
+      anterieures a cette tache et n'ont pas de lignes. Au rejeu, le garde-fou a refuse **11**
+      `StockReserved` (`NonRetryableEventException` → DLT), ce qui est exactement ce qu'il doit
+      faire.
+      **Hors perimetre, acte** : `PaymentDeclined` et `StockUnavailable` **levent** une
+      `NonRetryableEventException` nommant P6-T6 (10 au rejeu), au lieu de sortir normalement. WHY :
+      les marquer traites les rendrait **irrecuperables** quand la branche d'annulation existera —
+      la commande resterait en `PENDING_PAYMENT` et seul le timeout de P6-T7 la ramasserait, sans
+      jamais dire pourquoi. En DLT, ils sont visibles et rejouables (`POST /admin/dlt/replay`). Une
+      reponse arrivant apres `CANCELLED` leve de meme (§6.4 : ni ignorer, ni rouvrir, mais
+      compenser). Ce service **n'ecoute pas** son propre topic : il n'a rien a apprendre de ses
+      propres faits — c'est la phase 8 qui l'y abonnera.
 - [ ] **P6-T6** Branche de compensation : `StockUnavailable` → `RefundPayment` → `OrderCancelled`.
 - [ ] **P6-T7** Timeout de saga : commande bloquée en `PENDING_PAYMENT` au-delà de N minutes → annulation.
 - [ ] **P6-T8** Propagation `correlationId` / `causationId` sur toute la chaîne, via headers Kafka.

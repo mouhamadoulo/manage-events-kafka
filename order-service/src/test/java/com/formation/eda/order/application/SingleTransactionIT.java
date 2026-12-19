@@ -2,6 +2,7 @@ package com.formation.eda.order.application;
 
 import com.formation.eda.events.order.OrderLine;
 import com.formation.eda.order.infrastructure.persistence.OrderEntity;
+import com.formation.eda.order.infrastructure.persistence.OrderLineEmbeddable;
 import com.formation.eda.order.infrastructure.persistence.OrderRepository;
 import jakarta.persistence.EntityManager;
 import org.junit.jupiter.api.BeforeEach;
@@ -88,7 +89,7 @@ class SingleTransactionIT {
 
     @BeforeEach
     void clean() {
-        jdbc().sql("truncate table orders").update();
+        jdbc().sql("truncate table order_reservation, order_line, orders").update();
         jdbc().sql("truncate table outbox").update();
         jdbc().sql("truncate table outbox_progress").update();
     }
@@ -108,7 +109,8 @@ class SingleTransactionIT {
     void aFailureAfterTheOutboxInsertRollsBackTheOrderToo() {
         assertThatThrownBy(() -> transactions.executeWithoutResult(status -> {
             orders.save(new OrderEntity("order-rollback", "customer-1", "PENDING_PAYMENT",
-                    new BigDecimal("9.90"), "EUR", Instant.now()));
+                    new BigDecimal("9.90"), "EUR", Instant.now(),
+                    List.of(new OrderLineEmbeddable("SKU-1", 1, new BigDecimal("9.90")))));
 
             // LE point du test : sans ce flush, l'INSERT orders resterait dans le contexte de
             // persistance et n'atteindrait jamais la base. Le test passerait alors sans

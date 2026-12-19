@@ -2,6 +2,7 @@ package com.formation.eda.order;
 
 import org.springframework.boot.SpringApplication;
 import com.formation.eda.kafka.outbox.OutboxConfiguration;
+import com.formation.eda.kafka.reliability.ConsumerReliabilityConfiguration;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.context.annotation.Import;
 import org.springframework.scheduling.annotation.EnableScheduling;
@@ -22,10 +23,17 @@ import org.springframework.scheduling.annotation.EnableScheduling;
  * <p>L'annotation est ici et non dans {@code OutboxConfiguration} : activer l'ordonnancement
  * engage TOUT le service (un {@code @Scheduled} oublie ailleurs se mettrait a tourner), donc
  * c'est une decision de l'application, pas d'un module importe.
+ *
+ * <p><b>P6-T5 ajoute {@code ConsumerReliabilityConfiguration}</b> : jusqu'ici ce service ne faisait
+ * que publier. Il consomme desormais les reponses des trois autres domaines, donc il lui faut tout
+ * ce que la phase 4 a construit — idempotence par {@code (event_id, consumer_group)}, etages de
+ * retry, DLT journalisee. Les deux configurations declarent chacune leur {@code KafkaTemplate},
+ * qualifie a l'interieur de {@code common-kafka} : rien a arbitrer ici tant que ce service
+ * n'injecte pas un {@code KafkaTemplate} brut (CLAUDE.md §5).
  */
 @SpringBootApplication
 @EnableScheduling
-@Import(OutboxConfiguration.class)
+@Import({ConsumerReliabilityConfiguration.class, OutboxConfiguration.class})
 public class OrderServiceApplication {
 
     public static void main(String[] args) {

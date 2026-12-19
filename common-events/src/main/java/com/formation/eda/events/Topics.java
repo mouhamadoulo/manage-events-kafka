@@ -53,6 +53,18 @@ public final class Topics {
     public static final String INVENTORY_EVENTS_RETRY_2 = INVENTORY_EVENTS + ".retry-2";
     public static final String INVENTORY_EVENTS_DLT = INVENTORY_EVENTS + ".dlt";
 
+    /**
+     * Topics derives de {@link #SHIPPING_EVENTS}, pour les memes raisons.
+     *
+     * <p>Ils naissent en P6-T5 : {@code order-service} est le premier service a consommer les
+     * evenements d'expedition, et c'est le dernier maillon de la saga — un {@code ShipmentCreated}
+     * perdu laisserait une commande en {@code PENDING_SHIPMENT} alors que le colis existe, sans
+     * que rien ni personne ne vienne la debloquer.
+     */
+    public static final String SHIPPING_EVENTS_RETRY_1 = SHIPPING_EVENTS + ".retry-1";
+    public static final String SHIPPING_EVENTS_RETRY_2 = SHIPPING_EVENTS + ".retry-2";
+    public static final String SHIPPING_EVENTS_DLT = SHIPPING_EVENTS + ".dlt";
+
     /** Topic de rejeu etage (phase 4). {@code n} commence a 1. */
     public static String retry(String topic, int n) {
         return topic + ".retry-" + n;

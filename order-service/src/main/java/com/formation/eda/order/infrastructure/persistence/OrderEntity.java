@@ -1,12 +1,18 @@
 package com.formation.eda.order.infrastructure.persistence;
 
+import jakarta.persistence.CollectionTable;
 import jakarta.persistence.Column;
+import jakarta.persistence.ElementCollection;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
+import jakarta.persistence.JoinColumn;
+import jakarta.persistence.OrderColumn;
 import jakarta.persistence.Table;
 
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * Etat d'une commande, en base.
@@ -51,18 +57,37 @@ public class OrderEntity {
     @Column(name = "created_at", nullable = false)
     private Instant createdAt;
 
+    /**
+     * Les lignes de la commande (P6-T5).
+     *
+     * <p>Elles existent pour UNE raison : savoir combien de reponses de stock la commande attend.
+     * Voir {@link OrderLineEmbeddable} pour le detail, et pourquoi elles passent par Hibernate et
+     * non par un insert JDBC.
+     *
+     * <p>{@code @OrderColumn} nourrit {@code line_no} : la cle primaire est
+     * {@code (order_id, line_no)} et non {@code (order_id, sku)}, parce que rien n'interdit a une
+     * commande de porter deux lignes sur le meme article. Le comptage, lui, se fait sur les
+     * {@code sku} <b>distincts</b> — une question posee a ces lignes, pas leur forme de stockage.
+     */
+    @ElementCollection
+    @CollectionTable(name = "order_line", joinColumns = @JoinColumn(name = "order_id"))
+    @OrderColumn(name = "line_no")
+    private List<OrderLineEmbeddable> lines = new ArrayList<>();
+
     /** Requis par JPA. */
     protected OrderEntity() {
     }
 
     public OrderEntity(String orderId, String customerId, String status,
-                       BigDecimal totalAmount, String currency, Instant createdAt) {
+                       BigDecimal totalAmount, String currency, Instant createdAt,
+                       List<OrderLineEmbeddable> lines) {
         this.orderId = orderId;
         this.customerId = customerId;
         this.status = status;
         this.totalAmount = totalAmount;
         this.currency = currency;
         this.createdAt = createdAt;
+        this.lines = new ArrayList<>(lines);
     }
 
     public String getOrderId() {
@@ -87,5 +112,9 @@ public class OrderEntity {
 
     public Instant getCreatedAt() {
         return createdAt;
+    }
+
+    public List<OrderLineEmbeddable> getLines() {
+        return List.copyOf(lines);
     }
 }

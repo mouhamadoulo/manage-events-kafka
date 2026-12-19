@@ -4,7 +4,9 @@ import com.formation.eda.events.Topics;
 import com.formation.eda.events.order.OrderLine;
 import com.formation.eda.events.order.OrderPlaced;
 import com.formation.eda.kafka.outbox.OutboxWriter;
+import com.formation.eda.order.domain.OrderStatus;
 import com.formation.eda.order.infrastructure.persistence.OrderEntity;
+import com.formation.eda.order.infrastructure.persistence.OrderLineEmbeddable;
 import com.formation.eda.order.infrastructure.persistence.OrderRepository;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -65,10 +67,18 @@ public class PlaceOrderService {
         orders.save(new OrderEntity(
                 orderId,
                 customerId,
-                "PENDING_PAYMENT",
+                OrderStatus.PENDING_PAYMENT.name(),
                 event.totalAmount(),
                 currency,
-                Instant.now()));
+                Instant.now(),
+                // Les lignes sont ecrites ICI, dans la meme transaction, parce que c'est elles qui
+                // diront plus tard combien de reponses de stock la commande attend (P6-T5, §6.2).
+                // Les relire depuis OrderPlaced supposerait que ce service consomme son propre
+                // topic — ce qui n'arrive qu'en phase 8.
+                lines.stream()
+                        .map(line -> new OrderLineEmbeddable(
+                                line.sku(), line.quantity(), line.unitPrice()))
+                        .toList()));
 
         long sequence = outbox.write(Topics.ORDER_EVENTS, event);
 

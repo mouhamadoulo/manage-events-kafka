@@ -4,7 +4,9 @@ import com.formation.eda.events.Topics;
 import com.formation.eda.events.order.OrderLine;
 import com.formation.eda.events.order.OrderPlaced;
 import com.formation.eda.kafka.outbox.EventPublisher;
+import com.formation.eda.order.domain.OrderStatus;
 import com.formation.eda.order.infrastructure.persistence.OrderEntity;
+import com.formation.eda.order.infrastructure.persistence.OrderLineEmbeddable;
 import com.formation.eda.order.infrastructure.persistence.OrderRepository;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Service;
@@ -90,9 +92,13 @@ public class DualWriteDemoService {
         return new OrderEntity(
                 event.orderId(),
                 event.customerId(),
-                "PENDING_PAYMENT",
+                OrderStatus.PENDING_PAYMENT.name(),
                 event.totalAmount(),
                 event.currency(),
-                Instant.now());
+                Instant.now(),
+                event.lines().stream()
+                        .map(line -> new OrderLineEmbeddable(
+                                line.sku(), line.quantity(), line.unitPrice()))
+                        .toList());
     }
 }

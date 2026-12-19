@@ -1,5 +1,6 @@
 package com.formation.eda.events;
 
+import com.formation.eda.events.order.OrderCompleted;
 import com.formation.eda.events.order.OrderPlaced;
 import com.formation.eda.events.shipping.ShipmentCreated;
 import com.formation.eda.events.inventory.StockReserved;
@@ -53,7 +54,8 @@ public final class EventTypeRegistry {
                 PaymentDeclined.TYPE, PaymentDeclined.class,
                 StockReserved.TYPE, StockReserved.class,
                 StockUnavailable.TYPE, StockUnavailable.class,
-                ShipmentCreated.TYPE, ShipmentCreated.class));
+                ShipmentCreated.TYPE, ShipmentCreated.class,
+                OrderCompleted.TYPE, OrderCompleted.class));
     }
 
     public static EventTypeRegistry of(Map<String, Class<? extends DomainEvent>> types) {
