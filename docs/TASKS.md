@@ -487,7 +487,7 @@ Objectif : le cœur du fil rouge. Une transaction métier répartie sur 4 servic
       un événement vieux d'une heure traverse les deux étages et la DLT en **40 ms**, donc rejouer
       `shop.order.events.v1` avant les topics qui en dépendent.
 - [x] **P6-T4** `shipping-service` : consomme `StockReserved`, publie `ShipmentCreated`.
-      *Fait le 2026-12-19.*
+      *Fait le 2026-12-19* — commit `72382b1`.
       **Premier traitement de la saga qui naisse d'un COMPTAGE** et non d'un fait unique : une
       commande de n articles produit n `StockReserved`, sur jusqu'a n partitions, dans un ordre
       quelconque. L'expedition ne nait qu'au dernier. Le comptage se fait sur des `sku`
