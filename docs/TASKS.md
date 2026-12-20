@@ -654,7 +654,7 @@ Objectif : le cœur du fil rouge. Une transaction métier répartie sur 4 servic
       l'expiration peut devancer le paiement. Enfin, `notification-service` ignore encore
       `OrderCompleted` et `OrderCancelled` au lieu de prevenir le client — il ne fait, en P6-T6, que
       cesser de s'etouffer dessus.
-- [x] **P6-T7** Timeout de saga : commande bloquée en `PENDING_PAYMENT` au-delà de N minutes → annulation. *(2026-12-20, commit ?)*
+- [x] **P6-T7** Timeout de saga : commande bloquée en `PENDING_PAYMENT` au-delà de N minutes → annulation. *(2026-12-20, commit `b56c445`)*
       Le **seul changement d'état du projet qu'aucun événement ne déclenche**. Toute la saga est faite
       de réactions à des faits ; ici le fait est qu'il ne s'est **rien** passé, et une chorégraphie n'a
       personne pour le constater. Chaque agrégat surveille donc son propre abandon — c'est précisément
