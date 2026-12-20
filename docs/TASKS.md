@@ -583,7 +583,7 @@ Objectif : le cœur du fil rouge. Une transaction métier répartie sur 4 servic
       compenser). Ce service **n'ecoute pas** son propre topic : il n'a rien a apprendre de ses
       propres faits — c'est la phase 8 qui l'y abonnera.
 - [x] **P6-T6** Branche de compensation : `StockUnavailable` → `RefundPayment` → `OrderCancelled`.
-      *Fait le 2026-12-20.*
+      *Fait le 2026-12-20* — commit `6d210ba`.
       **Le contrat de la tache etait faux, et ADR-004 l'avait deja corrige** : il n'y a pas de
       commande `RefundPayment`. Une commande nommerait son destinataire, donc recreerait le
       couplage que la choregraphie supprime, et obligerait `order-service` a savoir **qui** a
