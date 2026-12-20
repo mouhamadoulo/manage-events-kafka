@@ -151,6 +151,26 @@ class AuthorizePaymentServiceTest {
         assertThat(outboxRepository.written).hasSize(2);
     }
 
+    @Test
+    @DisplayName("une commande deja annulee n'est pas autorisee, et rien n'est publie")
+    void analreadyCancelledOrderIsNotAuthorized() {
+        // §6.4 : l'OrderCancelled d'une commande expiree a double son OrderPlaced, reste dans un
+        // etage de retry. Sans la memoire, ce service debiterait un client pour une commande
+        // morte — et plus aucun evenement ne viendrait rembourser, l'OrderCancelled etant deja
+        // consomme.
+        ledger.rememberCancellation("order-annulee", "customer-7",
+                Instant.parse("2026-12-20T10:00:00Z"));
+
+        assertThat(service.authorize(order("order-annulee", "customer-7", "10.00")))
+                .isEqualTo(AuthorizePaymentService.Outcome.ORDER_ALREADY_CANCELLED);
+
+        // Distinct d'ALREADY_DECIDED : la commande n'a pas eu de decision, elle est morte avant.
+        // Les confondre rendrait invisible le seul endroit ou l'on constate qu'une autorisation
+        // a ete EVITEE.
+        assertThat(outboxRepository.written).isEmpty();
+        assertThat(ledger.find("order-annulee").orElseThrow().status()).isEqualTo("CANCELLED");
+    }
+
     /** Registre en memoire : meme contrat que la table {@code payment}, sans Postgres. */
     private static final class InMemoryLedger implements PaymentLedger {
 

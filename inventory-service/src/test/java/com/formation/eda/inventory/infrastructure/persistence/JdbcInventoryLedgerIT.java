@@ -96,7 +96,8 @@ class JdbcInventoryLedgerIT {
 
         assertThat(applied).containsExactly(
                 "V1__processed_event.sql", "V2__outbox.sql",
-                "V100__inventory.sql", "V101__stock_demo.sql");
+                "V100__inventory.sql", "V101__stock_demo.sql",
+                "V102__reservation_release.sql");
         assertThat(jdbc.sql("select count(*) from stock").query(Long.class).single())
                 .isGreaterThanOrEqualTo(8L);
     }
@@ -159,6 +160,92 @@ class JdbcInventoryLedgerIT {
                 .hasMessageContaining("reservation_shape");
         assertThatThrownBy(() -> ledger.claim(
                 new Reservation("order-3", Reservation.UNAVAILABLE, null, Instant.now())))
+                .hasMessageContaining("reservation_shape");
+    }
+
+    // --- P6-T7 : rendre le stock, et la memoire d'une annulation anticipee ------------------
+
+    @Test
+    @DisplayName("liberer remet le disponible et baisse le reserve")
+    void releasingMovesTheTwoColumnsBack() {
+        ledger.reserve("SKU-1", 4);
+
+        ledger.release("SKU-1", 4);
+
+        Map<String, Integer> row = jdbc
+                .sql("select available, reserved from stock where sku = 'SKU-1'")
+                .query((rs, n) -> Map.of("available", rs.getInt("available"),
+                        "reserved", rs.getInt("reserved")))
+                .single();
+        // L'inverse exact de la reservation, et dans UNE instruction : la somme des deux
+        // colonnes est ce que la table garantit.
+        assertThat(row).containsEntry("available", 100).containsEntry("reserved", 0);
+    }
+
+    @Test
+    @DisplayName("la base refuse de rendre plus que ce qui etait reserve")
+    void thedatabaseRefusesToGiveBackMoreThanWasTaken() {
+        // Le filet : un double appel ferait passer `reserved` sous zero, et l'article
+        // apparaitrait en trop dans l'inventaire sans que rien ne le signale.
+        ledger.reserve("SKU-1", 2);
+        ledger.release("SKU-1", 2);
+
+        assertThatThrownBy(() -> ledger.release("SKU-1", 2))
+                .hasMessageContaining("stock_reserved_positive");
+    }
+
+    @Test
+    @DisplayName("marquer liberee ne reussit qu'une fois")
+    void markingReleasedSucceedsOnlyOnce() {
+        ledger.claim(Reservation.reserved("order-r", Instant.now()));
+
+        assertThat(ledger.markReleased("order-r")).isTrue();
+        // C'est cette instruction, conditionnee sur l'etat, qui decide s'il reste quelque chose
+        // a faire : une lecture suivie d'une ecriture rendrait deux fois le stock.
+        assertThat(ledger.markReleased("order-r")).isFalse();
+        assertThat(ledger.find("order-r").orElseThrow().status())
+                .isEqualTo(Reservation.RELEASED);
+    }
+
+    @Test
+    @DisplayName("une rupture ne se marque pas liberee")
+    void anunavailableReservationIsNotMarkedReleased() {
+        ledger.claim(Reservation.unavailable("order-u", "SKU-1", Instant.now()));
+
+        // Tout ou rien : une rupture n'a rien pose, donc il n'y a rien a liberer.
+        assertThat(ledger.markReleased("order-u")).isFalse();
+    }
+
+    @Test
+    @DisplayName("la memoire d'annulation fait refuser la reservation qui arrive apres")
+    void thecancellationMemoRefusesTheLateReservation() {
+        // §6.4. Le refus ne vient pas d'une verification, qui laisserait une fenetre entre lire
+        // et ecrire, mais de la cle primaire : il ne peut pas y avoir deux gagnants.
+        assertThat(ledger.rememberCancellation("order-c", Instant.now())).isTrue();
+
+        assertThat(ledger.claim(Reservation.reserved("order-c", Instant.now()))).isFalse();
+
+        assertThat(ledger.find("order-c").orElseThrow().status())
+                .isEqualTo(Reservation.CANCELLED);
+    }
+
+    @Test
+    @DisplayName("une memoire posee apres une decision ne l'ecrase pas")
+    void amemoAfterADecisionDoesNotOverwriteIt() {
+        ledger.claim(Reservation.reserved("order-d", Instant.now()));
+
+        assertThat(ledger.rememberCancellation("order-d", Instant.now())).isFalse();
+
+        assertThat(ledger.find("order-d").orElseThrow().isReserved()).isTrue();
+    }
+
+    @Test
+    @DisplayName("la base refuse une memoire qui designerait un article")
+    void thedatabaseRefusesAMemoNamingAnArticle() {
+        // RELEASED et CANCELLED gardent sku null, comme RESERVED : la liberation porte sur
+        // toutes les lignes de la commande, jamais sur un article en particulier.
+        assertThatThrownBy(() -> ledger.claim(
+                new Reservation("order-e", Reservation.CANCELLED, "SKU-1", Instant.now())))
                 .hasMessageContaining("reservation_shape");
     }
 

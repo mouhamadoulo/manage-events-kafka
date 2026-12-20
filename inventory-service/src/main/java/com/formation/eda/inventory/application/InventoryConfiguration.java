@@ -25,6 +25,13 @@ public class InventoryConfiguration {
     }
 
     @Bean
+    ReleaseStockService releaseStockService(OrderLinesProjection lines,
+                                            InventoryLedger ledger,
+                                            OutboxWriter outbox) {
+        return new ReleaseStockService(lines, ledger, outbox, Clock.systemUTC());
+    }
+
+    @Bean
     RememberOrderLinesService rememberOrderLinesService(OrderLinesProjection lines) {
         return new RememberOrderLinesService(lines);
     }

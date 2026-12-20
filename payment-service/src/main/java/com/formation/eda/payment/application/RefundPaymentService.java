@@ -4,7 +4,7 @@ import com.formation.eda.events.Topics;
 import com.formation.eda.events.order.OrderCancelled;
 import com.formation.eda.events.payment.PaymentRefunded;
 import com.formation.eda.kafka.outbox.OutboxWriter;
-import com.formation.eda.kafka.reliability.NonRetryableEventException;
+import com.formation.eda.kafka.reliability.TransientProcessingException;
 import com.formation.eda.payment.domain.PaymentLedger;
 import com.formation.eda.payment.domain.PaymentRecord;
 import org.slf4j.Logger;
@@ -48,7 +48,13 @@ public class RefundPaymentService {
          * La ligne portait deja un remboursement : relivraison de l'{@code OrderCancelled}. Rien
          * n'a ete ecrit, rien n'a ete publie.
          */
-        ALREADY_REFUNDED
+        ALREADY_REFUNDED,
+        /**
+         * Aucune decision n'avait ete prise pour cette commande : l'annulation a devance la
+         * demande d'autorisation (§6.4). Rien a rembourser, mais la memoire est posee — et c'est
+         * elle qui fera refuser l'autorisation quand elle arrivera.
+         */
+        CANCELLATION_REMEMBERED
     }
 
     private static final Logger log = LoggerFactory.getLogger(RefundPaymentService.class);
@@ -72,12 +78,17 @@ public class RefundPaymentService {
     public Outcome refund(OrderCancelled cancelled) {
         String orderId = cancelled.orderId();
 
-        PaymentRecord payment = ledger.find(orderId).orElseThrow(() -> new NonRetryableEventException(
-                "commande " + orderId + " annulee (" + cancelled.reason() + ") alors que ce"
-                        + " service n'a jamais pris de decision pour elle. Les deux motifs"
-                        + " existants supposent une decision ; seule une annulation par EXPIRATION"
-                        + " peut devancer le paiement, et sa memoire est P6-T7. En DLT en"
-                        + " attendant : visible et rejouable"));
+        PaymentRecord payment = ledger.find(orderId).orElse(null);
+
+        if (payment == null) {
+            return remember(cancelled, orderId);
+        }
+
+        if (payment.isCancelled()) {
+            // La memoire etait deja posee : relivraison de l'OrderCancelled. Rien a faire.
+            log.info("commande {} deja connue comme annulee, rien a faire", orderId);
+            return Outcome.CANCELLATION_REMEMBERED;
+        }
 
         if (!payment.isAuthorized()) {
             // §5.1 : le paiement avait ete refuse. Rien n'a ete engage, donc rien a defaire — et
@@ -114,5 +125,33 @@ public class RefundPaymentService {
                 orderId, cancelled.reason(), payment.authorizationId(), refundId,
                 payment.amount(), payment.currency());
         return Outcome.REFUNDED;
+    }
+
+    /**
+     * L'annulation a devance la demande d'autorisation (§6.4).
+     *
+     * <p>Arrive quand une commande expire pendant que son {@code OrderPlaced} est bloque dans un
+     * etage de retry : l'annulation part du topic principal et le double. Les trois reponses
+     * possibles sont pesees en §6.4 — ignorer est faux (on autoriserait ensuite), rouvrir la
+     * commande est faux (annuler est definitif), se souvenir est juste.
+     */
+    private Outcome remember(OrderCancelled cancelled, String orderId) {
+        if (!ledger.rememberCancellation(orderId, cancelled.customerId(), clock.instant())) {
+            // Une decision est tombee entre la lecture et l'ecriture — la fenetre que cette
+            // conception rend etroite, pas inexistante. Le prochain passage lira cette decision
+            // et remboursera s'il le faut : c'est exactement ce que les etages de retry servent
+            // a faire. Lever est donc la bonne reponse, et sortir normalement perdrait
+            // l'evenement en silence (la marque d'idempotence est deja posee).
+            throw new TransientProcessingException(
+                    "une decision de paiement est arrivee pour la commande " + orderId
+                            + " pendant la prise en compte de son annulation : on reessaiera");
+        }
+
+        // WARN : ce chemin ne devrait rien avoir de courant, et il signale toujours que quelque
+        // chose a pris trop de temps quelque part dans la saga.
+        log.warn("commande {} annulee ({}) avant toute decision de paiement : memorisee,"
+                        + " l'autorisation qui arriverait sera refusee",
+                orderId, cancelled.reason());
+        return Outcome.CANCELLATION_REMEMBERED;
     }
 }

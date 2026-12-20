@@ -96,6 +96,7 @@ public class DualWriteDemoService {
                 event.totalAmount(),
                 event.currency(),
                 Instant.now(),
+                event.envelope().correlationId(),
                 event.lines().stream()
                         .map(line -> new OrderLineEmbeddable(
                                 line.sku(), line.quantity(), line.unitPrice()))

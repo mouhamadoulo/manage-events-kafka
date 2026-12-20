@@ -514,6 +514,13 @@ class AdvanceOrderServiceTest {
         }
 
         @Override
+        public java.util.List<com.formation.eda.order.domain.ExpiredSaga> lockExpired(
+                java.time.Duration timeout, int limit) {
+            // Hors sujet pour la machine a etats : le balayage a son propre test.
+            return java.util.List.of();
+        }
+
+        @Override
         public Set<String> expectedSkus(String orderId) {
             return expected.getOrDefault(orderId, Set.of());
         }

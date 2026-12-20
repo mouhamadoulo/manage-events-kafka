@@ -47,7 +47,17 @@ public class AuthorizePaymentService {
          * <p>Ce n'est pas une erreur : c'est le cas <b>normal</b> au deuxieme passage du meme
          * evenement, et le retry etage de la phase 4 garantit qu'il arrive.
          */
-        ALREADY_DECIDED
+        ALREADY_DECIDED,
+        /**
+         * La commande etait deja <b>annulee</b> quand sa demande d'autorisation est arrivee
+         * (P6-T7, §6.4) : rien n'a ete autorise, rien n'a ete publie.
+         *
+         * <p>Distinct d'{@link #ALREADY_DECIDED} parce que ce n'est pas la meme histoire : la
+         * commande n'a pas eu de decision, elle est morte avant. Les confondre rendrait le
+         * chemin invisible dans la trace — et c'est le seul endroit ou l'on constate qu'une
+         * autorisation a ete EVITEE.
+         */
+        ORDER_ALREADY_CANCELLED
     }
 
     private static final Logger log = LoggerFactory.getLogger(AuthorizePaymentService.class);
@@ -94,6 +104,15 @@ public class AuthorizePaymentService {
                 decidedAt));
 
         if (!mine) {
+            // §6.4 : la ligne peut etre une ANNULATION memorisee, pas une decision. Une commande
+            // expiree dont l'OrderPlaced trainait dans un etage de retry arrive ici, et c'est la
+            // cle primaire — pas une verification prealable — qui vient d'empecher le debit.
+            if (ledger.find(order.orderId()).filter(PaymentRecord::isCancelled).isPresent()) {
+                log.warn("commande {} deja ANNULEE : aucune autorisation, aucun evenement",
+                        order.orderId());
+                return Outcome.ORDER_ALREADY_CANCELLED;
+            }
+
             // WHY on ne republie PAS l'evenement de la decision existante : il a deja ete ecrit
             // dans l'outbox par le passage qui l'a prise, donc il est deja publie ou le sera.
             // Republier ajouterait un doublon METIER — un second PaymentAuthorized avec un autre

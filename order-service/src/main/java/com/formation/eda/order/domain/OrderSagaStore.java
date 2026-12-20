@@ -1,5 +1,7 @@
 package com.formation.eda.order.domain;
 
+import java.time.Duration;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 
@@ -59,4 +61,22 @@ public interface OrderSagaStore {
 
     /** Les articles distincts deja reserves. Vide si aucun. */
     Set<String> reservedSkus(String orderId);
+
+    /**
+     * Prend, et <b>verrouille</b>, les commandes non terminales dont l'etat n'a pas change depuis
+     * plus de {@code timeout} (P6-T7, §5.3).
+     *
+     * <p>WHY {@code skip locked} ici, alors que {@link #lock} ne l'utilise pas : ce sont deux
+     * questions opposees. {@code lock} vise une commande <b>nommee</b> par un evenement — sauter
+     * une ligne verrouillee ferait conclure que la commande n'existe pas. Ici, n'importe quelle
+     * commande expiree fait l'affaire, et celle qu'une autre instance tient deja sera annulee par
+     * elle. Meme raisonnement que le polling de l'outbox.
+     *
+     * <p>WHY un {@code limit} : un balayage non borne qui tomberait sur dix mille commandes
+     * expirees tiendrait une transaction, et autant de verrous, pendant tout le temps de la
+     * publication. Le tour suivant reprendra les autres.
+     *
+     * @return les commandes prises, verrouillees jusqu'a la fin de la transaction appelante
+     */
+    List<ExpiredSaga> lockExpired(Duration timeout, int limit);
 }

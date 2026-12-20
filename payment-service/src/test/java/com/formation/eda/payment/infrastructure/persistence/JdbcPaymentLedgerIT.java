@@ -17,6 +17,9 @@ import javax.sql.DataSource;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -88,7 +91,7 @@ class JdbcPaymentLedgerIT {
 
         assertThat(applied).containsExactly(
                 "V1__processed_event.sql", "V2__outbox.sql", "V100__payment.sql",
-                "V101__payment_refund.sql");
+                "V101__payment_refund.sql", "V102__payment_cancellation.sql");
     }
 
     @Test
@@ -266,6 +269,117 @@ class JdbcPaymentLedgerIT {
                 """).query(String.class).list();
 
         assertThat(uniqueIndexes).containsExactly("payment_pkey");
+    }
+
+    // --- P6-T7 : la memoire d'une annulation arrivee avant toute decision ------------------
+
+    private static final Instant DECIDED_AT = Instant.parse("2026-12-20T10:00:00Z");
+
+    @Test
+    @DisplayName("la memoire d'annulation s'ecrit sans montant ni devise")
+    void thecancellationMemoNeedsNoAmount() {
+        // Ce service ne connait ni le montant ni la devise d'une commande qu'il n'a jamais vue :
+        // OrderCancelled n'en transporte pas, justement parce que c'est LUI qui les possede.
+        // V102 rend donc ces colonnes nullables, et la contrainte de forme l'exige pour ce
+        // statut — un montant sur une ligne CANCELLED serait une invention.
+        assertThat(ledger.rememberCancellation("order-memo", "customer-7", DECIDED_AT)).isTrue();
+
+        PaymentRecord memo = ledger.find("order-memo").orElseThrow();
+        assertThat(memo.status()).isEqualTo(PaymentRecord.CANCELLED);
+        assertThat(memo.amount()).isNull();
+        assertThat(memo.currency()).isNull();
+        assertThat(memo.authorizationId()).isNull();
+        assertThat(memo.declineReason()).isNull();
+    }
+
+    @Test
+    @DisplayName("une autorisation arrivee apres la memoire est refusee par la cle primaire")
+    void analateAuthorizationIsRefusedByThePrimaryKey() {
+        // §6.4, et c'est TOUT le point de garder la memoire dans cette table : le refus ne vient
+        // pas d'une verification, qui laisserait une fenetre entre lire et ecrire, mais de la
+        // cle primaire. Il ne peut pas y avoir deux gagnants.
+        ledger.rememberCancellation("order-memo", "customer-7", DECIDED_AT);
+
+        assertThat(ledger.claim(authorized("order-memo"))).isFalse();
+
+        assertThat(ledger.find("order-memo").orElseThrow().status())
+                .isEqualTo(PaymentRecord.CANCELLED);
+    }
+
+    @Test
+    @DisplayName("une memoire posee apres une decision ne l'ecrase pas")
+    void amemoAfterADecisionDoesNotOverwriteIt() {
+        ledger.claim(authorized("order-1"));
+
+        assertThat(ledger.rememberCancellation("order-1", "customer-7", DECIDED_AT)).isFalse();
+
+        // L'histoire de ce qui a ete engage reste lisible : c'est elle qui dit qu'il y a un
+        // remboursement a faire.
+        assertThat(ledger.find("order-1").orElseThrow().status())
+                .isEqualTo(PaymentRecord.AUTHORIZED);
+    }
+
+    @Test
+    @DisplayName("une ligne annulee n'a rien a rembourser")
+    void acancelledRowHasNothingToRefund() {
+        ledger.rememberCancellation("order-memo", "customer-7", DECIDED_AT);
+
+        // La clause `status = 'AUTHORIZED'` du remboursement le dit deja, mais c'est exactement
+        // le genre d'invariant qui se perd a la premiere reecriture de la requete.
+        assertThat(ledger.refund("order-memo", "refund-1", DECIDED_AT)).isFalse();
+    }
+
+    @Test
+    @DisplayName("une memoire et une autorisation concurrentes : une seule gagne")
+    void concurrentMemoAndAuthorizationLeaveOneWinner() throws Exception {
+        // Le defaut que la conception evite : deux threads — l'un sur OrderCancelled, l'autre
+        // sur l'OrderPlaced sorti de .retry-1 — qui liraient tous deux « rien en base ». Avec
+        // une verification prealable, les deux ecriraient : l'argent debite, et une annulation
+        // que plus personne ne relie a lui. Seul un test CONCURRENT sur une vraie base le voit.
+        int tours = 8;
+        for (int tour = 0; tour < tours; tour++) {
+            String orderId = "order-course-" + tour;
+            CountDownLatch top = new CountDownLatch(1);
+            AtomicInteger gagnants = new AtomicInteger();
+            AtomicReference<Exception> echec = new AtomicReference<>();
+
+            Runnable memo = () -> {
+                try {
+                    top.await();
+                    if (ledger.rememberCancellation(orderId, "customer-7", DECIDED_AT)) {
+                        gagnants.incrementAndGet();
+                    }
+                } catch (Exception e) {
+                    echec.compareAndSet(null, e);
+                }
+            };
+            Runnable autorisation = () -> {
+                try {
+                    top.await();
+                    if (ledger.claim(authorized(orderId))) {
+                        gagnants.incrementAndGet();
+                    }
+                } catch (Exception e) {
+                    echec.compareAndSet(null, e);
+                }
+            };
+
+            Thread un = new Thread(memo);
+            Thread deux = new Thread(autorisation);
+            un.start();
+            deux.start();
+            top.countDown();
+            un.join(10_000);
+            deux.join(10_000);
+
+            // Le perdant rend false, il ne LEVE pas : c'est ce que `on conflict (order_id) do
+            // nothing` garantit tant qu'il n'y a qu'UNE contrainte unique sur la table
+            // (CLAUDE.md §5 — une seconde ferait lever, et seulement sous concurrence).
+            assertThat(echec.get()).isNull();
+            assertThat(gagnants.get()).as("tour %s", tour).isEqualTo(1);
+            assertThat(jdbc.sql("select count(*) from payment where order_id = ?")
+                    .param(1, orderId).query(Long.class).single()).isEqualTo(1L);
+        }
     }
 
     private static PaymentRecord declined(String orderId) {

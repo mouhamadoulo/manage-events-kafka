@@ -1,6 +1,7 @@
 package com.formation.eda.order.application;
 
 import com.formation.eda.events.DomainEvent;
+import com.formation.eda.events.inventory.StockReleased;
 import com.formation.eda.events.inventory.StockReserved;
 import com.formation.eda.events.inventory.StockUnavailable;
 import com.formation.eda.events.payment.PaymentAuthorized;
@@ -16,7 +17,7 @@ import org.springframework.stereotype.Component;
  * L'effet d'une reponse de la saga sur l'agregat {@code Order}, en un seul endroit.
  *
  * <p>Aiguillage sur le type Java, que {@code EventTypeRoutingDeserializer} a su construire a partir
- * de l'en-tete {@code eventType} : ce service lit <b>trois</b> topics portant six types, et
+ * de l'en-tete {@code eventType} : ce service lit <b>trois</b> topics portant sept types, et
  * {@code json.value.type} n'en designerait qu'un.
  */
 @Component
@@ -73,6 +74,11 @@ public class SagaEventHandler {
             // d'idempotence reste posee sur un record dont le travail — se faire connaitre — est
             // fait. Mais la ligne, elle, n'est pas facultative : c'est la seule trace, cote
             // commande, qu'une compensation a bien eu lieu.
+            case StockReleased released -> log.info(
+                    "compensation confirmee : commande={} article={} quantite={} rendue"
+                            + " depuis {} offset={}",
+                    released.orderId(), released.sku(), released.quantity(),
+                    record.topic(), record.offset());
             case PaymentRefunded refunded -> log.info(
                     "compensation confirmee : commande={} remboursement={} de {} {} (autorisation={})"
                             + " depuis {} offset={}",
@@ -80,9 +86,9 @@ public class SagaEventHandler {
                     refunded.authorizationId(), record.topic(), record.offset());
 
             default -> {
-                // Un type connu du registre mais inattendu sur ces topics. Ne pas lever : P6-T7
-                // ajoutera StockReleased, que ce service ne traite pas, et la phase 8 fera
-                // consommer a ce service son propre topic.
+                // Un type connu du registre mais inattendu sur ces topics. Ne pas lever : la
+                // phase 8 fera consommer a ce service son propre topic, dont il voit deja passer
+                // les types sur les etages de retry partages.
                 log.info("type {} non traite par ce service, ignore : topic={} offset={}",
                         event.envelope().eventType(), record.topic(), record.offset());
             }

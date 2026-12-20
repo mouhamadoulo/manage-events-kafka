@@ -30,6 +30,22 @@ public interface PaymentLedger {
     boolean claim(PaymentRecord record);
 
     /**
+     * Retient qu'une commande est annulee alors qu'aucune decision n'a ete prise (P6-T7, §6.4).
+     *
+     * <p>C'est le MEME {@code claim} : la memoire occupe la ligne de la commande, donc une
+     * autorisation qui arriverait apres se heurte a la cle primaire et echoue d'elle-meme. Une
+     * verification separee serait une lecture suivie d'une ecriture, avec la fenetre qui va
+     * avec — et le prix de cette fenetre est une autorisation sans remboursement possible.
+     *
+     * @return {@code true} si la memoire a ete posee, {@code false} si la commande avait deja
+     *         une ligne (une decision prise entretemps, ou une annulation deja memorisee)
+     */
+    default boolean rememberCancellation(String orderId, String customerId,
+                                         java.time.Instant cancelledAt) {
+        return claim(PaymentRecord.cancelled(orderId, customerId, cancelledAt));
+    }
+
+    /**
      * Inscrit le remboursement de cette commande, si personne ne l'a deja fait.
      *
      * <p>Meme forme que {@link #claim} et pour la meme raison : la <b>verification</b> et

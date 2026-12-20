@@ -654,7 +654,78 @@ Objectif : le cœur du fil rouge. Une transaction métier répartie sur 4 servic
       l'expiration peut devancer le paiement. Enfin, `notification-service` ignore encore
       `OrderCompleted` et `OrderCancelled` au lieu de prevenir le client — il ne fait, en P6-T6, que
       cesser de s'etouffer dessus.
-- [ ] **P6-T7** Timeout de saga : commande bloquée en `PENDING_PAYMENT` au-delà de N minutes → annulation.
+- [x] **P6-T7** Timeout de saga : commande bloquée en `PENDING_PAYMENT` au-delà de N minutes → annulation. *(2026-12-20, commit ?)*
+      Le **seul changement d'état du projet qu'aucun événement ne déclenche**. Toute la saga est faite
+      de réactions à des faits ; ici le fait est qu'il ne s'est **rien** passé, et une chorégraphie n'a
+      personne pour le constater. Chaque agrégat surveille donc son propre abandon — c'est précisément
+      ce que coûte l'absence d'orchestrateur.
+      `SagaTimeoutService.sweep()`, appelé par un `@Scheduled(fixedDelay)` sur son **propre**
+      ordonnanceur (`sagaScheduler`) : le poser sur `outboxScheduler`, qui n'a qu'un thread parce que
+      c'est ce qui fait que l'ordre des séquences est l'ordre de publication, ferait attendre la
+      publication derrière une transaction qui verrouille jusqu'à cent lignes — et le balayage **écrit**
+      dans l'outbox.
+      `lockExpired` prend `for update skip locked`, l'**inverse** du verrou de `lock()` : celui-ci vise
+      une commande *nommée* par un événement, la sauter ferait conclure qu'elle n'existe pas ; ici
+      n'importe quelle commande expirée fait l'affaire, et celle qu'une autre instance tient déjà sera
+      annulée par elle. Le prédicat est exactement celui de l'index partiel `orders_unfinished_idx`
+      créé en P6-T5, et la borne est lue avec l'horloge de la **base** (`clock_timestamp() - ?::interval`) :
+      deux instances dont les horloges dérivent annuleraient sinon à des âges différents.
+      **Tous** les états non terminaux expirent, pas seulement `PENDING_PAYMENT` : une commande payée
+      dont le stock ne répond jamais est **pire** qu'une commande sans paiement, le client est débité.
+      `V102__order_correlation.sql` ajoute `correlation_id` sur `orders`, parce qu'une expiration n'a
+      **aucune enveloppe d'où partir** — « il ne s'est rien passé pendant N minutes » n'est pas un fait
+      publié. D'où `EventEnvelope.continuing(...)` et `OrderCancelled.byTimeout(...)` : la correlation
+      est conservée, le `causationId` reste **nul**, ce qui est la vérité. Réutiliser `causedBy` avec
+      l'enveloppe de l'`OrderPlaced` désignerait comme cause l'événement qui a lancé tout le chemin
+      nominal, celui-là même qui n'a pas abouti.
+      Nouvel événement `StockReleased` (clé = `sku`, un fait par article, comme `StockReserved`), et
+      `ReleaseStockService` : `markReleased` en **une** instruction conditionnée sur l'état, parce
+      qu'une lecture suivie d'une écriture rendrait deux fois le stock d'un `OrderCancelled` relivré,
+      et l'article apparaîtrait en double dans l'inventaire. Le même tri par `sku` qu'à la réservation,
+      seule chose qui rend l'interblocage impossible entre une annulation et une réservation
+      concurrentes sur les mêmes articles.
+      **La mémoire d'annulation (§6.4)**, côté paiement comme côté stock, vit dans la table **existante**
+      (`payment`, `reservation`) et non dans une table à part : c'est ainsi que la **clé primaire**
+      arbitre. Une vérification préalable laisserait une fenêtre entre lire et écrire, et deux threads —
+      l'un sur `OrderCancelled`, l'autre sur un `OrderPlaced` sorti de `.retry-1` — pourraient tous deux
+      ne rien lire puis écrire chacun leur ligne : l'argent débité **et** la commande annulée, sans plus
+      aucun événement pour les relier. Le `on conflict (order_id) do nothing` déjà en place refuse donc
+      l'autorisation tardive sans une ligne de code de plus (`V102__payment_cancellation.sql`,
+      `V102__reservation_release.sql`).
+      *Verif build* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS, 9 modules, Total time
+      02:12 min**, dont `SagaTimeoutServiceTest` 7, `StockReleasedTest` 5, `OrderCancelledTest` 8,
+      `JdbcOrderSagaStoreIT` 12, `RefundPaymentServiceTest` 8, `AuthorizePaymentServiceTest` 6,
+      `JdbcPaymentLedgerIT` 17, `ReleaseStockServiceTest` 9, `ReserveStockServiceTest` 7,
+      `JdbcInventoryLedgerIT` 16. Tests écrits **avant** l'implémentation (règle §6.5).
+      *Verif registre* : `register-schemas.ps1` → **40 sujets** (10 types × 4 suffixes), dont les
+      quatre `StockReleased`.
+      *Verif infra réelle, balayage du passif* : order + payment + inventory démarrés (`SAGA_TIMEOUT=45s`,
+      `SAGA_SWEEP_INTERVAL=15s`), shipping volontairement arrêté. Premier tour à 12:36:41 :
+      **16 commandes annulées en un lot**, toutes antérieures (« expirée après 17 heures en
+      PENDING_STOCK »), et **la commande `COMPLETED` n'a pas été touchée** — l'invariant qui compte.
+      Suites : **14 `REFUNDED`** + 2 `NOTHING_TO_REFUND` (les paiements refusés), **7 `RELEASED`** +
+      6 `NOTHING_TO_RELEASE` (les ruptures, où le tout-ou-rien n'avait rien posé) et
+      **3 `CANCELLATION_REMEMBERED`** côté stock — le chemin §6.4 s'est donc produit **tout seul** sur
+      des données réelles. `ERROR : 0` dans les trois services, aucun `ABANDON vers`, et les quatre DLT
+      inchangées (25 / 11 / 38 / 16).
+      *Verif infra réelle, commande neuve* : `order-be1474da…`, 2 articles, 35,00 EUR, shipping arrêté.
+      `PENDING_PAYMENT → PENDING_STOCK → PENDING_SHIPMENT` en 0,8 s, puis expiration à 12:38:57
+      (54 s plus tard) : `OrderCancelled(TIMEOUT)` → `PaymentRefunded` 35,00 EUR →
+      `StockReleased` × 2 (`SKU-1` quantité 2, `SKU-2` quantité 3), et order-service a journalisé les
+      **trois** compensations. En base : commande `CANCELLED`, `correlation_id` = l'`eventId` de
+      l'`OrderPlaced` (`5b7613db…`), paiement resté `AUTHORIZED` **avec** `refund_id` (une compensation
+      n'est pas un rollback), réservation `RELEASED`, et stock **exactement** revenu à son état d'avant
+      la commande (`SKU-1` 99/1, `SKU-2` 98/2).
+      *Verif infra réelle, §6.4 dans l'ordre inverse* : commande `order-e7cd6ee6…` placée payment et
+      inventory **arrêtés**, expirée en `PENDING_PAYMENT`. `OrderPlaced` à l'offset 6734, `OrderCancelled`
+      à 6735 ; groupe `payment-service` remis à **6735** (`--reset-offsets --to-offset`), donc l'annulation
+      est vue **avant** la demande : `CANCELLATION_REMEMBERED`, ligne `CANCELLED` avec montant, devise,
+      autorisation et motif **tous nuls**. Groupe ensuite rembobiné à **6734** : l'`OrderPlaced` arrive
+      après la mémoire → `ORDER_ALREADY_CANCELLED`, **0 événement publié**, ligne inchangée, `ERROR : 0`.
+      *Limite assumée* : shipping-service ignore `OrderCancelled`. §5.3 ne lui demande rien — une
+      expiration en `PENDING_SHIPMENT` signifie que le `ShipmentCreated` n'est jamais arrivé. Un colis
+      créé dont l'événement traînerait dans un étage de retry ne serait donc pas annulé : c'est un trou
+      connu, hors du périmètre de §5.3, à traiter si la phase 7 donne un état au colis.
 - [ ] **P6-T8** Propagation `correlationId` / `causationId` sur toute la chaîne, via headers Kafka.
       *Vérif* : tracer une commande de bout en bout par son `correlationId` dans Kafka UI.
 - [ ] **P6-T9** `docs/patterns/06-saga-choregraphiee.md` : comparaison chorégraphie / orchestration, pièges d'ordre partiel.

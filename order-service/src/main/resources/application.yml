@@ -177,6 +177,21 @@ spring:
         json.fail.unknown.properties: false
 
 eda:
+  # Le timeout de saga (P6-T7). C'est le seul changement d'etat du projet qu'aucun evenement ne
+  # declenche : une choregraphie n'a pas d'orchestrateur pour constater qu'il ne s'est rien passe.
+  saga:
+    # Sans changement d'etat depuis cette duree, la commande est declaree abandonnee et annulee.
+    # Court ici parce que la chaine complete prend trois secondes ; en production, ce reglage se
+    # lit « combien de temps un client accepte d'attendre sans nouvelle ».
+    timeout: ${SAGA_TIMEOUT:5m}
+    # Frequence du balayage. Un fixedDelay, donc deux tours ne se chevauchent jamais.
+    sweep-interval: ${SAGA_SWEEP_INTERVAL:1m}
+    # PIEGE CLAUDE.md §5 : un fixedDelay part IMMEDIATEMENT au demarrage du contexte. Un delai
+    # initial laisse les consumers reprendre leurs partitions avant qu'on declare quoi que ce
+    # soit abandonne — au redemarrage, TOUTES les commandes en vol paraissent immobiles.
+    initial-delay: ${SAGA_INITIAL_DELAY:30s}
+    # Borne la transaction du balayage, donc la duree des verrous qu'il tient.
+    batch-size: ${SAGA_BATCH_SIZE:100}
   outbox:
     # La latence moyenne de publication vaut la moitie de cet intervalle (mesure en P5-T6).
     poll-interval: ${OUTBOX_POLL_INTERVAL:500ms}

@@ -86,6 +86,29 @@ public record OrderCancelled(
                 detail);
     }
 
+    /**
+     * L'annulation par <b>expiration</b> (§5.3), qu'aucun evenement n'a causee.
+     *
+     * <p>WHY une fabrique distincte : il n'y a pas d'enveloppe d'ou partir — le temps qui passe
+     * n'est pas un fait publie. Passer celle de l'{@code OrderPlaced} a {@link #causedBy}
+     * designerait comme cause l'evenement qui a lance tout le chemin nominal, ce qui est faux.
+     * La correlation, elle, est conservee : c'est la meme affaire, et c'est sur une saga morte
+     * que la trace sert le plus.
+     *
+     * @param correlationId celui de l'affaire, tel que l'agregat l'a garde depuis sa creation.
+     */
+    public static OrderCancelled byTimeout(String correlationId,
+                                           String orderId,
+                                           String customerId,
+                                           String detail) {
+        return new OrderCancelled(
+                EventEnvelope.continuing(TYPE, orderId, VERSION, correlationId),
+                orderId,
+                customerId,
+                TIMEOUT,
+                detail);
+    }
+
     @Override
     public String partitionKey() {
         return orderId;

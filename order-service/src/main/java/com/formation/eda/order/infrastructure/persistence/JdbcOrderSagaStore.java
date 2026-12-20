@@ -1,5 +1,6 @@
 package com.formation.eda.order.infrastructure.persistence;
 
+import com.formation.eda.order.domain.ExpiredSaga;
 import com.formation.eda.order.domain.OrderSaga;
 import com.formation.eda.order.domain.OrderSagaStore;
 import com.formation.eda.order.domain.OrderStatus;
@@ -7,6 +8,8 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 
 import java.sql.ResultSet;
 import java.util.LinkedHashSet;
+import java.time.Duration;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 
@@ -69,6 +72,29 @@ public class JdbcOrderSagaStore implements OrderSagaStore {
              order by sku
             """;
 
+    /**
+     * Les commandes que le temps a abandonnees.
+     *
+     * <p>Le predicat est <b>exactement</b> celui de l'index partiel {@code orders_unfinished_idx}
+     * cree en P6-T5 : sans cette coincidence, Postgres ne pourrait pas s'en servir et le balayage
+     * lirait toute la table a chaque tour. La table des commandes est la seule de ce service qui
+     * grossisse sans fin.
+     *
+     * <p>{@code for update skip locked} : n'importe quelle commande expiree fait l'affaire, et
+     * celle qu'une autre instance tient deja sera annulee par elle. C'est l'inverse exact du
+     * verrou de {@link #LOCK}, qui vise une commande nommee.
+     */
+    private static final String LOCK_EXPIRED = """
+            select order_id, customer_id, status, correlation_id,
+                   extract(epoch from clock_timestamp() - status_changed_at) as stuck_seconds
+              from orders
+             where status not in ('COMPLETED', 'CANCELLED')
+               and status_changed_at < clock_timestamp() - ?::interval
+             order by status_changed_at
+             limit ?
+               for update skip locked
+            """;
+
     private static final String RESERVED_SKUS = """
             select sku
               from order_reservation
@@ -109,6 +135,29 @@ public class JdbcOrderSagaStore implements OrderSagaStore {
                 .param(2, sku)
                 .param(3, quantity)
                 .update() == 1;
+    }
+
+    @Override
+    public List<ExpiredSaga> lockExpired(Duration timeout, int limit) {
+        // WHY l'intervalle en TEXTE caste par Postgres, et non un Instant calcule en Java : la
+        // borne doit etre lue avec l'horloge de la BASE. Deux instances dont les horloges
+        // derivent de quelques secondes annuleraient sinon des commandes a des ages differents,
+        // et le test « expire apres 15 min » deviendrait « expire apres 15 min, a la derive
+        // pres » — exactement le genre d'ecart qu'on ne voit qu'en production.
+        return jdbcClient.sql(LOCK_EXPIRED)
+                .param(1, timeout.toSeconds() + " seconds")
+                .param(2, limit)
+                .query((rs, rowNum) -> new ExpiredSaga(
+                        rs.getString("order_id"),
+                        rs.getString("customer_id"),
+                        OrderStatus.valueOf(rs.getString("status")),
+                        rs.getString("correlation_id"),
+                        // extract(epoch ...) rend des SECONDES, pas un interval : un
+                        // interval Postgres n'a pas de conversion JDBC vers un nombre, et le
+                        // lire en double leverait a l'execution — jamais a la compilation.
+                        Duration.ofMillis(Math.round(
+                                rs.getDouble("stuck_seconds") * 1000))))
+                .list();
     }
 
     @Override

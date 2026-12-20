@@ -28,8 +28,28 @@ public record PaymentRecord(
 
     public static final String AUTHORIZED = "AUTHORIZED";
     public static final String DECLINED = "DECLINED";
+    /**
+     * La commande a ete annulee <b>avant</b> toute decision de paiement (P6-T7, §6.4). Ce n'est
+     * pas une decision de ce service : c'est la memoire qu'il n'y en aura pas.
+     */
+    public static final String CANCELLED = "CANCELLED";
 
     public boolean isAuthorized() {
         return AUTHORIZED.equals(status);
+    }
+
+    public boolean isCancelled() {
+        return CANCELLED.equals(status);
+    }
+
+    /**
+     * La ligne de memoire d'une commande annulee avant toute decision.
+     *
+     * <p>Ni montant ni devise : ce service ne les connait pas — {@code OrderCancelled} n'en
+     * transporte pas, justement parce que c'est lui qui les possede.
+     */
+    public static PaymentRecord cancelled(String orderId, String customerId, Instant decidedAt) {
+        return new PaymentRecord(orderId, customerId, CANCELLED, null, null, null, null,
+                decidedAt);
     }
 }

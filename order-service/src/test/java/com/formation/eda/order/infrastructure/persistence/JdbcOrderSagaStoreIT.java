@@ -1,5 +1,6 @@
 package com.formation.eda.order.infrastructure.persistence;
 
+import com.formation.eda.order.domain.ExpiredSaga;
 import com.formation.eda.order.domain.OrderSaga;
 import com.formation.eda.order.domain.OrderSagaStore;
 import com.formation.eda.order.domain.OrderStatus;
@@ -15,6 +16,7 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
+import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Optional;
@@ -81,10 +83,12 @@ class JdbcOrderSagaStoreIT {
     /** Pose une commande et ses lignes, comme {@code PlaceOrderService} le fait. */
     private static void givenOrder(String orderId, OrderStatus status, String... skus) {
         jdbc.sql("""
-                        insert into orders (order_id, customer_id, status, total_amount, currency)
-                        values (?, ?, ?, 10.00, 'EUR')
+                        insert into orders (order_id, customer_id, status, total_amount,
+                                            currency, correlation_id)
+                        values (?, ?, ?, 10.00, 'EUR', ?)
                         """)
                 .param(1, orderId).param(2, "customer-7").param(3, status.name())
+                .param(4, "correlation-" + orderId)
                 .update();
         for (int i = 0; i < skus.length; i++) {
             jdbc.sql("""
@@ -116,7 +120,7 @@ class JdbcOrderSagaStoreIT {
 
         assertThat(applied).containsExactly(
                 "V1__processed_event.sql", "V2__outbox.sql",
-                "V100__orders.sql", "V101__order_saga.sql");
+                "V100__orders.sql", "V101__order_saga.sql", "V102__order_correlation.sql");
     }
 
     @Test
@@ -293,6 +297,100 @@ class JdbcOrderSagaStoreIT {
      * <p>WHY pas {@code SingleConnectionDataSource} de Spring : il faudrait lui interdire de fermer
      * la connexion, ce qui se dit en une ligne ici et se comprend mieux.
      */
+    // --- P6-T7 : le balayage des commandes expirees ------------------------------------
+
+    /** Vieillit une commande en reculant son horodatage d'etat. */
+    private static void aged(String orderId, Duration by) {
+        jdbc.sql("update orders set status_changed_at = clock_timestamp() - ?::interval"
+                        + " where order_id = ?")
+                .param(1, by.toSeconds() + " seconds").param(2, orderId)
+                .update();
+    }
+
+    @Test
+    @DisplayName("seules les commandes non terminales et immobiles sont prises")
+    void onlyStuckNonTerminalOrdersAreTaken() {
+        givenOrder("order-vieille", OrderStatus.PENDING_PAYMENT, "SKU-A");
+        givenOrder("order-fraiche", OrderStatus.PENDING_STOCK, "SKU-A");
+        givenOrder("order-finie", OrderStatus.COMPLETED, "SKU-A");
+        givenOrder("order-annulee", OrderStatus.CANCELLED, "SKU-A");
+        aged("order-vieille", Duration.ofMinutes(20));
+        aged("order-finie", Duration.ofHours(5));
+        aged("order-annulee", Duration.ofHours(5));
+
+        List<ExpiredSaga> expired = store.lockExpired(Duration.ofMinutes(15), 100);
+
+        // Une commande TERMINEE est immobile pour toujours : c'est normal, et l'annuler serait
+        // la pire des regressions — un OrderCompleted suivi d'un OrderCancelled.
+        assertThat(expired).extracting(ExpiredSaga::orderId).containsExactly("order-vieille");
+    }
+
+    @Test
+    @DisplayName("la commande prise rend sa correlation et son age")
+    void thetakenOrderCarriesItsCorrelationAndAge() {
+        givenOrder("order-1", OrderStatus.PENDING_SHIPMENT, "SKU-A");
+        aged("order-1", Duration.ofMinutes(42));
+
+        ExpiredSaga saga = store.lockExpired(Duration.ofMinutes(15), 100).getFirst();
+
+        // La correlation vient de la BASE : c'est la seule chose qui relie l'annulation par
+        // expiration aux evenements qui l'ont precedee, et aucune enveloppe n'existe pour la
+        // porter.
+        assertThat(saga.correlationId()).isEqualTo("correlation-order-1");
+        assertThat(saga.customerId()).isEqualTo("customer-7");
+        assertThat(saga.status()).isEqualTo(OrderStatus.PENDING_SHIPMENT);
+        // extract(epoch ...) rend des secondes : un interval Postgres n'a pas de conversion
+        // JDBC vers un nombre, et le lire en double leverait a l'EXECUTION seulement.
+        assertThat(saga.stuckFor()).isBetween(Duration.ofMinutes(41), Duration.ofMinutes(43));
+    }
+
+    @Test
+    @DisplayName("le lot est borne, et prend les plus anciennes d'abord")
+    void thebatchIsBoundedAndOldestFirst() {
+        givenOrder("order-a", OrderStatus.PENDING_PAYMENT, "SKU-A");
+        givenOrder("order-b", OrderStatus.PENDING_PAYMENT, "SKU-A");
+        givenOrder("order-c", OrderStatus.PENDING_PAYMENT, "SKU-A");
+        aged("order-a", Duration.ofHours(3));
+        aged("order-b", Duration.ofHours(2));
+        aged("order-c", Duration.ofHours(1));
+
+        assertThat(store.lockExpired(Duration.ofMinutes(15), 2))
+                .extracting(ExpiredSaga::orderId)
+                .containsExactly("order-a", "order-b");
+    }
+
+    @Test
+    @DisplayName("une ligne deja verrouillee est SAUTEE, et non attendue")
+    void analreadyLockedRowIsSkippedNotAwaited() throws Exception {
+        // WHY skip locked ICI alors que lock() ne l'utilise pas : ce sont deux questions
+        // opposees. lock() vise une commande NOMMEE par un evenement — la sauter ferait
+        // conclure qu'elle n'existe pas. Ici n'importe quelle commande expiree fait l'affaire,
+        // et celle qu'une autre instance tient deja sera annulee par elle. Sans skip locked, la
+        // seconde instance ATTENDRAIT, et deux balayages se serialiseraient pour rien.
+        givenOrder("order-prise", OrderStatus.PENDING_PAYMENT, "SKU-A");
+        givenOrder("order-libre", OrderStatus.PENDING_PAYMENT, "SKU-A");
+        aged("order-prise", Duration.ofHours(3));
+        aged("order-libre", Duration.ofHours(2));
+
+        try (Connection connection = dataSource().getConnection()) {
+            connection.setAutoCommit(false);
+            // Une « autre instance » tient la plus ancienne.
+            JdbcClient.create(new SingleConnectionSource(connection))
+                    .sql("select order_id from orders where order_id = 'order-prise' for update")
+                    .query(String.class).single();
+
+            long start = System.currentTimeMillis();
+            List<ExpiredSaga> expired = store.lockExpired(Duration.ofMinutes(15), 100);
+            long waited = System.currentTimeMillis() - start;
+
+            assertThat(expired).extracting(ExpiredSaga::orderId).containsExactly("order-libre");
+            // Et sans attendre : la preuve que c'est bien skip locked et non un verrou relache.
+            assertThat(waited).isLessThan(1_000);
+
+            connection.rollback();
+        }
+    }
+
     private record SingleConnectionSource(Connection connection)
             implements DataSource {
 

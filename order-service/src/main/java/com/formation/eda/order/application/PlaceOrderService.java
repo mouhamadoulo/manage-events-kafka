@@ -71,6 +71,9 @@ public class PlaceOrderService {
                 event.totalAmount(),
                 currency,
                 Instant.now(),
+                // La correlation est celle de l'OrderPlaced qu'on vient de composer : c'est elle
+                // que portera un eventuel OrderCancelled par expiration, des mois plus tard.
+                event.envelope().correlationId(),
                 // Les lignes sont ecrites ICI, dans la meme transaction, parce que c'est elles qui
                 // diront plus tard combien de reponses de stock la commande attend (P6-T5, §6.2).
                 // Les relire depuis OrderPlaced supposerait que ce service consomme son propre

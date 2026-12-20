@@ -56,6 +56,33 @@ public class JdbcInventoryLedger implements InventoryLedger {
              where sku = ?
             """;
 
+    /**
+     * L'inverse exact de {@link #RESERVE}, dans UNE instruction : la somme
+     * {@code available + reserved} est ce que la table garantit, et l'ecrire en deux temps
+     * laisserait entre les deux un etat ou l'article existe en double ou pas du tout.
+     */
+    private static final String RELEASE = """
+            update stock
+               set available = available + ?,
+                   reserved = reserved - ?,
+                   updated_at = clock_timestamp()
+             where sku = ?
+            """;
+
+    /**
+     * La liberation, en une seule instruction conditionnee sur l'etat.
+     *
+     * <p>C'est elle qui decide s'il reste quelque chose a faire : une lecture suivie d'une
+     * ecriture rendrait DEUX fois le stock d'un {@code OrderCancelled} relivre, et l'article
+     * apparaitrait en double dans l'inventaire.
+     */
+    private static final String MARK_RELEASED = """
+            update reservation
+               set status = 'RELEASED'
+             where order_id = ?
+               and status = 'RESERVED'
+            """;
+
     private static final String CLAIM = """
             insert into reservation (order_id, status, sku, decided_at)
             values (?, ?, ?, ?)
@@ -102,6 +129,26 @@ public class JdbcInventoryLedger implements InventoryLedger {
             throw new IllegalStateException(
                     "article " + sku + " introuvable au moment de la reservation");
         }
+    }
+
+    @Override
+    public void release(String sku, int quantity) {
+        int updated = jdbcClient.sql(RELEASE)
+                .param(1, quantity)
+                .param(2, quantity)
+                .param(3, sku)
+                .update();
+        if (updated != 1) {
+            // Meme garde que reserve() : un stock qui se cree a partir de rien est exactement le
+            // genre de panne qu'on ne veut pas decouvrir a l'inventaire.
+            throw new IllegalStateException(
+                    "article " + sku + " introuvable au moment de la liberation");
+        }
+    }
+
+    @Override
+    public boolean markReleased(String orderId) {
+        return jdbcClient.sql(MARK_RELEASED).param(1, orderId).update() == 1;
     }
 
     @Override

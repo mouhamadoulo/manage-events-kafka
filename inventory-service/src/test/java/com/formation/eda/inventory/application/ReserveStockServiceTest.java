@@ -218,6 +218,26 @@ class ReserveStockServiceTest {
         }
     }
 
+    @Test
+    @DisplayName("une commande deja annulee ne reserve rien")
+    void analreadyCancelledOrderReservesNothing() {
+        // §6.4 : l'annulation d'une commande expiree a devance le PaymentAuthorized reste dans
+        // un etage de retry. La memoire occupe la ligne de la commande, donc c'est la CLE
+        // PRIMAIRE qui refuse la reservation — aucune verification prealable n'a ete ajoutee a
+        // ce service, et c'est tout l'interet : pas de fenetre entre lire et ecrire.
+        lines.remember("order-annulee", List.of(new OrderLineSnapshot("SKU-A", 2)));
+        ledger.stock.put("SKU-A", 10);
+        ledger.rememberCancellation("order-annulee", Instant.parse("2026-12-20T10:00:00Z"));
+
+        assertThat(service.reserve(paymentFor("order-annulee",
+                List.of(new OrderLine("SKU-A", 2, new BigDecimal("10.00"))))))
+                .isEqualTo(ReserveStockService.Outcome.ALREADY_DECIDED);
+
+        // Et surtout : le stock n'a pas bouge.
+        assertThat(ledger.stock).containsEntry("SKU-A", 10);
+        assertThat(outboxRepository.written).isEmpty();
+    }
+
     /** Stock et reservations, en memoire. */
     private static final class InMemoryLedger implements InventoryLedger {
 
@@ -236,6 +256,22 @@ class ReserveStockServiceTest {
         @Override
         public void reserve(String sku, int quantity) {
             stock.merge(sku, -quantity, Integer::sum);
+        }
+
+        @Override
+        public void release(String sku, int quantity) {
+            stock.merge(sku, quantity, Integer::sum);
+        }
+
+        @Override
+        public boolean markReleased(String orderId) {
+            Reservation existing = reservations.get(orderId);
+            if (existing == null || !existing.isReserved()) {
+                return false;
+            }
+            reservations.put(orderId, new Reservation(orderId, Reservation.RELEASED, null,
+                    existing.decidedAt()));
+            return true;
         }
 
         @Override

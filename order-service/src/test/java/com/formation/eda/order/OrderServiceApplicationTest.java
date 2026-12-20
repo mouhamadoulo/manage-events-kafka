@@ -13,6 +13,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.ApplicationContext;
+import com.formation.eda.order.application.SagaTimeoutService;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.scheduling.config.ScheduledTask;
 import org.springframework.scheduling.config.ScheduledTaskHolder;
@@ -41,6 +42,10 @@ import static org.assertj.core.api.Assertions.assertThat;
         // et ecrirait dans la base de developpement. Les conteneurs restent ENREGISTRES, donc
         // l'assertion sur les neuf topics tient : seul leur demarrage est supprime.
         "spring.kafka.listener.auto-startup=false",
+        // P6-T7, meme piege que l'outbox plus bas, en pire : sans cette ligne ce test
+        // ANNULERAIT les commandes en attente de la base de developpement, et publierait leurs
+        // OrderCancelled dans le vrai broker. Une annulation ne se defait pas.
+        "eda.saga.initial-delay=1h",
         // Un fixedDelay part IMMEDIATEMENT au demarrage du contexte. Sans cette ligne, ce test
         // publie les lignes en attente de la base de developpement vers le vrai broker — ce
         // qu'il a fait le 2026-12-19, en publiant une ligne qu'aucun test n'avait ecrite. La
@@ -153,6 +158,30 @@ class OrderServiceApplicationTest {
                 .as("les deux taches de l'outbox doivent etre enregistrees : %s", scheduled)
                 .anyMatch(task -> task.contains("OutboxPollingTrigger.poll"))
                 .anyMatch(task -> task.contains("OutboxPurgeTrigger.purge"));
+    }
+
+    // --- P6-T7 : le seul changement d'etat qu'aucun evenement ne declenche -------------------
+
+    @Test
+    @DisplayName("le balayage des commandes expirees est bien ordonnance")
+    void thetimeoutSweepIsScheduled() {
+        // MEME defaut que celui de l'outbox, et encore plus discret : une commande abandonnee
+        // reste simplement en attente, et personne ne vient se plaindre qu'un evenement n'a PAS
+        // ete publie. SagaTimeoutServiceTest appelle sweep() directement : aucun test d'unite ne
+        // peut voir que rien ne l'appelle.
+        Set<String> scheduled = context.getBeansOfType(ScheduledTaskHolder.class).values().stream()
+                .flatMap(holder -> holder.getScheduledTasks().stream())
+                .map(ScheduledTask::toString)
+                .collect(java.util.stream.Collectors.toSet());
+
+        assertThat(scheduled)
+                .as("le balayage des commandes expirees doit etre enregistre : %s", scheduled)
+                .anyMatch(task -> task.contains("SagaTimeoutTrigger.sweep"));
+
+        assertThat(context.getBean(SagaTimeoutService.class)).isNotNull();
+        // Son propre ordonnanceur : le poser sur celui de l'outbox, qui n'a qu'UN thread, ferait
+        // attendre la publication derriere la transaction du balayage — qui ECRIT dans l'outbox.
+        assertThat(context.containsBean("sagaScheduler")).isTrue();
     }
 
     // --- P6-T5 : ce service consomme, maintenant -------------------------------------------

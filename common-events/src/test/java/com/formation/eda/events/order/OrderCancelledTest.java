@@ -119,6 +119,25 @@ class OrderCancelledTest {
     }
 
     @Test
+    @DisplayName("l'expiration garde la correlation et n'invente pas de cause")
+    void anExpirationKeepsTheCorrelationAndClaimsNoCause() {
+        OrderPlaced root = placed();
+
+        OrderCancelled cancelled = OrderCancelled.byTimeout(root.envelope().correlationId(),
+                "order-1", "customer-7", "expiree apres 15 minutes en PENDING_PAYMENT");
+
+        // La trace survit : c'est la meme affaire, et c'est sur une saga MORTE qu'elle sert le
+        // plus — c'est la seule chose qui relie l'annulation aux evenements qui l'ont precedee.
+        assertThat(cancelled.envelope().correlationId())
+                .isEqualTo(root.envelope().correlationId());
+        // Et le causationId est NUL, ce qui est la verite : rien n'a cause cette annulation.
+        // Y mettre l'OrderPlaced designerait comme cause l'evenement qui a lance tout le chemin
+        // nominal, celui-la meme qui n'a PAS abouti.
+        assertThat(cancelled.envelope().causationId()).isNull();
+        assertThat(cancelled.reason()).isEqualTo(OrderCancelled.TIMEOUT);
+    }
+
+    @Test
     @DisplayName("l'evenement se relit tel qu'il a ete ecrit")
     void theEventSurvivesARoundTrip() {
         OrderCancelled cancelled = cancelled();

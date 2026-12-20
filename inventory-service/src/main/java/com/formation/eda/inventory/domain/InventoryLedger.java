@@ -36,5 +36,41 @@ public interface InventoryLedger {
      */
     boolean claim(Reservation reservation);
 
+    /**
+     * Rend au stock une quantite qui avait ete reservee (P6-T7).
+     *
+     * <p>L'inverse exact de {@link #reserve} : {@code available} remonte, {@code reserved}
+     * redescend. Les deux mouvements dans la MEME instruction, parce que la somme des deux est
+     * ce que la table garantit — les ecrire separement laisserait, entre les deux, un etat ou
+     * l'article existe en double ou pas du tout.
+     */
+    void release(String sku, int quantity);
+
+    /**
+     * Marque la reservation d'une commande comme rendue.
+     *
+     * <p>Une seule instruction conditionnee sur l'etat {@code RESERVED}, et c'est ELLE qui decide
+     * s'il reste quelque chose a faire : une lecture suivie d'une ecriture libererait deux fois
+     * le stock d'un {@code OrderCancelled} relivre.
+     *
+     * @return {@code true} si cette livraison est celle qui libere, {@code false} si c'etait
+     *         deja fait ou s'il n'y avait rien de reserve
+     */
+    boolean markReleased(String orderId);
+
+    /**
+     * Retient qu'une commande est annulee alors qu'aucune decision de stock n'a ete prise
+     * (§6.4).
+     *
+     * <p>C'est le MEME {@code claim} : la memoire occupe la ligne de la commande, donc une
+     * reservation qui arriverait apres se heurte a la cle primaire et echoue d'elle-meme.
+     *
+     * @return {@code true} si la memoire a ete posee, {@code false} si la commande avait deja
+     *         une ligne
+     */
+    default boolean rememberCancellation(String orderId, java.time.Instant cancelledAt) {
+        return claim(Reservation.cancelled(orderId, cancelledAt));
+    }
+
     Optional<Reservation> find(String orderId);
 }

@@ -58,6 +58,17 @@ public class OrderEntity {
     private Instant createdAt;
 
     /**
+     * La correlation de l'affaire, depuis son premier evenement.
+     *
+     * <p>WHY la garder sur l'agregat : une commande qui <b>expire</b> doit publier un
+     * {@code OrderCancelled}, et une expiration n'a aucune enveloppe d'ou partir. Sans cette
+     * colonne, l'annulation naitrait avec une correlation neuve et la trace serait coupee
+     * exactement la ou elle sert le plus : sur la saga qui est morte (P6-T7).
+     */
+    @Column(name = "correlation_id", nullable = false, length = 64)
+    private String correlationId;
+
+    /**
      * Les lignes de la commande (P6-T5).
      *
      * <p>Elles existent pour UNE raison : savoir combien de reponses de stock la commande attend.
@@ -80,13 +91,14 @@ public class OrderEntity {
 
     public OrderEntity(String orderId, String customerId, String status,
                        BigDecimal totalAmount, String currency, Instant createdAt,
-                       List<OrderLineEmbeddable> lines) {
+                       String correlationId, List<OrderLineEmbeddable> lines) {
         this.orderId = orderId;
         this.customerId = customerId;
         this.status = status;
         this.totalAmount = totalAmount;
         this.currency = currency;
         this.createdAt = createdAt;
+        this.correlationId = correlationId;
         this.lines = new ArrayList<>(lines);
     }
 
@@ -112,6 +124,10 @@ public class OrderEntity {
 
     public Instant getCreatedAt() {
         return createdAt;
+    }
+
+    public String getCorrelationId() {
+        return correlationId;
     }
 
     public List<OrderLineEmbeddable> getLines() {

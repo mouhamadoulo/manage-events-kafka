@@ -8,7 +8,7 @@ import com.formation.eda.events.payment.PaymentRefunded;
 import com.formation.eda.kafka.outbox.OutboxRecord;
 import com.formation.eda.kafka.outbox.OutboxRepository;
 import com.formation.eda.kafka.outbox.OutboxWriter;
-import com.formation.eda.kafka.reliability.NonRetryableEventException;
+import com.formation.eda.kafka.reliability.TransientProcessingException;
 import com.formation.eda.payment.domain.PaymentLedger;
 import com.formation.eda.payment.domain.PaymentRecord;
 import org.junit.jupiter.api.DisplayName;
@@ -144,14 +144,58 @@ class RefundPaymentServiceTest {
     }
 
     @Test
-    @DisplayName("une commande sans aucune decision de paiement part en DLT, elle n'est pas ignoree")
-    void anOrderWithoutAnyDecisionIsNotIgnored() {
-        // Sortir normalement marquerait l'evenement traite, et la commande resterait annulee avec
-        // un paiement peut-etre autorise une seconde plus tard que PLUS RIEN ne rembourserait.
-        // C'est la memoire d'annulation de P6-T7 ; en attendant, elle doit se voir.
-        assertThatThrownBy(() -> service.refund(cancelled("order-5", OrderCancelled.TIMEOUT)))
-                .isInstanceOf(NonRetryableEventException.class)
-                .hasMessageContaining("P6-T7");
+    @DisplayName("une annulation sans decision prealable est MEMORISEE, pas ignoree")
+    void acancellationWithoutAnyDecisionIsRemembered() {
+        // §6.4. Sortir normalement marquerait l'evenement traite, et la commande resterait
+        // annulee avec un paiement autorise une seconde plus tard que PLUS RIEN ne rembourserait.
+        assertThat(service.refund(cancelled("order-5", OrderCancelled.TIMEOUT)))
+                .isEqualTo(RefundPaymentService.Outcome.CANCELLATION_REMEMBERED);
+
+        // Rien a rembourser, donc rien a publier : la memoire n'est pas un fait metier, c'est
+        // une precaution interne a ce service.
+        assertThat(publishedTypes()).isEmpty();
+        assertThat(ledger.find("order-5")).get()
+                .extracting(PaymentRecord::status).isEqualTo(PaymentRecord.CANCELLED);
+    }
+
+    @Test
+    @DisplayName("la memoire posee fait refuser l'autorisation qui arrive apres")
+    void therememberedCancellationBlocksTheLateAuthorization() {
+        // LE scenario de §6.4, bout en bout : l'OrderCancelled double l'OrderPlaced reste dans un
+        // etage de retry. Sans la memoire, ce service autoriserait une commande morte et
+        // debiterait un client que plus aucun evenement ne viendrait rembourser.
+        service.refund(cancelled("order-6", OrderCancelled.TIMEOUT));
+
+        // C'est la CLE PRIMAIRE qui refuse, pas une verification : la memoire occupe la ligne.
+        assertThat(ledger.claim(new PaymentRecord("order-6", "customer-7",
+                PaymentRecord.AUTHORIZED, new BigDecimal("120.00"), "EUR", "auth-tardive", null,
+                Instant.parse("2026-12-20T10:00:00Z")))).isFalse();
+    }
+
+    @Test
+    @DisplayName("une annulation relivree ne repose pas la memoire")
+    void aredeliveredCancellationDoesNotRewriteTheMemo() {
+        service.refund(cancelled("order-7", OrderCancelled.TIMEOUT));
+
+        assertThat(service.refund(cancelled("order-7", OrderCancelled.TIMEOUT)))
+                .isEqualTo(RefundPaymentService.Outcome.CANCELLATION_REMEMBERED);
+
+        assertThat(publishedTypes()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("une decision arrivee pendant la memorisation fait reessayer")
+    void adecisionLandingDuringTheMemoIsRetried() {
+        // La fenetre entre la lecture et l'ecriture est etroite, pas inexistante : un autre
+        // thread traitant l'OrderPlaced depuis .retry-1 peut inserer sa decision entre les deux.
+        // Le prochain passage la lira et remboursera — c'est a cela que servent les etages.
+        ledger.claimOnNextFind(() -> ledger.claim(new PaymentRecord("order-8", "customer-7",
+                PaymentRecord.AUTHORIZED, new BigDecimal("120.00"), "EUR", "auth-course", null,
+                Instant.parse("2026-12-20T10:00:00Z"))));
+
+        assertThatThrownBy(() -> service.refund(cancelled("order-8", OrderCancelled.TIMEOUT)))
+                .isInstanceOf(TransientProcessingException.class)
+                .hasMessageContaining("order-8");
 
         assertThat(publishedTypes()).isEmpty();
     }
@@ -162,6 +206,12 @@ class RefundPaymentServiceTest {
 
         private final Map<String, PaymentRecord> records = new TreeMap<>();
         private final Map<String, String> refunds = new TreeMap<>();
+        private Runnable afterNextFind;
+
+        /** Simule une ecriture concurrente glissee entre la lecture et la prise. */
+        void claimOnNextFind(Runnable concurrent) {
+            this.afterNextFind = concurrent;
+        }
 
         String refundOf(String orderId) {
             return refunds.get(orderId);
@@ -183,7 +233,13 @@ class RefundPaymentServiceTest {
 
         @Override
         public Optional<PaymentRecord> find(String orderId) {
-            return Optional.ofNullable(records.get(orderId));
+            Optional<PaymentRecord> found = Optional.ofNullable(records.get(orderId));
+            if (afterNextFind != null) {
+                Runnable concurrent = afterNextFind;
+                afterNextFind = null;
+                concurrent.run();
+            }
+            return found;
         }
     }
 

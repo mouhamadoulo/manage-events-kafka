@@ -109,7 +109,7 @@ class SingleTransactionIT {
     void aFailureAfterTheOutboxInsertRollsBackTheOrderToo() {
         assertThatThrownBy(() -> transactions.executeWithoutResult(status -> {
             orders.save(new OrderEntity("order-rollback", "customer-1", "PENDING_PAYMENT",
-                    new BigDecimal("9.90"), "EUR", Instant.now(),
+                    new BigDecimal("9.90"), "EUR", Instant.now(), "correlation-rollback",
                     List.of(new OrderLineEmbeddable("SKU-1", 1, new BigDecimal("9.90")))));
 
             // LE point du test : sans ce flush, l'INSERT orders resterait dans le contexte de
