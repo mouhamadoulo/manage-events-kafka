@@ -1,5 +1,6 @@
 package com.formation.eda.payment.domain;
 
+import java.time.Instant;
 import java.util.Optional;
 
 /**
@@ -27,6 +28,23 @@ public interface PaymentLedger {
      *         decision, auquel cas rien n'a ete modifie.
      */
     boolean claim(PaymentRecord record);
+
+    /**
+     * Inscrit le remboursement de cette commande, si personne ne l'a deja fait.
+     *
+     * <p>Meme forme que {@link #claim} et pour la meme raison : la <b>verification</b> et
+     * l'<b>ecriture</b> sont une seule instruction. Un {@code find} suivi d'un {@code update}
+     * laisserait deux consumers du meme groupe conclure tous les deux « pas encore rembourse », et
+     * le client serait credite deux fois — le symetrique exact du double debit.
+     *
+     * <p>C'est ce qui rend la compensation <b>idempotente par construction</b> (§5.3), et une
+     * compensation qui ne l'est pas ne vaut rien : {@code OrderCancelled} peut etre relivre, et le
+     * sera.
+     *
+     * @return vrai si ce remboursement vient d'etre inscrit ; faux si la ligne en portait deja un,
+     *         ou si cette commande n'a aucune autorisation a defaire.
+     */
+    boolean refund(String orderId, String refundId, Instant refundedAt);
 
     Optional<PaymentRecord> find(String orderId);
 }

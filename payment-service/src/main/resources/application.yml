@@ -69,14 +69,14 @@ spring:
       # listener, l'offset n'est jamais commite, et la partition est bloquee pour toujours.
       value-deserializer: ${VALUE_DESERIALIZER:org.springframework.kafka.support.serializer.ErrorHandlingDeserializer}
       properties:
-        spring.deserializer.value.delegate.class: io.confluent.kafka.serializers.json.KafkaJsonSchemaDeserializer
-        # Le wire format dit QUEL schema a servi, pas quelle classe Java instancier.
-        #
-        # LIMITE ASSUMEE DE P6-T2 : une seule classe par consumer. Ce service ne lit aujourd'hui
-        # qu'OrderPlaced sur ce topic. Des que shop.order.events.v1 portera OrderCancelled
-        # (P6-T5), cette propriete ne suffira plus : il faudra aiguiller sur l'en-tete eventType
-        # via EventTypeRegistry. La dette est notee dans docs/saga-commande.md §7.
-        json.value.type: com.formation.eda.events.order.OrderPlaced
+        # CHANGE EN P6-T6, et c'etait une REGRESSION a reparer : json.value.type ne designe
+        # qu'UNE classe Java, et shop.order.events.v1 en porte trois depuis que P6-T5 y publie
+        # OrderCompleted. Le second type arrivait au constructeur compact d'OrderPlaced, levait,
+        # et un evenement parfaitement valide partait en DLT EN SE FAISANT PASSER POUR UNE PANNE
+        # (constate le 2026-12-19 a 19:06:02 sur shop.order.events.v1.dlt). Le type logique vient
+        # maintenant de l'en-tete eventType — a defaut, d'envelope.eventType dans le payload — et
+        # la classe a construire de EventTypeRegistry.
+        spring.deserializer.value.delegate.class: com.formation.eda.kafka.json.EventTypeRoutingDeserializer
         json.fail.invalid.schema: true
         # Defaut true : un champ inconnu ferait echouer la lecture. A false, un consumer qui n'a
         # pas encore le nouveau schema ignore les champs ajoutes — c'est ce qui rend l'evolution

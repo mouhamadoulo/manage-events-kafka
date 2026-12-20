@@ -4,6 +4,7 @@ import com.formation.eda.kafka.outbox.OutboxWriter;
 import com.formation.eda.kafka.reliability.IdempotentRecordInterceptor;
 import com.formation.eda.kafka.reliability.ProcessedEventStore;
 import com.formation.eda.payment.application.AuthorizePaymentService;
+import com.formation.eda.payment.application.RefundPaymentService;
 import com.formation.eda.payment.domain.PaymentLedger;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -51,6 +52,9 @@ class PaymentServiceApplicationTest {
 
     @Autowired
     private PaymentLedger paymentLedger;
+
+    @Autowired
+    private RefundPaymentService refundPaymentService;
 
     @Autowired
     private OutboxWriter outboxWriter;
@@ -175,5 +179,32 @@ class PaymentServiceApplicationTest {
                 .as("les taches de l'outbox doivent etre enregistrees : %s", scheduled)
                 .anyMatch(task -> task.contains("OutboxPollingTrigger.poll"))
                 .anyMatch(task -> task.contains("OutboxPurgeTrigger.purge"));
+    }
+
+    @Test
+    @DisplayName("le deserialiseur configure aiguille sur l'en-tete eventType")
+    void theConfiguredDeserializerRoutesOnTheEventType() {
+        // REGRESSION REELLE, reparee en P6-T6 : ce service lit shop.order.events.v1, qui porte
+        // trois types depuis que P6-T5 y publie OrderCompleted. Avec json.value.type, les deux
+        // autres arrivaient au constructeur compact d'OrderPlaced, levaient, et un evenement
+        // parfaitement valide partait en DLT EN SE FAISANT PASSER POUR UNE PANNE — constate le
+        // 2026-12-19 a 19:06:02 sur shop.order.events.v1.dlt. La configuration est la seule chose
+        // qui l'empeche, et une configuration ne se compile pas : d'ou ce test.
+        String delegate = context.getEnvironment().getProperty(
+                "spring.kafka.consumer.properties.spring.deserializer.value.delegate.class");
+
+        assertThat(delegate)
+                .isEqualTo("com.formation.eda.kafka.json.EventTypeRoutingDeserializer");
+        assertThat(ClassUtils.isPresent(delegate, getClass().getClassLoader())).isTrue();
+        // Et aucun type epingle : la propriete et l'aiguillage s'excluent, et la laisser donnerait
+        // l'illusion d'un filet.
+        assertThat(context.getEnvironment()
+                .getProperty("spring.kafka.consumer.properties.json.value.type")).isNull();
+    }
+
+    @Test
+    @DisplayName("la compensation est cablee")
+    void theCompensationIsWiredIn() {
+        assertThat(refundPaymentService).isNotNull();
     }
 }

@@ -164,6 +164,14 @@ class AuthorizePaymentServiceTest {
         }
 
         @Override
+        public boolean refund(String orderId, String refundId, Instant refundedAt) {
+            // Hors sujet pour ce cas d'usage : l'autorisation ne rembourse rien. Repondre false
+            // plutot que lever, pour qu'un appel accidentel se voie comme « rien a defaire » et
+            // non comme une panne de la doublure.
+            return false;
+        }
+
+        @Override
         public Optional<PaymentRecord> find(String orderId) {
             return Optional.ofNullable(rows.get(orderId));
         }

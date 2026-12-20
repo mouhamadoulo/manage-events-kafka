@@ -1,0 +1,103 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "PaymentRefunded",
+  "description": "Une autorisation a ete compensee par un second mouvement. Pas un rollback : le debit reste dans l'historique du client.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "envelope",
+    "orderId",
+    "customerId",
+    "amount",
+    "currency",
+    "authorizationId",
+    "refundId"
+  ],
+  "properties": {
+    "envelope": {
+      "$ref": "#/definitions/EventEnvelope"
+    },
+    "orderId": {
+      "description": "Commande concernee. Sert aussi de cle de partition.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "customerId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "amount": {
+      "description": "Montant rembourse, repris de la ligne de paiement et non recalcule. L'echelle fait partie de l'information : voir le piege valueToTree dans CLAUDE.md §5.",
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "currency": {
+      "type": "string",
+      "pattern": "^[A-Z]{3}$"
+    },
+    "authorizationId": {
+      "description": "L'autorisation compensee. Sans elle, le remboursement est un mouvement sans origine.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "refundId": {
+      "description": "Reference du remboursement. Distincte de l'autorisation : c'est un second mouvement.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    }
+  },
+  "definitions": {
+    "EventEnvelope": {
+      "description": "Enveloppe technique commune a tous les evenements (cf. CLAUDE.md §4).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "eventId",
+        "eventType",
+        "occurredAt",
+        "correlationId",
+        "aggregateId",
+        "version"
+      ],
+      "properties": {
+        "eventId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "eventType": {
+          "type": "string",
+          "minLength": 1
+        },
+        "occurredAt": {
+          "description": "Instant du fait metier, en ISO-8601 UTC. Distinct du timestamp Kafka du record.",
+          "type": "string",
+          "format": "date-time"
+        },
+        "correlationId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "causationId": {
+          "description": "eventId de la cause. Jamais null ici : un evenement de paiement a toujours une cause.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "aggregateId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "description": "Version du CONTRAT de l'evenement, pas la sequence de l'agregat.",
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    }
+  }
+}

@@ -87,7 +87,8 @@ class JdbcPaymentLedgerIT {
                 .query(String.class).list();
 
         assertThat(applied).containsExactly(
-                "V1__processed_event.sql", "V2__outbox.sql", "V100__payment.sql");
+                "V1__processed_event.sql", "V2__outbox.sql", "V100__payment.sql",
+                "V101__payment_refund.sql");
     }
 
     @Test
@@ -189,6 +190,89 @@ class JdbcPaymentLedgerIT {
         assertThat(planWithSequentialScansDisabled(query))
                 .contains("payment_declined_reason_idx");
     }
+    // --- le remboursement (P6-T6) ----------------------------------------------------------
+
+    @Test
+    @DisplayName("un remboursement s'inscrit une fois, le second appel ne change rien")
+    void arefundIsWrittenOnceAndOnlyOnce() {
+        ledger.claim(authorized("order-r1"));
+
+        assertThat(ledger.refund("order-r1", "refund-1", Instant.parse("2026-12-19T12:00:00Z")))
+                .isTrue();
+        // Le second appel rend FAUX, il ne leve pas et n'ecrase pas : c'est le cas normal d'un
+        // OrderCancelled relivre, et c'est ce qui empeche de crediter le client deux fois.
+        assertThat(ledger.refund("order-r1", "refund-2", Instant.parse("2026-12-19T13:00:00Z")))
+                .isFalse();
+
+        assertThat(jdbc.sql("select refund_id from payment where order_id = 'order-r1'")
+                .query(String.class).single())
+                .isEqualTo("refund-1");
+    }
+
+    @Test
+    @DisplayName("le statut d'autorisation survit au remboursement")
+    void theAuthorizedStatusSurvivesTheRefund() {
+        ledger.claim(authorized("order-r2"));
+        ledger.refund("order-r2", "refund-3", Instant.parse("2026-12-19T12:00:00Z"));
+
+        // Une compensation n'est pas un rollback : le debit a eu lieu, il reste dans l'historique
+        // du client, et un second mouvement le compense. Ecraser le statut effacerait le premier.
+        PaymentRecord relu = ledger.find("order-r2").orElseThrow();
+        assertThat(relu.status()).isEqualTo(PaymentRecord.AUTHORIZED);
+        assertThat(relu.authorizationId()).isEqualTo("auth-1");
+    }
+
+    @Test
+    @DisplayName("un refus de paiement n'a rien a rembourser")
+    void adeclinedPaymentCannotBeRefunded() {
+        ledger.claim(declined("order-r3"));
+
+        // Rend FAUX plutot que de lever : pour l'appelant, « rien a defaire » et « deja defait »
+        // appellent la meme reponse — ne rien publier.
+        assertThat(ledger.refund("order-r3", "refund-4", Instant.parse("2026-12-19T12:00:00Z")))
+                .isFalse();
+    }
+
+    @Test
+    @DisplayName("une commande inconnue ne se rembourse pas")
+    void anUnknownOrderCannotBeRefunded() {
+        assertThat(ledger.refund("order-absente", "refund-5", Instant.EPOCH)).isFalse();
+    }
+
+    @Test
+    @DisplayName("la base refuse un remboursement a moitie ecrit")
+    void thedatabaseRefusesAHalfWrittenRefund() {
+        ledger.claim(authorized("order-r4"));
+
+        // La contrainte est dans la base et pas seulement dans le code : une reference de
+        // remboursement sans date, ou l'inverse, est un remboursement dont on ne peut plus dire
+        // s'il a eu lieu. Il doit echouer la ou il s'ecrit.
+        assertThatThrownBy(() -> jdbc
+                .sql("update payment set refund_id = 'refund-6' where order_id = 'order-r4'")
+                .update())
+                .hasMessageContaining("payment_refund_shape");
+    }
+
+    @Test
+    @DisplayName("payment n'a qu'UNE contrainte unique : celle que le on conflict arbitre")
+    void paymentHasExactlyOneUniqueIndex() {
+        // PIEGE CLAUDE.md §5, paye sur shipment en P6-T4 : « on conflict (x) do nothing » ne
+        // designe qu'UN arbitre, et une seconde contrainte unique fait LEVER l'instruction sous
+        // concurrence, au lieu d'ecrire 0 ligne. L'index de refund_id doit donc rester NON unique.
+        List<String> uniqueIndexes = jdbc.sql("""
+                select indexname from pg_indexes
+                 where tablename = 'payment' and indexdef like '%UNIQUE%'
+                 order by indexname
+                """).query(String.class).list();
+
+        assertThat(uniqueIndexes).containsExactly("payment_pkey");
+    }
+
+    private static PaymentRecord declined(String orderId) {
+        return new PaymentRecord(orderId, "customer-7", PaymentRecord.DECLINED,
+                new BigDecimal("120.00"), "EUR", null, "LIMIT_EXCEEDED", Instant.EPOCH);
+    }
+
     /** Le plan de {@code query} sur une connexion ou le balayage sequentiel est desactive. */
     private static String planWithSequentialScansDisabled(String query) {
         StringBuilder plan = new StringBuilder();

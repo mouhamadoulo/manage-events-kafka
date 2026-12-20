@@ -1,9 +1,13 @@
 package com.formation.eda.order.application;
 
+import com.formation.eda.events.EventEnvelope;
 import com.formation.eda.events.Topics;
 import com.formation.eda.events.inventory.StockReserved;
+import com.formation.eda.events.inventory.StockUnavailable;
+import com.formation.eda.events.order.OrderCancelled;
 import com.formation.eda.events.order.OrderCompleted;
 import com.formation.eda.events.payment.PaymentAuthorized;
+import com.formation.eda.events.payment.PaymentDeclined;
 import com.formation.eda.events.shipping.ShipmentCreated;
 import com.formation.eda.kafka.outbox.OutboxWriter;
 import com.formation.eda.kafka.reliability.NonRetryableEventException;
@@ -50,7 +54,9 @@ import java.util.TreeSet;
  * <p><b>Aucun evenement n'est publie aux transitions intermediaires.</b> « La commande attend le
  * stock » n'interesse personne d'autre que ce service ; publier chaque pas transformerait la saga
  * en bavardage et ferait de l'etat interne un contrat. Seules les transitions <b>terminales</b> en
- * produisent un : {@code OrderCompleted} ici, {@code OrderCancelled} en P6-T6.
+ * produisent un, et ce sont les deux seules sorties de la saga : {@code OrderCompleted} quand elle
+ * aboutit, {@code OrderCancelled} quand elle echoue — et c'est ce second evenement qui declenche
+ * <b>toutes</b> les compensations (§5, ADR-004).
  */
 public class AdvanceOrderService {
 
@@ -171,6 +177,102 @@ public class AdvanceOrderService {
         return Outcome.ADVANCED;
     }
 
+    // --- la branche de compensation (§5) ---------------------------------------------------
+
+    @Transactional
+    public Outcome onPaymentDeclined(PaymentDeclined declined) {
+        // §5.1 : aucune ressource n'a ete engagee, le stock n'a pas ete touche. C'est le chemin le
+        // plus simple, et c'est pourquoi l'ordre des etapes compte — payer AVANT de reserver rend
+        // ce chemin gratuit.
+        return cancel(declined.orderId(), declined.envelope(), OrderStatus.PENDING_PAYMENT,
+                PaymentDeclined.TYPE, OrderCancelled.PAYMENT_DECLINED,
+                "paiement refuse : " + declined.reason());
+    }
+
+    @Transactional
+    public Outcome onStockUnavailable(StockUnavailable unavailable) {
+        // §5.2 : le paiement a ete autorise, il DOIT etre compense. Et pas de StockReleased a
+        // demander ici : la reservation est tout ou rien (§6), donc quand une ligne manque, aucune
+        // n'a ete posee.
+        return cancel(unavailable.orderId(), unavailable.envelope(), OrderStatus.PENDING_STOCK,
+                StockUnavailable.TYPE, OrderCancelled.STOCK_UNAVAILABLE,
+                unavailable.sku() + " : " + unavailable.requested() + " demandes, "
+                        + unavailable.available() + " disponibles");
+    }
+
+    /**
+     * Annule la commande, depuis l'etat non terminal ou elle se trouve, et publie le fait.
+     *
+     * <p><b>Ce n'est pas la meme classification que {@link #situation}</b>, et c'est pour cela que
+     * le code n'est pas partage : une reponse d'echec n'a pas d'etat « deja depasse ». Elle vise un
+     * etat precis, et au-dela de cet etat elle est une <b>contradiction</b> — un refus de paiement
+     * sur une commande deja payee, une rupture sur un article deja servi. Personne ne rendra
+     * coherent en reessayant deux faits qui s'excluent : la DLT est le bon endroit, et bruyamment.
+     *
+     * <p>Le seul etat ou cette methode ne fait rien est {@code CANCELLED} lui-meme, et c'est le cas
+     * <b>normal</b> d'une commande a plusieurs lignes : {@code inventory-service} publie un
+     * {@code StockUnavailable} par article manquant, et il n'y a qu'une commande a annuler.
+     */
+    private Outcome cancel(String orderId,
+                           EventEnvelope cause,
+                           OrderStatus required,
+                           String eventType,
+                           String reason,
+                           String detail) {
+        OrderSaga saga = orders.lock(orderId).orElseThrow(() -> new NonRetryableEventException(
+                "commande " + orderId + " inconnue de ce service : " + eventType
+                        + " ne peut pas etre en avance, order-service ecrit la commande AVANT de"
+                        + " publier OrderPlaced"));
+
+        if (saga.status() == OrderStatus.CANCELLED) {
+            log.info("commande {} deja CANCELLED : {} n'ajoute rien, aucune publication",
+                    orderId, eventType);
+            // Republier serait un DOUBLON METIER : un second OrderCancelled avec un autre eventId,
+            // que l'idempotence des consumers ne saurait pas reconnaitre, donc n remboursements
+            // demandes pour un seul paiement.
+            return Outcome.ALREADY_APPLIED;
+        }
+
+        if (saga.status() == OrderStatus.COMPLETED) {
+            throw new NonRetryableEventException(
+                    "commande " + orderId + " deja COMPLETED : " + eventType + " voudrait annuler"
+                            + " une commande expediee. Un etat terminal ne se rouvre jamais");
+        }
+
+        if (saga.status().rank() < required.rank()) {
+            // Trop tot, et le desordre vaut aussi pour la branche d'echec : annuler ici laisserait
+            // une commande annulee dont le paiement serait autorise juste apres, sans que personne
+            // n'ait vu d'autorisation a defaire.
+            log.warn("{} arrive trop tot pour la commande {} : etat {}, attendu {} — report",
+                    eventType, orderId, saga.status(), required);
+            throw new TransientProcessingException(
+                    "commande " + orderId + " en " + saga.status() + " : " + eventType
+                            + " attend " + required + ", on reessaiera");
+        }
+
+        if (saga.status().rank() > required.rank()) {
+            throw new NonRetryableEventException(
+                    "commande " + orderId + " en " + saga.status() + " : " + eventType
+                            + " visait " + required + " — les deux faits s'excluent, reessayer ne"
+                            + " les rendra pas coherents");
+        }
+
+        advance(saga, saga.status(), OrderStatus.CANCELLED);
+
+        // Meme transaction que le changement d'etat : une commande annulee dont l'evenement
+        // manquerait serait un client debite que plus rien ne rembourserait, et il n'y a aucun
+        // orchestrateur pour s'en apercevoir.
+        outbox.write(Topics.ORDER_EVENTS, OrderCancelled.causedBy(
+                cause, saga.orderId(), saga.customerId(), reason, detail));
+
+        // WARN et non ERROR : une commande annulee est un resultat metier, pas une panne. Mais pas
+        // INFO non plus — c'est la ligne qu'on cherchera pour comprendre pourquoi un client n'a
+        // jamais recu son colis.
+        log.warn("commande {} annulee ({}) : {} -> {}, OrderCancelled ecrit — {}",
+                saga.orderId(), reason, saga.status(), OrderStatus.CANCELLED, detail);
+        return Outcome.ADVANCED;
+    }
+
     /**
      * Verrouille la commande et classe l'evenement par rapport a son etat.
      *
@@ -189,11 +291,13 @@ public class AdvanceOrderService {
             // §6.4 : ni ignorer — le client a peut-etre ete debite et personne ne le saurait —, ni
             // rouvrir : un etat terminal qui se rouvre n'est plus terminal, et le client a deja
             // recu son annulation. La seule reponse juste est de COMPENSER, et la compensation est
-            // declenchee par OrderCancelled (ADR-004), en P6-T6. En attendant, la DLT est le bon
-            // endroit : visible, rejouable, et pas perdu en silence.
+            // declenchee par OrderCancelled (ADR-004), deja publie a l'annulation. Republier le
+            // serait un doublon metier ; refuser cette ressource arrivee trop tard est le
+            // travail de P6-T7 (la memoire d'annulation chez les participants). En attendant,
+            // la DLT est le bon endroit : visible, rejouable, pas perdu en silence.
             throw new NonRetryableEventException(
                     "commande " + orderId + " deja CANCELLED : " + eventType + " arrive apres un"
-                            + " etat terminal, a compenser (P6-T6), pas a appliquer");
+                            + " etat terminal : a compenser, pas a appliquer");
         }
 
         if (saga.status() == OrderStatus.COMPLETED || saga.status().rank() > required.rank()) {

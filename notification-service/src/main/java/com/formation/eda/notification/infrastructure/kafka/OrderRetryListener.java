@@ -1,7 +1,7 @@
 package com.formation.eda.notification.infrastructure.kafka;
 
 import com.formation.eda.events.Topics;
-import com.formation.eda.events.order.OrderPlaced;
+import com.formation.eda.events.DomainEvent;
 import com.formation.eda.kafka.reliability.ConsumerReliabilityProperties;
 import com.formation.eda.kafka.reliability.RetryStageSupport;
 import com.formation.eda.notification.application.OrderNotificationHandler;
@@ -62,7 +62,7 @@ public class OrderRetryListener {
             topics = Topics.ORDER_EVENTS_RETRY_1,
             groupId = "${spring.kafka.consumer.group-id}",
             containerFactory = "retryContainerFactory")
-    public void onFirstRetryStage(ConsumerRecord<String, OrderPlaced> record) {
+    public void onFirstRetryStage(ConsumerRecord<String, DomainEvent> record) {
         process(record);
     }
 
@@ -70,11 +70,11 @@ public class OrderRetryListener {
             topics = Topics.ORDER_EVENTS_RETRY_2,
             groupId = "${spring.kafka.consumer.group-id}",
             containerFactory = "retryContainerFactory")
-    public void onSecondRetryStage(ConsumerRecord<String, OrderPlaced> record) {
+    public void onSecondRetryStage(ConsumerRecord<String, DomainEvent> record) {
         process(record);
     }
 
-    private void process(ConsumerRecord<String, OrderPlaced> record) {
+    private void process(ConsumerRecord<String, DomainEvent> record) {
         retryStageSupport.requireDue(record);
         log.info("reessai depuis {} partition={} offset={}",
                 record.topic(), record.partition(), record.offset());

@@ -5,13 +5,16 @@
 > implémentent.
 > Décisions structurantes : [ADR-004](adr/ADR-004-compensation-par-evenements.md).
 
-**État d'implémentation au 2026-12-19, après P6-T5** : **le chemin nominal est complet et bouclé**,
-d'`OrderPlaced` à `OrderCompleted`. `payment-service` (P6-T2), `inventory-service` (P6-T3),
-`shipping-service` (P6-T4) et `order-service` (P6-T5) consomment, décident et publient par l'outbox,
-et les cinq états de §2 existent tous en base. Restent **à construire** : les compensations (P6-T6)
-et le timeout (P6-T7) — donc tout ce qui suit sur `OrderCancelled`, `PaymentRefunded` et
-`StockReleased`. En attendant, `PaymentDeclined` et `StockUnavailable` partent en DLT plutôt que
-d'être marqués traités : voir la note de P6-T5 dans [TASKS.md](TASKS.md).
+**État d'implémentation au 2026-12-20, après P6-T6** : le chemin nominal est complet et bouclé
+(`OrderPlaced` → `OrderCompleted`), **et les deux premiers chemins d'échec aussi** — §5.1 (paiement
+refusé, rien à compenser) et §5.2 (stock indisponible, remboursement). `OrderCancelled` et
+`PaymentRefunded` existent, les cinq états de §2 sont atteignables, et `order-service` journalise la
+confirmation de compensation sans la stocker (pas d'état `REFUNDING`, §2).
+Reste **à construire** : l'**expiration** (§5.3, P6-T7), et avec elle les deux choses qui n'ont de
+sens que là — `StockReleased` (§5.2 l'exclut : la réservation est tout ou rien) et la **mémoire
+d'annulation** de §6.4, qui permet à un participant de refuser une réponse arrivant après
+l'annulation. En attendant, une annulation sans décision de paiement part en DLT plutôt que d'être
+marquée traitée.
 Ce document a été écrit **avant** le code, et n'a pas été réécrit depuis : ce que P6-T2 à P6-T4 ont
 dû en écarter est noté dans [TASKS.md](TASKS.md), tâche par tâche.
 
@@ -278,7 +281,7 @@ service à traiter l'événement le marquerait pour tous les autres.
 | **P6-T3** | `inventory-service` : stock en base, réservation **tout ou rien** par commande, faits par `sku` (§6.3). **Fait le 2026-12-19.** A exigé un désérialiseur qui aiguille sur `eventType` et une projection locale des lignes de commande : [ADR-005](adr/ADR-005-projection-locale-et-attente-causale.md) |
 | **P6-T4** | `shipping-service` : `StockReserved` complets → `ShipmentCreated`. **Fait le 2026-12-19.** Premier traitement né d'un **comptage** et non d'un fait unique : le comptage idempotent de §6.2 est donc arrivé ici, pas en P6-T5 — `shipping-service` est le service qui a besoin de savoir si le dernier article est arrivé |
 | **P6-T5** | la machine à états de l'agrégat `Order`, tolérante au désordre, avec le **comptage idempotent** des réservations (§6.2). **Fait le 2026-12-19.** Trois classements seulement : état visé atteint (appliquer), devant (lever, donc attendre dans un étage de retry), derrière (relivraison, ne rien faire). Les transitions passent par un `select ... for update` : trois threads de conteneur peuvent traiter trois événements de la même commande |
-| **P6-T6** | la branche de compensation complète, `StockReleased` compris (§5.2, §5.3) |
+| **P6-T6** | la branche de compensation complète, `StockReleased` compris (§5.2, §5.3) | **Fait le 2026-12-20.** Pas de commande `RefundPayment` (ADR-004) : un seul fait, `OrderCancelled`, portant un motif énuméré, et chaque participant décide seul de ce qu'il a à défaire. Une réponse d'échec arrivée au-delà de l'état qu'elle vise est une **contradiction**, pas un retard : DLT. Le remboursement garde le statut `AUTHORIZED` et ajoute `refund_id` — une compensation n'est pas un rollback —, et son idempotence tient en une seule instruction SQL |
 | **P6-T7** | le balayage des commandes expirées, et le traitement des réponses en retard (§6.4) |
 | **P6-T8** | `correlationId` / `causationId` sur toute la chaîne, vérifiés de bout en bout dans Kafka UI |
 | **P6-T9** | la fiche `docs/patterns/06-saga-choregraphiee.md` |

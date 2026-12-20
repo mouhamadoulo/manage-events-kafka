@@ -44,4 +44,15 @@ public class PaymentConfiguration {
                 // Le format importe peu, son unicite oui : c'est elle qu'un remboursement annule.
                 () -> "auth-" + UUID.randomUUID());
     }
+
+    @Bean
+    RefundPaymentService refundPaymentService(PaymentLedger ledger, OutboxWriter outbox) {
+        return new RefundPaymentService(
+                ledger,
+                outbox,
+                Clock.systemUTC(),
+                // Reference distincte de celle de l'autorisation, et le prefixe le dit : ce sont
+                // deux mouvements, et le prestataire en connait deux.
+                () -> "refund-" + UUID.randomUUID());
+    }
 }

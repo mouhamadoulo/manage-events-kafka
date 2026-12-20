@@ -582,7 +582,78 @@ Objectif : le cœur du fil rouge. Une transaction métier répartie sur 4 servic
       reponse arrivant apres `CANCELLED` leve de meme (§6.4 : ni ignorer, ni rouvrir, mais
       compenser). Ce service **n'ecoute pas** son propre topic : il n'a rien a apprendre de ses
       propres faits — c'est la phase 8 qui l'y abonnera.
-- [ ] **P6-T6** Branche de compensation : `StockUnavailable` → `RefundPayment` → `OrderCancelled`.
+- [x] **P6-T6** Branche de compensation : `StockUnavailable` → `RefundPayment` → `OrderCancelled`.
+      *Fait le 2026-12-20.*
+      **Le contrat de la tache etait faux, et ADR-004 l'avait deja corrige** : il n'y a pas de
+      commande `RefundPayment`. Une commande nommerait son destinataire, donc recreerait le
+      couplage que la choregraphie supprime, et obligerait `order-service` a savoir **qui** a
+      engage quoi — c'est-a-dire a tenir une copie de l'etat des autres services, le travail d'un
+      orchestrateur. La forme reelle est un **fait** : `OrderCancelled`, que chaque participant lit
+      pour decider seul de ce qu'il a a defaire.
+      **Les deux chemins d'echec se rejoignent sur un seul evenement.** `PaymentDeclined` et
+      `StockUnavailable` font tous deux passer la commande a `CANCELLED` et publient un
+      `OrderCancelled` portant un motif **enumere** — le motif decide de ce qu'il y a a compenser,
+      donc il ne peut pas etre du texte libre. Le `detail`, lui, est libre et n'est jamais lu par
+      une machine : c'est ce qui permet de le changer sans casser personne.
+      **La classification d'une reponse d'echec n'est PAS celle d'une reponse nominale**, et c'est
+      pourquoi le code n'est pas partage avec P6-T5. Une reponse d'echec n'a pas d'etat « deja
+      depasse » : au-dela de l'etat qu'elle vise, elle est une **contradiction** (un refus de
+      paiement sur une commande deja payee, une rupture sur un article deja servi), et aucun
+      reessai ne rendra coherents deux faits qui s'excluent — DLT, et bruyamment. Le seul etat ou
+      l'annulation ne fait rien est `CANCELLED` lui-meme, et c'est le cas **normal** d'une commande
+      a plusieurs lignes manquantes.
+      **`OrderCancelled` ne porte ni montant ni reference d'autorisation.** `payment-service` les a
+      dans sa propre table ; les recopier donnerait au message plus d'autorite qu'a la ligne de
+      base qui dit ce qui a reellement ete engage. Le `PaymentRefunded` qu'il publie, lui, les
+      porte — l'annulation demande de defaire, le remboursement dit ce qui a ete defait.
+      **Une compensation n'est pas un rollback.** La ligne de `payment` garde son statut
+      `AUTHORIZED` et gagne `refund_id` / `refunded_at` (`V101__payment_refund.sql`) : le debit a eu
+      lieu, il reste dans l'historique du client, et un second mouvement le compense. Ecraser le
+      statut effacerait le premier mouvement, que le releve bancaire du client portera toujours.
+      L'idempotence vient d'**une seule instruction SQL** (`update ... where status = 'AUTHORIZED'
+      and refund_id is null`), jamais d'une lecture suivie d'une ecriture : deux consumers du meme
+      groupe concluraient tous deux « pas encore rembourse », et le client serait credite deux fois.
+      **REGRESSION DE P6-T5 TROUVEE ET REPAREE.** `payment-service` et `notification-service`
+      etaient epingles a `json.value.type: OrderPlaced`, et `shop.order.events.v1` porte trois types
+      depuis que P6-T5 y publie `OrderCompleted` : le 2026-12-19 a **19:06:02.969**, un
+      `OrderCompleted` parfaitement valide est parti dans `shop.order.events.v1.dlt` **en se faisant
+      passer pour une panne**. Le piege etait deja ecrit dans CLAUDE.md §5 et il a quand meme ete
+      paye — parce qu'ajouter un type a un topic ne touche a aucune ligne du code des consumers.
+      Les cinq services aiguillent maintenant sur l'en-tete `eventType`, et un test de
+      **configuration** le garde dans `PaymentServiceApplicationTest` : une configuration ne se
+      compile pas.
+      *Verif build* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS, 9 modules, 02:21 min**.
+      Tests ecrits **avant** l'implementation : `OrderCancelledTest` 7, `PaymentRefundedTest` 7,
+      `AdvanceOrderServiceTest` 21 (8 neufs), `RefundPaymentServiceTest` 5,
+      `JdbcPaymentLedgerIT` 12 (6 neufs, Testcontainers), `PaymentServiceApplicationTest` 8.
+      **36** sujets au Schema Registry (9 types × 4 suffixes).
+      *Verif sur l'infra reelle*, les 4 services lances :
+      — **§5.1, paiement refuse** : commande a 600,00 EUR → `DECLINED` → `ADVANCED` cote commande
+      (`PENDING_PAYMENT` → `CANCELLED`), `OrderCancelled(PAYMENT_DECLINED)` publie, puis
+      `NOTHING_TO_REFUND` — rien n'a ete engage, rien n'a ete publie en retour.
+      — **§5.2, stock indisponible** : commande de 2 lignes dont `SKU-VIDE` → `AUTHORIZED` →
+      `UNAVAILABLE` → `OrderCancelled(STOCK_UNAVAILABLE)` avec le detail `SKU-VIDE : 3 demandes, 0
+      disponibles` → `REFUNDED` → `PaymentRefunded` de **120.00 EUR** → `compensation confirmee`
+      cote commande. Le stock de `SKU-1` est reste a **93/7** : la reservation est tout ou rien,
+      donc il n'y avait rien a liberer — §5.2 verifiee, et non supposee.
+      — **Le `correlationId` publie sur le `PaymentRefunded` est l'`eventId` de l'`OrderPlaced`
+      racine** : la trace survit a 5 evenements, 3 topics et 2 changements de cle de partition. Et
+      le montant part en `120.00`, pas en `1.2E+2` : l'echelle tient.
+      — **Idempotence de la compensation, sur donnees reelles** : marques de deduplication
+      supprimees (24), offsets de `payment-service` remis a `earliest` sur `shop.order.events.v1`,
+      service redemarre → **22 `ALREADY_DECIDED`, 1 `ALREADY_REFUNDED`, 1 `NOTHING_TO_REFUND`,
+      0 WARN, 0 ERROR**. Les offsets de `shop.payment.events.v1` n'ont **pas bouge** (5/11/6) et
+      `refund_id` est reste le meme : rien n'a ete republie, personne n'a ete credite deux fois.
+      Au passage, l'`OrderCompleted` du meme topic a ete **ignore par son nom** au lieu de partir en
+      DLT — la regression ci-dessus, constatee reparee.
+      **Hors perimetre, acte** : `StockReleased` n'existe pas encore, et ce n'est pas un oubli —
+      §5.2 l'exclut explicitement (reservation tout ou rien : quand une ligne manque, aucune n'a ete
+      posee). Il n'apparait que sur le chemin de l'**expiration** (§5.3), avec P6-T7. De meme, une
+      annulation qui arriverait **avant** toute decision de paiement leve une
+      `NonRetryableEventException` nommant P6-T7 : c'est la memoire d'annulation, et seule
+      l'expiration peut devancer le paiement. Enfin, `notification-service` ignore encore
+      `OrderCompleted` et `OrderCancelled` au lieu de prevenir le client — il ne fait, en P6-T6, que
+      cesser de s'etouffer dessus.
 - [ ] **P6-T7** Timeout de saga : commande bloquée en `PENDING_PAYMENT` au-delà de N minutes → annulation.
 - [ ] **P6-T8** Propagation `correlationId` / `causationId` sur toute la chaîne, via headers Kafka.
       *Vérif* : tracer une commande de bout en bout par son `correlationId` dans Kafka UI.

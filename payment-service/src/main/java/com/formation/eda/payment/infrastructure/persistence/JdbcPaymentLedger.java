@@ -7,6 +7,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import java.math.BigDecimal;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Instant;
 import java.util.Optional;
 
 /**
@@ -37,6 +38,26 @@ public class JdbcPaymentLedger implements PaymentLedger {
             on conflict (order_id) do nothing
             """;
 
+    /**
+     * Le remboursement, en une seule instruction.
+     *
+     * <p>Les deux conditions de la clause {@code where} portent chacune un refus distinct, et
+     * l'appelant ne peut pas les distinguer — c'est voulu : dans les deux cas, il n'y a rien a
+     * faire et rien a publier.
+     * <ul>
+     *   <li>{@code status = 'AUTHORIZED'} : un refus n'a rien engage, il n'y a rien a defaire ;
+     *   <li>{@code refund_id is null} : quelqu'un a deja rembourse. C'est le cas <b>normal</b>
+     *       d'un {@code OrderCancelled} relivre, et c'est ce qui rend la compensation idempotente.
+     * </ul>
+     */
+    private static final String REFUND = """
+            update payment
+               set refund_id = ?, refunded_at = ?
+             where order_id = ?
+               and status = 'AUTHORIZED'
+               and refund_id is null
+            """;
+
     private static final String FIND = """
             select order_id, customer_id, status, amount, currency,
                    authorization_id, decline_reason, decided_at
@@ -63,6 +84,15 @@ public class JdbcPaymentLedger implements PaymentLedger {
                 .param(6, record.authorizationId())
                 .param(7, record.declineReason())
                 .param(8, java.sql.Timestamp.from(record.decidedAt()))
+                .update() == 1;
+    }
+
+    @Override
+    public boolean refund(String orderId, String refundId, Instant refundedAt) {
+        return jdbcClient.sql(REFUND)
+                .param(1, refundId)
+                .param(2, java.sql.Timestamp.from(refundedAt))
+                .param(3, orderId)
                 .update() == 1;
     }
 

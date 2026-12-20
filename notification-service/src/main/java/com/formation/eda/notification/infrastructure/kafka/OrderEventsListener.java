@@ -1,7 +1,7 @@
 package com.formation.eda.notification.infrastructure.kafka;
 
 import com.formation.eda.events.Topics;
-import com.formation.eda.events.order.OrderPlaced;
+import com.formation.eda.events.DomainEvent;
 import com.formation.eda.notification.application.OrderNotificationHandler;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.springframework.context.annotation.Profile;
@@ -53,7 +53,7 @@ public class OrderEventsListener {
             topics = Topics.ORDER_EVENTS,
             groupId = "${spring.kafka.consumer.group-id}",
             containerFactory = "mainContainerFactory")
-    public void onOrderEvent(ConsumerRecord<String, OrderPlaced> record) {
+    public void onOrderEvent(ConsumerRecord<String, DomainEvent> record) {
         handler.handle(record);
     }
 }

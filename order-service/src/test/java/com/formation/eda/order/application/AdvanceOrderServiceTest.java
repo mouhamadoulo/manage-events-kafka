@@ -3,10 +3,13 @@ package com.formation.eda.order.application;
 import com.formation.eda.events.EventEnvelope;
 import com.formation.eda.events.Topics;
 import com.formation.eda.events.inventory.StockReserved;
+import com.formation.eda.events.inventory.StockUnavailable;
+import com.formation.eda.events.order.OrderCancelled;
 import com.formation.eda.events.order.OrderCompleted;
 import com.formation.eda.events.order.OrderLine;
 import com.formation.eda.events.order.OrderPlaced;
 import com.formation.eda.events.payment.PaymentAuthorized;
+import com.formation.eda.events.payment.PaymentDeclined;
 import com.formation.eda.events.shipping.ShipmentCreated;
 import com.formation.eda.kafka.outbox.OutboxRecord;
 import com.formation.eda.kafka.outbox.OutboxRepository;
@@ -76,6 +79,17 @@ class AdvanceOrderServiceTest {
 
     private static StockReserved reserved(PaymentAuthorized authorized, String sku) {
         return StockReserved.causedBy(authorized.envelope(), authorized.orderId(), sku, 1);
+    }
+
+    private static PaymentDeclined declined(OrderPlaced placed) {
+        return PaymentDeclined.causedBy(placed.envelope(), placed.orderId(), placed.customerId(),
+                placed.totalAmount(), "EUR", "INSUFFICIENT_FUNDS");
+    }
+
+    private static StockUnavailable unavailable(PaymentAuthorized authorized, String sku,
+                                                int requested, int available) {
+        return StockUnavailable.causedBy(authorized.envelope(), authorized.orderId(), sku,
+                requested, available);
     }
 
     private static ShipmentCreated shipped(StockReserved last) {
@@ -313,6 +327,148 @@ class AdvanceOrderServiceTest {
                 .hasMessageContaining("CANCELLED");
 
         assertThat(store.statusOf("order-11")).isEqualTo(OrderStatus.CANCELLED);
+        assertThat(publishedTypes()).isEmpty();
+    }
+
+    // --- la branche de compensation (P6-T6) -------------------------------------------------
+
+    @Test
+    @DisplayName("un paiement refuse annule la commande et publie OrderCancelled")
+    void aDeclinedPaymentCancelsTheOrder() {
+        givenOrder("order-20", OrderStatus.PENDING_PAYMENT, "SKU-A");
+        OrderPlaced order = placed("order-20", "SKU-A");
+        PaymentDeclined declined = declined(order);
+
+        assertThat(service.onPaymentDeclined(declined))
+                .isEqualTo(AdvanceOrderService.Outcome.ADVANCED);
+
+        assertThat(store.statusOf("order-20")).isEqualTo(OrderStatus.CANCELLED);
+        assertThat(publishedTypes()).containsExactly(OrderCancelled.TYPE);
+
+        OutboxRecord written = outboxRepository.written.getFirst();
+        assertThat(written.topic()).isEqualTo(Topics.ORDER_EVENTS);
+        // L'annulation revient sur la cle de la COMMANDE : c'est elle que les participants
+        // rapprochent de ce qu'ils ont engage.
+        assertThat(written.partitionKey()).isEqualTo("order-20");
+
+        OrderCancelled cancelled = mapper.readValue(written.payload(), OrderCancelled.class);
+        assertThat(cancelled.reason()).isEqualTo(OrderCancelled.PAYMENT_DECLINED);
+        // Le motif du prestataire voyage dans le detail, pas dans le motif d'annulation : les deux
+        // enumerations sont independantes, et payment-service peut en ajouter un sans toucher au
+        // contrat de la commande.
+        assertThat(cancelled.detail()).contains("INSUFFICIENT_FUNDS");
+        assertThat(cancelled.envelope().causationId())
+                .isEqualTo(declined.envelope().eventId().toString());
+        assertThat(cancelled.envelope().correlationId())
+                .isEqualTo(order.envelope().correlationId());
+    }
+
+    @Test
+    @DisplayName("une rupture de stock annule la commande et dit ce qui manquait")
+    void anUnavailableStockCancelsTheOrder() {
+        givenOrder("order-21", OrderStatus.PENDING_STOCK, "SKU-A", "SKU-B");
+        OrderPlaced order = placed("order-21", "SKU-A", "SKU-B");
+
+        assertThat(service.onStockUnavailable(unavailable(authorized(order), "SKU-B", 5, 2)))
+                .isEqualTo(AdvanceOrderService.Outcome.ADVANCED);
+
+        assertThat(store.statusOf("order-21")).isEqualTo(OrderStatus.CANCELLED);
+
+        OrderCancelled cancelled = mapper.readValue(
+                outboxRepository.written.getFirst().payload(), OrderCancelled.class);
+        assertThat(cancelled.reason()).isEqualTo(OrderCancelled.STOCK_UNAVAILABLE);
+        // Le quoi ET le combien : sans le disponible, le lecteur sait qu'on a echoue mais pas de
+        // combien, et ne peut ni proposer un reliquat ni diagnostiquer un stock negatif.
+        assertThat(cancelled.detail()).contains("SKU-B").contains("5").contains("2");
+    }
+
+    @Test
+    @DisplayName("deux articles manquants ne publient qu'UNE annulation")
+    void twoMissingArticlesCancelOnlyOnce() {
+        // Le cas normal d'une commande a plusieurs lignes : inventory-service publie un
+        // StockUnavailable PAR article, et il n'y a qu'une commande a annuler. Sans ce test,
+        // chaque article manquant produirait son OrderCancelled, donc n remboursements demandes
+        // pour un seul paiement.
+        givenOrder("order-22", OrderStatus.PENDING_STOCK, "SKU-A", "SKU-B");
+        PaymentAuthorized payment = authorized(placed("order-22", "SKU-A", "SKU-B"));
+
+        assertThat(service.onStockUnavailable(unavailable(payment, "SKU-A", 1, 0)))
+                .isEqualTo(AdvanceOrderService.Outcome.ADVANCED);
+        assertThat(service.onStockUnavailable(unavailable(payment, "SKU-B", 1, 0)))
+                .isEqualTo(AdvanceOrderService.Outcome.ALREADY_APPLIED);
+
+        assertThat(publishedTypes()).containsExactly(OrderCancelled.TYPE);
+        assertThat(store.statusOf("order-22")).isEqualTo(OrderStatus.CANCELLED);
+    }
+
+    @Test
+    @DisplayName("une annulation relivree ne publie pas un second OrderCancelled")
+    void aRedeliveredCancellationPublishesNothing() {
+        givenOrder("order-23", OrderStatus.CANCELLED, "SKU-A");
+
+        assertThat(service.onPaymentDeclined(declined(placed("order-23", "SKU-A"))))
+                .isEqualTo(AdvanceOrderService.Outcome.ALREADY_APPLIED);
+
+        // Un second OrderCancelled serait un DOUBLON METIER — un autre eventId, que l'idempotence
+        // des consumers ne saurait pas reconnaitre comme deja vu.
+        assertThat(publishedTypes()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("une rupture arrivee avant le paiement attend, elle n'annule pas")
+    void anUnavailableStockBeforeThePaymentWaits() {
+        // Le desordre vaut aussi pour la branche d'echec : annuler ici ferait une commande annulee
+        // dont le paiement serait autorise une seconde plus tard, et plus rien ne le rembourserait
+        // (payment-service n'aurait jamais vu d'autorisation a defaire au moment de l'annulation).
+        givenOrder("order-24", OrderStatus.PENDING_PAYMENT, "SKU-A");
+
+        assertThatThrownBy(() -> service.onStockUnavailable(
+                unavailable(authorized(placed("order-24", "SKU-A")), "SKU-A", 1, 0)))
+                .isInstanceOf(TransientProcessingException.class)
+                .hasMessageContaining("PENDING_STOCK");
+
+        assertThat(store.statusOf("order-24")).isEqualTo(OrderStatus.PENDING_PAYMENT);
+        assertThat(publishedTypes()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("un refus de paiement sur une commande deja payee est une contradiction")
+    void aDeclineAfterAnAuthorizationIsAContradiction() {
+        // payment-service ne prend qu'UNE decision par commande (PaymentLedger#claim) : voir les
+        // deux est impossible, donc reessayer ne le rendra pas coherent. DLT, et bruyamment.
+        givenOrder("order-25", OrderStatus.PENDING_STOCK, "SKU-A");
+
+        assertThatThrownBy(() -> service.onPaymentDeclined(declined(placed("order-25", "SKU-A"))))
+                .isInstanceOf(NonRetryableEventException.class)
+                .hasMessageContaining("PENDING_STOCK");
+
+        assertThat(store.statusOf("order-25")).isEqualTo(OrderStatus.PENDING_STOCK);
+        assertThat(publishedTypes()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("une commande achevee ne s'annule pas")
+    void aCompletedOrderIsNotCancelled() {
+        // Le colis est parti. Un etat terminal ne se rouvre jamais — et surtout pas pour une
+        // rupture de stock d'un article qui a ete servi.
+        givenOrder("order-26", OrderStatus.COMPLETED, "SKU-A");
+
+        assertThatThrownBy(() -> service.onStockUnavailable(
+                unavailable(authorized(placed("order-26", "SKU-A")), "SKU-A", 1, 0)))
+                .isInstanceOf(NonRetryableEventException.class)
+                .hasMessageContaining("COMPLETED");
+
+        assertThat(store.statusOf("order-26")).isEqualTo(OrderStatus.COMPLETED);
+        assertThat(publishedTypes()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("annuler une commande inconnue est un echec definitif")
+    void cancellingAnUnknownOrderIsFinal() {
+        assertThatThrownBy(() -> service.onPaymentDeclined(declined(placed("order-27", "SKU-A"))))
+                .isInstanceOf(NonRetryableEventException.class)
+                .hasMessageContaining("inconnue");
+
         assertThat(publishedTypes()).isEmpty();
     }
 
