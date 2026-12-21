@@ -8,6 +8,7 @@ import com.formation.eda.events.payment.PaymentAuthorized;
 import com.formation.eda.events.payment.PaymentDeclined;
 import com.formation.eda.events.payment.PaymentRefunded;
 import com.formation.eda.events.shipping.ShipmentCreated;
+import com.formation.eda.kafka.reliability.DomainEventHandler;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -21,7 +22,7 @@ import org.springframework.stereotype.Component;
  * {@code json.value.type} n'en designerait qu'un.
  */
 @Component
-public class SagaEventHandler {
+public class SagaEventHandler implements DomainEventHandler {
 
     private static final Logger log = LoggerFactory.getLogger(SagaEventHandler.class);
 
@@ -31,6 +32,7 @@ public class SagaEventHandler {
         this.advanceOrder = advanceOrder;
     }
 
+    @Override
     public void handle(ConsumerRecord<String, DomainEvent> record) {
         DomainEvent event = record.value();
 

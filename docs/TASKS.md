@@ -777,14 +777,14 @@ Objectif : le cœur du fil rouge. Une transaction métier répartie sur 4 servic
       (la clé est le `sku`) : l'arbre dit qu'ils sont frères, ce que l'ordre des offsets ne peut pas dire.
       Dans l'écran Kafka UI, l'onglet *Headers* du message racine montre exactement
       `eventId`, `correlationId`, `eventType` — **pas** de `causationId`.
-      *Verif infra réelle, §5.2 (refus de paiement)* : `customer-p6t8-ko` → `OrderPlaced`(5f89dd2d,
+      *Verif infra réelle, §5.1 (refus de paiement)* : `customer-p6t8-ko` → `OrderPlaced`(5f89dd2d,
       cause absente) → `PaymentDeclined`(7b2fd969) → `OrderCancelled`(dbaed062). 3 retenus.
-      *Verif infra réelle, §5.3 (rupture de stock)* : `SKU-VIDE` → `OrderPlaced`(a14e53a6, cause
+      *Verif infra réelle, §5.2 (rupture de stock)* : `SKU-VIDE` → `OrderPlaced`(a14e53a6, cause
       absente) → `PaymentAuthorized`(d166afbb) → `StockUnavailable`(472bad7b) →
       `OrderCancelled`(24e5890b) → `PaymentRefunded`(7e82330b). **5 retenus sur 151 lus**, chaque
       `causationId` résolu. Le remboursement est causé par l'**annulation**, pas par la rupture :
       `payment-service` n'a jamais lu `StockUnavailable`, et la chaîne dit donc qui a parlé à qui.
-      *Verif infra réelle, expiration (§6.4)* : shipping arrêté, `SAGA_TIMEOUT=45s`. `OrderPlaced`
+      *Verif infra réelle, expiration (§5.3, cas de §6.4)* : shipping arrêté, `SAGA_TIMEOUT=45s`. `OrderPlaced`
       (9e2c1f49, cause absente) → `PaymentAuthorized`(2aa73a31) → `StockReserved`(88d35e90), puis 58 s
       plus tard `OrderCancelled`(33682e66) **avec header `causationId` absent** → `PaymentRefunded`
       (32c54913) et `StockReleased`(f9426d96), tous deux causés par elle. 6 retenus.
@@ -796,7 +796,70 @@ Objectif : le cœur du fil rouge. Une transaction métier répartie sur 4 servic
       *Hors périmètre, noté* : le `correlationId` ne descend pas encore dans le MDC des logs. §4 de
       l'enveloppe le renvoie à la phase 11 (observabilité), et la vérification demandée ici est
       « dans Kafka UI ».
-- [ ] **P6-T9** `docs/patterns/06-saga-choregraphiee.md` : comparaison chorégraphie / orchestration, pièges d'ordre partiel.
+- [x] **P6-T9** `docs/patterns/06-saga-choregraphiee.md` : comparaison chorégraphie / orchestration, pièges d'ordre partiel.
+      *Fait le 2026-12-21* — commit `COMMIT_P6T9`.
+      **La fiche** ([docs/patterns/06-saga-choregraphiee.md](patterns/06-saga-choregraphiee.md), 367
+      lignes) : un tableau chorégraphie / orchestration ligne à ligne, le mécanisme (des faits
+      jamais des commandes, les compensations aussi, l'ordre des étapes choisi au **coût des
+      compensations**, la machine à états à trois cas), puis les **huit pièges d'ordre partiel**
+      payés pendant la phase, chacun avec son symptôme réel : aucun ordre entre topics, n lignes →
+      n réponses sur n partitions, `containsAll` d'un ensemble vide, la réponse en retard après un
+      état terminal, l'arbitre unique d'`on conflict`, les cinq groupes de consumers, le type
+      ajouté à un topic, le `@Scheduled` qui lève. Plus un tableau « comment le casser » de sept
+      sabotages et ce qu'on observe de chacun.
+      **La factorisation annoncée depuis P6-T3 est faite, et elle n'a PAS touché aux 27
+      déclarations `@KafkaListener`** : l'attribut `topics` exige des constantes de compilation,
+      donc ni boucle, ni liste calculée, ni héritage ne les réduisent. Ce qui se redisait sans être
+      vérifié, en revanche, est parti :
+      — **le corps d'un étage de retry** → `RetryStageSupport.processRetryRecord`, avec une
+      interface `DomainEventHandler` qui nomme la signature que les cinq handlers avaient écrite
+      chacun de son côté. Trois lignes recopiées cinq fois n'était pas le problème ; le problème
+      est que la **règle** l'était avec elles — un sixième service qui appellerait son handler sans
+      `requireDue` compilerait, passerait ses tests, et les étages n'attendraient plus rien, sans
+      une erreur nulle part.
+      — **la vérification du câblage** → `RetryStageWiringValidator`, qui lit le registre des
+      conteneurs. Les cinq `LISTENED_STAGES = 2` et leur commentaire « doit rester égal au nombre
+      de méthodes de retry » étaient un **invariant que personne ne vérifiait** : supprimer une
+      méthode laissait la constante à 2, le contrôle passait, et l'étage orphelin bloquait sa
+      partition — le défaut même que la constante prétendait empêcher. Et un nombre ne dit rien de
+      **quels** topics : écouter deux topics métier en oubliant le `.retry-2` de l'un des deux
+      compte toujours deux étages. Le nouveau contrôle vérifie **par topic métier** et nomme les
+      topics fautifs.
+      **Le défaut trouvé en vérifiant, et qui se faisait passer pour une réussite.** Première
+      version : `SmartLifecycle` de phase 0, registre injecté au constructeur. Le garde-fou levait
+      bien, et l'erreur était la bonne — mais **après** que les neuf conteneurs se soient abonnés
+      (neuf `Subscribed to topic` sur `main`, puis l'échec, dans une trace de **2 185** lignes).
+      `DefaultLifecycleProcessor.doStart` démarre d'abord les **dépendances** du bean, quelle que
+      soit leur phase. Le message d'erreur étant juste, rien n'invitait à regarder l'ordre.
+      Remède : résoudre le registre **dans** `start()` (`ObjectProvider` côté configuration,
+      `Supplier` côté bean) — trace de démarrage ramenée à **124 lignes**, **0 abonnement** avant
+      l'échec. Noté en CLAUDE.md §5.
+      *Verif build* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS, 9 modules, Total time
+      06:51 min**, **0 échec sur 412 tests** (common-events 71, common-kafka **117** dont les 8 du
+      nouveau `RetryStageWiringValidatorTest`, order 38 + 38 IT, payment 27 + 17, inventory 21 + 16,
+      shipping 11 + 8, notification 37 + 10, analytics 1). Les deux nouveaux tests ont été **prouvés
+      mordants** en sabotant le code : validateur neutralisé → 3 échecs sur 8
+      (`aDeclaredStageWithoutListenerFails`, `aListenedStageWithoutDelayFails`,
+      `onlyTheIncompleteTopicIsReported`) ; `requireDue` retiré de `processRetryRecord` → 1 échec
+      (`processRetryRecordDoesNotCallTheHandlerBeforeTheDeadline`). Sans cette vérification, un
+      test vert ne prouve rien d'un garde-fou.
+      *Verif sur l'infra réelle*, `order-service` lancé sur le vrai broker, **sans toucher au
+      code** — le sabotage passe par une variable d'environnement :
+      `RETRY_STAGE_DELAYS=5s` (un seul délai) → le contexte **ne démarre pas**,
+      `Failed to start bean 'retryStageWiringValidator'`, et le message nomme les **trois** topics
+      fautifs (`shop.payment`, `shop.inventory`, `shop.shipping` `.events.v1.retry-2`) là où
+      l'ancien `requireStageCount` n'aurait su dire que « 1 déclaré, 2 écoutés ».
+      Configuration nominale → `cablage des etages de retry verifie : 2 etage(s) declare(s) pour
+      [shop.payment.events.v1, shop.shipping.events.v1, shop.inventory.events.v1]` en **ligne 73**,
+      premier abonnement en ligne 292, `Started OrderServiceApplication in 14.838 seconds`,
+      **ERROR : 0**, 1 `WARN` (`HHH90000025`, Hibernate, préexistant).
+      *Corrigé au passage* : l'entrée P6-T8 citait §5.2 / §5.3 / §6.4 de `saga-commande.md` avec un
+      cran de décalage — les chemins sont §5.1 (paiement refusé), §5.2 (stock indisponible) et §5.3
+      (expiration).
+      *Hors périmètre, noté* : la factorisation des 27 `@KafkaListener` eux-mêmes est **impossible**
+      sans quitter l'annotation, et la quitter pour un `MessageListenerContainer` construit à la
+      main échangerait 27 déclarations lisibles contre une fabrique à expliquer. Non fait, et non
+      reporté : il n'y a rien à reporter.
 
 ---
 

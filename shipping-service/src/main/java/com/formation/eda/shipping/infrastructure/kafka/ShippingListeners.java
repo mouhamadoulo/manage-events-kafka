@@ -2,22 +2,19 @@ package com.formation.eda.shipping.infrastructure.kafka;
 
 import com.formation.eda.events.DomainEvent;
 import com.formation.eda.events.Topics;
-import com.formation.eda.kafka.reliability.ConsumerReliabilityProperties;
 import com.formation.eda.kafka.reliability.RetryStageSupport;
 import com.formation.eda.shipping.application.ShippingEventHandler;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.stereotype.Component;
 
 /**
  * Les six listeners de shipping-service : deux topics, trois etages chacun.
  *
- * <p>Deuxieme service a cette forme apres {@code inventory-service}, et c'est ce qui tranche la
- * question : la repetition est reelle, et la factorisation est a faire en P6-T9, avec les cinq
- * services ecrits. L'attribut {@code topics} exigeant des constantes de compilation, il n'y a ni
- * boucle ni liste calculee possible sans quitter {@code @KafkaListener}.
+ * <p>Deuxieme service a cette forme apres {@code inventory-service}. Les six declarations restent
+ * ecrites a la main — l'attribut {@code topics} exige des constantes de compilation — mais le corps
+ * des etages et la verification du cablage ont ete factorises en P6-T9
+ * ({@link RetryStageSupport#processRetryRecord} et {@code RetryStageWiringValidator}).
  *
  * <p>WHY ecouter {@code shop.order.events.v1} alors que l'expedition se declenche sur le stock : ce
  * service a besoin de la <b>liste des articles attendus</b> pour savoir quand une commande est
@@ -31,21 +28,10 @@ import org.springframework.stereotype.Component;
 @Component
 public class ShippingListeners {
 
-    private static final Logger log = LoggerFactory.getLogger(ShippingListeners.class);
-
-    /** Nombre d'etages ecoutes par topic. Doit rester egal au nombre de methodes de retry. */
-    static final int LISTENED_STAGES = 2;
-
     private final ShippingEventHandler handler;
     private final RetryStageSupport retryStageSupport;
 
-    public ShippingListeners(ShippingEventHandler handler,
-                             RetryStageSupport retryStageSupport,
-                             ConsumerReliabilityProperties properties) {
-        // Echoue au DEMARRAGE si la configuration declare un nombre d'etages different de celui
-        // qu'on ecoute : un etage configure sans listener bloque sa partition, un listener sans
-        // delai configure envoie en DLT sans attendre. Les deux sont silencieux a l'execution.
-        properties.requireStageCount(LISTENED_STAGES);
+    public ShippingListeners(ShippingEventHandler handler, RetryStageSupport retryStageSupport) {
         this.handler = handler;
         this.retryStageSupport = retryStageSupport;
     }
@@ -71,7 +57,7 @@ public class ShippingListeners {
             groupId = "${spring.kafka.consumer.group-id}",
             containerFactory = "retryContainerFactory")
     public void onOrderFirstRetryStage(ConsumerRecord<String, DomainEvent> record) {
-        processRetry(record);
+        retryStageSupport.processRetryRecord(record, handler);
     }
 
     @KafkaListener(
@@ -79,7 +65,7 @@ public class ShippingListeners {
             groupId = "${spring.kafka.consumer.group-id}",
             containerFactory = "retryContainerFactory")
     public void onOrderSecondRetryStage(ConsumerRecord<String, DomainEvent> record) {
-        processRetry(record);
+        retryStageSupport.processRetryRecord(record, handler);
     }
 
     @KafkaListener(
@@ -87,7 +73,7 @@ public class ShippingListeners {
             groupId = "${spring.kafka.consumer.group-id}",
             containerFactory = "retryContainerFactory")
     public void onInventoryFirstRetryStage(ConsumerRecord<String, DomainEvent> record) {
-        processRetry(record);
+        retryStageSupport.processRetryRecord(record, handler);
     }
 
     @KafkaListener(
@@ -95,19 +81,6 @@ public class ShippingListeners {
             groupId = "${spring.kafka.consumer.group-id}",
             containerFactory = "retryContainerFactory")
     public void onInventorySecondRetryStage(ConsumerRecord<String, DomainEvent> record) {
-        processRetry(record);
-    }
-
-    /**
-     * {@link RetryStageSupport#requireDue} est la seule chose que les etages ajoutent : le delai se
-     * compte depuis la publication d'origine, et un record arrive trop tot doit <b>lever</b> pour
-     * que sa partition soit mise en pause — sortir normalement le perdrait en silence, la marque
-     * d'idempotence etant deja posee.
-     */
-    private void processRetry(ConsumerRecord<String, DomainEvent> record) {
-        retryStageSupport.requireDue(record);
-        log.info("reessai depuis {} partition={} offset={}",
-                record.topic(), record.partition(), record.offset());
-        handler.handle(record);
+        retryStageSupport.processRetryRecord(record, handler);
     }
 }

@@ -4,6 +4,7 @@ import com.formation.eda.events.DomainEvent;
 import com.formation.eda.events.inventory.StockReserved;
 import com.formation.eda.events.inventory.StockUnavailable;
 import com.formation.eda.events.order.OrderPlaced;
+import com.formation.eda.kafka.reliability.DomainEventHandler;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -16,7 +17,7 @@ import org.springframework.stereotype.Component;
  * de l'{@code eventType} : ce service lit deux topics portant quatre types.
  */
 @Component
-public class ShippingEventHandler {
+public class ShippingEventHandler implements DomainEventHandler {
 
     private static final Logger log = LoggerFactory.getLogger(ShippingEventHandler.class);
 
@@ -29,6 +30,7 @@ public class ShippingEventHandler {
         this.createShipment = createShipment;
     }
 
+    @Override
     public void handle(ConsumerRecord<String, DomainEvent> record) {
         DomainEvent event = record.value();
 

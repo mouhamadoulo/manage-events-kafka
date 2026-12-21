@@ -1,5 +1,6 @@
 package com.formation.eda.kafka.reliability;
 
+import com.formation.eda.events.DomainEvent;
 import com.formation.eda.events.EventHeaders;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.common.header.Headers;
@@ -13,6 +14,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
@@ -162,27 +164,44 @@ class RetryStageSupportTest {
     }
 
     @Test
-    @DisplayName("un desaccord entre delais configures et etages ecoutes echoue vite")
-    void aMismatchBetweenConfiguredDelaysAndListenedStagesFailsFast() {
-        // eda.reliability.stage-delays est documente comme reglable. Avec trois delais, un
-        // echec dans .retry-2 serait route vers .retry-3 : topic inexistant
-        // (auto.create.topics.enable=false), publication en echec, et comme le recoverer
-        // remonte l'erreur, le record tourne en boucle sur .retry-2 — une PARTITION BLOQUEE,
-        // c'est-a-dire exactement ce que la phase 4 supprime.
-        ConsumerReliabilityProperties troisDelais = new ConsumerReliabilityProperties(
-                List.of(Duration.ofSeconds(1), Duration.ofSeconds(2), Duration.ofSeconds(3)),
-                2, Duration.ofMillis(200), 2.0, Duration.ofMillis(50));
+    @DisplayName("processRetryRecord passe la main au handler quand l'echeance est atteinte")
+    void processRetryRecordDelegatesWhenDue() {
+        List<ConsumerRecord<String, DomainEvent>> recus = new ArrayList<>();
+        ConsumerRecord<String, DomainEvent> record =
+                typedRecord(MAIN + ".retry-1", NOW.minusSeconds(10));
 
-        assertThatThrownBy(() -> troisDelais.requireStageCount(2))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("3")
-                .hasMessageContaining("2");
+        support.processRetryRecord(record, recus::add);
+
+        assertThat(recus).containsExactly(record);
     }
 
     @Test
-    @DisplayName("un accord entre delais et etages passe")
-    void amatchBetweenDelaysAndStagesPasses() {
-        assertThatCode(() -> PROPS.requireStageCount(2)).doesNotThrowAnyException();
+    @DisplayName("processRetryRecord n'appelle PAS le handler quand l'echeance n'est pas atteinte")
+    void processRetryRecordDoesNotCallTheHandlerBeforeTheDeadline() {
+        // C'est l'assertion qui compte. Un corps d'etage qui oublierait requireDue compilerait,
+        // passerait toute revue, et traiterait chaque reessai immediatement : les etages
+        // resteraient dans l'infra sans plus rien temporiser, et une dependance momentanement
+        // tombee enverrait ses evenements en DLT alors qu'elle allait revenir. Aucune erreur
+        // nulle part — seulement des reessais trop tot.
+        List<ConsumerRecord<String, DomainEvent>> recus = new ArrayList<>();
+        ConsumerRecord<String, DomainEvent> record = typedRecord(MAIN + ".retry-1", NOW);
+
+        assertThatThrownBy(() -> support.processRetryRecord(record, recus::add))
+                .isInstanceOf(NotYetDueException.class);
+
+        assertThat(recus).isEmpty();
+    }
+
+    /** Record type {@code DomainEvent}, comme celui qu'un listener d'etage recoit reellement. */
+    private static ConsumerRecord<String, DomainEvent> typedRecord(String topic, Instant origin) {
+        Headers headers = new RecordHeaders();
+        headers.add(EventHeaders.ORIGIN_TIMESTAMP,
+                String.valueOf(origin.toEpochMilli()).getBytes(StandardCharsets.UTF_8));
+        // La valeur est nulle a dessein : un echec de deserialisation arrive sous cette forme,
+        // et processRetryRecord ne doit pas la regarder — seul le handler la classe.
+        return new ConsumerRecord<>(
+                topic, 0, 0L, NOW.toEpochMilli(), TimestampType.CREATE_TIME, -1, -1,
+                "order-1", null, headers, Optional.empty());
     }
 
     private static ConsumerRecord<String, Object> record(String topic, Instant originTimestamp) {

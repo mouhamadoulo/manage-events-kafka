@@ -2,6 +2,7 @@ package com.formation.eda.notification.application;
 
 import com.formation.eda.events.DomainEvent;
 import com.formation.eda.events.order.OrderPlaced;
+import com.formation.eda.kafka.reliability.DomainEventHandler;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -24,7 +25,7 @@ import java.time.Instant;
  * la bonne forme qu'en phase 6, avec 5 services et 2 etages chacun. A revoir en P6-T1.
  */
 @Component
-public class OrderNotificationHandler {
+public class OrderNotificationHandler implements DomainEventHandler {
 
     private static final Logger log = LoggerFactory.getLogger(OrderNotificationHandler.class);
 
@@ -42,6 +43,7 @@ public class OrderNotificationHandler {
      * @throws com.formation.eda.kafka.reliability.NonRetryableEventException panne definitive
      *         injectee, profil {@code lab} uniquement
      */
+    @Override
     public void handle(ConsumerRecord<String, DomainEvent> record) {
         DomainEvent event = record.value();
 

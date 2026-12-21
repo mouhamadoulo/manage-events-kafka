@@ -1,5 +1,6 @@
 package com.formation.eda.kafka.reliability;
 
+import com.formation.eda.events.DomainEvent;
 import com.formation.eda.events.EventHeaders;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.common.TopicPartition;
@@ -13,8 +14,9 @@ import java.util.OptionalLong;
 /**
  * Echeance d'un record dans un etage de retry.
  *
- * <p>Un listener d'etage appelle {@link #requireDue} en premiere ligne. S'il ne leve pas, le
- * record est du et le traitement continue.
+ * <p>Un listener d'etage appelle {@link #processRetryRecord}, qui verifie l'echeance avant de
+ * passer la main au handler. {@link #requireDue} reste public pour un listener qui aurait besoin
+ * de faire autre chose entre les deux.
  */
 public class RetryStageSupport {
 
@@ -26,6 +28,32 @@ public class RetryStageSupport {
     public RetryStageSupport(ConsumerReliabilityProperties props, Clock clock) {
         this.props = props;
         this.clock = clock;
+    }
+
+    /**
+     * Traitement d'un record sortant d'un etage de retry : echeance d'abord, handler ensuite.
+     *
+     * <p><b>WHY cette methode existe ici et non dans chaque service.</b> Les cinq participants de
+     * la saga ecrivaient le meme corps de trois lignes — {@code requireDue}, une trace, puis le
+     * handler. Trois lignes recopiees cinq fois, ce n'est pas le probleme ; le probleme est que la
+     * <b>regle</b> l'etait avec elles. Un sixieme service qui appellerait son handler sans
+     * {@code requireDue} compilerait, passerait ses tests, et traiterait chaque reessai
+     * immediatement : les etages existeraient encore dans l'infra, mais n'attendraient plus rien.
+     * Une panne de temporisation ne produit aucune erreur — seulement des reessais trop tot, donc
+     * des trajets vers la DLT pour des dependances qui allaient revenir.
+     *
+     * <p>Un etage de retry n'est pas un traitement degrade : c'est le <b>meme</b> traitement, plus
+     * tard. D'ou le meme {@link DomainEventHandler} que le topic principal.
+     *
+     * @throws NotYetDueException si l'echeance de l'etage n'est pas atteinte. Le handler n'est
+     *         alors <b>pas</b> appele, et la pause de la partition est ce qui fait l'attente.
+     */
+    public void processRetryRecord(ConsumerRecord<String, DomainEvent> record,
+                                   DomainEventHandler handler) {
+        requireDue(record);
+        log.info("reessai depuis {} partition={} offset={}",
+                record.topic(), record.partition(), record.offset());
+        handler.handle(record);
     }
 
     /**

@@ -5,6 +5,7 @@ import com.formation.eda.events.order.OrderCancelled;
 import com.formation.eda.events.order.OrderPlaced;
 import com.formation.eda.events.payment.PaymentAuthorized;
 import com.formation.eda.events.payment.PaymentDeclined;
+import com.formation.eda.kafka.reliability.DomainEventHandler;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -22,7 +23,7 @@ import org.springframework.stereotype.Component;
  * handler : un etage de retry n'est pas un traitement degrade, c'est le meme traitement plus tard.
  */
 @Component
-public class InventoryEventHandler {
+public class InventoryEventHandler implements DomainEventHandler {
 
     private static final Logger log = LoggerFactory.getLogger(InventoryEventHandler.class);
 
@@ -38,6 +39,7 @@ public class InventoryEventHandler {
         this.releaseStock = releaseStock;
     }
 
+    @Override
     public void handle(ConsumerRecord<String, DomainEvent> record) {
         DomainEvent event = record.value();
 

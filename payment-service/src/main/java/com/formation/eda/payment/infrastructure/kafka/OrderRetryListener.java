@@ -2,12 +2,9 @@ package com.formation.eda.payment.infrastructure.kafka;
 
 import com.formation.eda.events.Topics;
 import com.formation.eda.events.DomainEvent;
-import com.formation.eda.kafka.reliability.ConsumerReliabilityProperties;
 import com.formation.eda.kafka.reliability.RetryStageSupport;
 import com.formation.eda.payment.application.OrderPaymentHandler;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.stereotype.Component;
 
@@ -20,32 +17,19 @@ import org.springframework.stereotype.Component;
  * tout. Ce qui serait un probleme, c'est de les oublier — un service qui publie en
  * {@code .retry-1} sans l'ecouter laisse ses echecs dans un topic que personne ne lit.
  *
- * <p>La seule chose que ces methodes ajoutent est {@link RetryStageSupport#requireDue} : le delai
- * de l'etage se compte depuis la publication d'origine, et un record arrive trop tot doit
- * <b>lever</b> pour que sa partition soit mise en pause — sortir normalement le perdrait en
- * silence, puisque l'intercepteur d'idempotence a deja pose sa marque.
+ * <p>La seule chose que ces methodes ajoutent est la verification de l'echeance, et elle vit
+ * desormais dans {@link RetryStageSupport#processRetryRecord} : le delai de l'etage se compte
+ * depuis la publication d'origine, et un record arrive trop tot doit <b>lever</b> pour que sa
+ * partition soit mise en pause — sortir normalement le perdrait en silence, puisque l'intercepteur
+ * d'idempotence a deja pose sa marque.
  */
 @Component
 public class OrderRetryListener {
 
-    private static final Logger log = LoggerFactory.getLogger(OrderRetryListener.class);
-
-    /**
-     * Nombre d'etages reellement ecoutes par cette classe. Doit rester egal au nombre de methodes
-     * {@code @KafkaListener} ci-dessous.
-     */
-    static final int LISTENED_STAGES = 2;
-
     private final OrderPaymentHandler handler;
     private final RetryStageSupport retryStageSupport;
 
-    public OrderRetryListener(OrderPaymentHandler handler,
-                              RetryStageSupport retryStageSupport,
-                              ConsumerReliabilityProperties properties) {
-        // Echoue au DEMARRAGE si la configuration declare un nombre d'etages different de celui
-        // qu'on ecoute : un etage configure sans listener bloque sa partition, un listener sans
-        // delai configure envoie en DLT sans attendre. Les deux sont silencieux a l'execution.
-        properties.requireStageCount(LISTENED_STAGES);
+    public OrderRetryListener(OrderPaymentHandler handler, RetryStageSupport retryStageSupport) {
         this.handler = handler;
         this.retryStageSupport = retryStageSupport;
     }
@@ -55,7 +39,7 @@ public class OrderRetryListener {
             groupId = "${spring.kafka.consumer.group-id}",
             containerFactory = "retryContainerFactory")
     public void onFirstRetryStage(ConsumerRecord<String, DomainEvent> record) {
-        process(record);
+        retryStageSupport.processRetryRecord(record, handler);
     }
 
     @KafkaListener(
@@ -63,13 +47,6 @@ public class OrderRetryListener {
             groupId = "${spring.kafka.consumer.group-id}",
             containerFactory = "retryContainerFactory")
     public void onSecondRetryStage(ConsumerRecord<String, DomainEvent> record) {
-        process(record);
-    }
-
-    private void process(ConsumerRecord<String, DomainEvent> record) {
-        retryStageSupport.requireDue(record);
-        log.info("reessai depuis {} partition={} offset={}",
-                record.topic(), record.partition(), record.offset());
-        handler.handle(record);
+        retryStageSupport.processRetryRecord(record, handler);
     }
 }

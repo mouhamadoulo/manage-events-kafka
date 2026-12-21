@@ -1,5 +1,6 @@
 package com.formation.eda.kafka.reliability;
 
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -321,6 +322,26 @@ public class ConsumerReliabilityConfiguration {
     @Bean
     RetryStageSupport retryStageSupport(ConsumerReliabilityProperties props, Clock clock) {
         return new RetryStageSupport(props, clock);
+    }
+
+    /**
+     * Garde-fou de demarrage : les etages configures et les {@code @KafkaListener} du contexte
+     * doivent concorder.
+     *
+     * <p>WHY un bean et non un appel dans le constructeur de chaque classe de listeners : la
+     * verite sur les etages ecoutes n'est pas dans une classe, elle est dans le registre des
+     * conteneurs. Cf. {@link RetryStageWiringValidator} pour ce que la version precedente, une
+     * constante par service, ne pouvait pas voir.
+     *
+     * <p>WHY un {@link ObjectProvider} : injecter le registre en ferait une <b>dependance</b> du
+     * validateur, et {@code DefaultLifecycleProcessor} demarre les dependances d'un bean avant
+     * lui, <b>quelle que soit leur phase</b>. Les conteneurs seraient donc deja abonnes quand la
+     * verification tourne.
+     */
+    @Bean
+    RetryStageWiringValidator retryStageWiringValidator(ObjectProvider<ListenerContainerRegistry> registry,
+                                                        ConsumerReliabilityProperties props) {
+        return new RetryStageWiringValidator(registry::getObject, props);
     }
 
     /**

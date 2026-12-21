@@ -3,6 +3,7 @@ package com.formation.eda.payment.application;
 import com.formation.eda.events.DomainEvent;
 import com.formation.eda.events.order.OrderCancelled;
 import com.formation.eda.events.order.OrderPlaced;
+import com.formation.eda.kafka.reliability.DomainEventHandler;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -27,7 +28,7 @@ import org.springframework.stereotype.Component;
  * symptome le plus trompeur de ce projet, et il etait deja ecrit dans CLAUDE.md §5.
  */
 @Component
-public class OrderPaymentHandler {
+public class OrderPaymentHandler implements DomainEventHandler {
 
     private static final Logger log = LoggerFactory.getLogger(OrderPaymentHandler.class);
 
@@ -40,6 +41,7 @@ public class OrderPaymentHandler {
         this.refundPayment = refundPayment;
     }
 
+    @Override
     public void handle(ConsumerRecord<String, DomainEvent> record) {
         DomainEvent event = record.value();
 
