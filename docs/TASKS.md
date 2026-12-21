@@ -797,7 +797,7 @@ Objectif : le cœur du fil rouge. Une transaction métier répartie sur 4 servic
       l'enveloppe le renvoie à la phase 11 (observabilité), et la vérification demandée ici est
       « dans Kafka UI ».
 - [x] **P6-T9** `docs/patterns/06-saga-choregraphiee.md` : comparaison chorégraphie / orchestration, pièges d'ordre partiel.
-      *Fait le 2026-12-21* — commit `COMMIT_P6T9`.
+      *Fait le 2026-12-21* — commit `6221e65`.
       **La fiche** ([docs/patterns/06-saga-choregraphiee.md](patterns/06-saga-choregraphiee.md), 367
       lignes) : un tableau chorégraphie / orchestration ligne à ligne, le mécanisme (des faits
       jamais des commandes, les compensations aussi, l'ordre des étapes choisi au **coût des
