@@ -728,7 +728,7 @@ Objectif : le cœur du fil rouge. Une transaction métier répartie sur 4 servic
       connu, hors du périmètre de §5.3, à traiter si la phase 7 donne un état au colis.
 - [x] **P6-T8** Propagation `correlationId` / `causationId` sur toute la chaîne, via headers Kafka.
       *Vérif* : tracer une commande de bout en bout par son `correlationId` dans Kafka UI.
-      **Fait le 2026-12-21**, commit `COMMIT_P6T8`.
+      **Fait le 2026-12-21**, commit `3664d6e`.
       *Ce qui manquait* : des quatre champs de l'enveloppe, trois étaient en headers depuis la phase 3
       et le **`causationId` n'y était pas**. `correlationId` seul donne le **groupe** d'une saga ;
       il faut `causationId` pour en avoir l'**arbre** — qui a réagi à quoi. Sans lui, reconstituer
