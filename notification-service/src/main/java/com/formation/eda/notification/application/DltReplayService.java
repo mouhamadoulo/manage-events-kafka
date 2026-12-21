@@ -286,6 +286,12 @@ public class DltReplayService {
         copyHeader(record, republished, EventHeaders.EVENT_ID);
         copyHeader(record, republished, EventHeaders.EVENT_TYPE);
         copyHeader(record, republished, EventHeaders.CORRELATION_ID);
+        // WHY le causationId repart lui aussi : un rejeu republie LE MEME evenement, pas un
+        // nouveau. Son eventId est conserve deux lignes plus haut pour que l'idempotence
+        // consumer le reconnaisse ; conserver sa cause est la meme exigence vue de l'arbre.
+        // Le perdre ferait apparaitre, dans la trace de la saga, une racine supplementaire la
+        // ou il n'y a eu qu'un echec rejoue.
+        copyHeader(record, republished, EventHeaders.CAUSATION_ID);
 
         dltTemplate.send(republished).join();
         return true;

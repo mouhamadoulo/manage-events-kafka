@@ -18,6 +18,15 @@ import java.util.UUID;
  * @param payload           l'evenement en JSON. Serialise au moment de la PUBLICATION, pas de
  *                          l'ecriture : la transaction metier ne doit dependre que de sa base,
  *                          ni du broker ni du Schema Registry.
+ * @param correlationId     l'affaire, denormalisee depuis l'enveloppe du payload pour qu'un
+ *                          diagnostic interroge l'outbox sans ouvrir le {@code jsonb}. Aucune
+ *                          decision n'en depend : le publisher pose le header a partir de
+ *                          l'enveloppe du payload desserialise, pas a partir de cette colonne.
+ *                          WHY il n'y a pas de {@code causationId} a cote (P6-T8) : la colonne
+ *                          ne servirait qu'a regrouper, et c'est le correlationId qui regroupe
+ *                          — le causationId ORDONNE a l'interieur d'un groupe, ce que
+ *                          {@code aggregate_sequence} fait deja ici, mieux et par agregat. Le
+ *                          header, lui, est bien pose : il vient du payload.
  * @param attempts          nombre d'echecs de publication deja enregistres.
  */
 public record OutboxRecord(

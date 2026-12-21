@@ -34,7 +34,7 @@ import java.util.concurrent.CompletionException;
  */
 public class KafkaEventPublisher implements EventPublisher {
 
-    // L'enveloppe est dans le payload, mais ces trois champs sont AUSSI en headers.
+    // L'enveloppe est dans le payload, mais ces quatre champs sont AUSSI en headers.
     // WHY ces alias plutot que des litteraux : les noms vivent desormais dans
     // EventHeaders (common-events), parce qu'un nom de header est un element de contrat et
     // que l'intercepteur d'idempotence de common-kafka doit lire exactement le meme.
@@ -42,6 +42,7 @@ public class KafkaEventPublisher implements EventPublisher {
     public static final String HEADER_EVENT_ID = EventHeaders.EVENT_ID;
     public static final String HEADER_EVENT_TYPE = EventHeaders.EVENT_TYPE;
     public static final String HEADER_CORRELATION_ID = EventHeaders.CORRELATION_ID;
+    public static final String HEADER_CAUSATION_ID = EventHeaders.CAUSATION_ID;
 
     private static final Logger log = LoggerFactory.getLogger(KafkaEventPublisher.class);
 
@@ -123,6 +124,10 @@ public class KafkaEventPublisher implements EventPublisher {
         header(record, HEADER_EVENT_ID, envelope.eventId().toString());
         header(record, HEADER_EVENT_TYPE, envelope.eventType());
         header(record, HEADER_CORRELATION_ID, envelope.correlationId());
+        // Nul sur une racine et sur une expiration : header() ne pose alors RIEN, et c'est le
+        // contrat (cf. EventHeaders.CAUSATION_ID). Poser "" ou "null" ferait croire a une cause
+        // perdue, et casserait le filtre « header absent » qui isole les debuts de saga.
+        header(record, HEADER_CAUSATION_ID, envelope.causationId());
 
         return kafkaTemplate.send(record);
     }

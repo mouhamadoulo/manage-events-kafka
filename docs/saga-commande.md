@@ -5,7 +5,7 @@
 > implémentent.
 > Décisions structurantes : [ADR-004](adr/ADR-004-compensation-par-evenements.md).
 
-**État d'implémentation au 2026-12-20, après P6-T7** : **les trois chemins de §5 sont
+**État d'implémentation au 2026-12-21, après P6-T8** : **les trois chemins de §5 sont
 implémentés** — nominal (`OrderPlaced` → `OrderCompleted`), §5.1 (paiement refusé, rien à
 compenser), §5.2 (stock indisponible, remboursement) et §5.3 (**expiration**). Avec elle sont
 arrivées les deux choses qui n'avaient de sens que là : `StockReleased` (§5.2 l'exclut, la
@@ -15,8 +15,11 @@ table à part, pour que la clé primaire arbitre au lieu d'une vérification pr�
 Le balayage des expirées est le **seul changement d'état du projet qu'aucun événement ne
 déclenche** : une chorégraphie n'a personne pour constater qu'il ne s'est rien passé, donc chaque
 agrégat surveille son propre abandon.
-Reste **à construire** : la vérification de bout en bout des identifiants de corrélation (P6-T8) et
-la fiche pédagogique (P6-T9). **Trou connu** : `shipping-service` ignore `OrderCancelled` — §5.3 ne
+Depuis P6-T8, les quatre champs de l'enveloppe voyagent **aussi en headers Kafka** : une saga se
+trace de bout en bout dans Kafka UI sans désérialiser un seul message. Le `causationId` est
+**absent** — jamais vide — quand rien n'a causé l'événement, ce qui n'arrive que pour une racine
+et pour une expiration.
+Reste **à construire** : la fiche pédagogique (P6-T9). **Trou connu** : `shipping-service` ignore `OrderCancelled` — §5.3 ne
 lui demande rien, puisqu'une expiration en `PENDING_SHIPMENT` signifie que le `ShipmentCreated`
 n'est jamais arrivé ; un colis créé dont l'événement traînerait dans un étage de retry ne serait
 donc pas annulé.
@@ -288,7 +291,7 @@ service à traiter l'événement le marquerait pour tous les autres.
 | **P6-T5** | la machine à états de l'agrégat `Order`, tolérante au désordre, avec le **comptage idempotent** des réservations (§6.2). **Fait le 2026-12-19.** Trois classements seulement : état visé atteint (appliquer), devant (lever, donc attendre dans un étage de retry), derrière (relivraison, ne rien faire). Les transitions passent par un `select ... for update` : trois threads de conteneur peuvent traiter trois événements de la même commande |
 | **P6-T6** | la branche de compensation complète, `StockReleased` compris (§5.2, §5.3) | **Fait le 2026-12-20.** Pas de commande `RefundPayment` (ADR-004) : un seul fait, `OrderCancelled`, portant un motif énuméré, et chaque participant décide seul de ce qu'il a à défaire. Une réponse d'échec arrivée au-delà de l'état qu'elle vise est une **contradiction**, pas un retard : DLT. Le remboursement garde le statut `AUTHORIZED` et ajoute `refund_id` — une compensation n'est pas un rollback —, et son idempotence tient en une seule instruction SQL |
 | **P6-T7** | le balayage des commandes expirées, et le traitement des réponses en retard (§6.4) | **Fait le 2026-12-20.** `@Scheduled(fixedDelay)` sur son propre ordonnanceur, `for update skip locked` (l'inverse du verrou de `lock()` : n'importe quelle commande expirée fait l'affaire), borne lue avec l'horloge de la **base**, et **tous** les états non terminaux — une commande payée que le stock ne sert jamais est pire qu'une commande sans paiement. Une expiration n'ayant aucune enveloppe d'où partir, `EventEnvelope.continuing(...)` garde la corrélation et laisse le `causationId` **nul** : rien n'a causé cet événement. La mémoire de §6.4 vit dans la table qui porte déjà la décision, pour que la clé primaire arbitre |
-| **P6-T8** | `correlationId` / `causationId` sur toute la chaîne, vérifiés de bout en bout dans Kafka UI |
+| **P6-T8** | `correlationId` / `causationId` sur toute la chaîne, vérifiés de bout en bout dans Kafka UI | **Fait le 2026-12-21.** Le `causationId` manquait aux headers : `correlationId` seul donne le **groupe** d'une saga, pas son **arbre**. Header **absent** et non vide quand il n'y a pas de cause — l'absence est l'information, et elle distingue exactement les débuts de trace. L'audit a trouvé un trou : le rejeu depuis la DLT reconstruit son record à la main et aurait perdu le nouveau header sans qu'aucun test n'échoue. Vérifié sur les quatre topics par filtre CEL dans Kafka UI, sur les trois chemins de §5 **et** sur l'expiration |
 | **P6-T9** | la fiche `docs/patterns/06-saga-choregraphiee.md` |
 
 ### Note de P6-T2 : pourquoi le remboursement attend P6-T6

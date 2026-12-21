@@ -726,8 +726,76 @@ Objectif : le cœur du fil rouge. Une transaction métier répartie sur 4 servic
       expiration en `PENDING_SHIPMENT` signifie que le `ShipmentCreated` n'est jamais arrivé. Un colis
       créé dont l'événement traînerait dans un étage de retry ne serait donc pas annulé : c'est un trou
       connu, hors du périmètre de §5.3, à traiter si la phase 7 donne un état au colis.
-- [ ] **P6-T8** Propagation `correlationId` / `causationId` sur toute la chaîne, via headers Kafka.
+- [x] **P6-T8** Propagation `correlationId` / `causationId` sur toute la chaîne, via headers Kafka.
       *Vérif* : tracer une commande de bout en bout par son `correlationId` dans Kafka UI.
+      **Fait le 2026-12-21**, commit `COMMIT_P6T8`.
+      *Ce qui manquait* : des quatre champs de l'enveloppe, trois étaient en headers depuis la phase 3
+      et le **`causationId` n'y était pas**. `correlationId` seul donne le **groupe** d'une saga ;
+      il faut `causationId` pour en avoir l'**arbre** — qui a réagi à quoi. Sans lui, reconstituer
+      l'enchaînement oblige à désérialiser chaque message, donc à résoudre son schéma, donc à disposer
+      de la classe Java : impossible depuis Kafka UI ou un script.
+      *Le header est ABSENT, jamais vide, quand il n'y a pas de cause* (`EventHeaders.CAUSATION_ID`).
+      L'absence **est** l'information : une chaîne vide se lirait « cause inconnue » — une cause existe,
+      on l'a perdue — alors qu'il n'y en a réellement aucune, ni pour une racine (`EventEnvelope.root`)
+      ni pour une expiration (`EventEnvelope.continuing`, P6-T7). C'est aussi ce qui permet au filtre
+      « header absent » d'isoler les débuts de trace.
+      *Trou trouvé par l'audit* : `DltReplayService.republish()` **reconstruit** le `ProducerRecord` à la
+      main et recopiait trois headers. Le nouveau aurait été perdu à chaque rejeu depuis la DLT, et la
+      trace de la saga aurait montré une **racine de plus** là où il n'y a eu qu'un échec rejoué. Rien
+      n'aurait échoué : le message repart, il est traité. Même risque dans `LabProducerController`, qui
+      recopie la liste lui aussi — l'appel y est désormais présent, inerte (un `OrderPlaced` est une
+      racine) mais présent, pour que la liste ne diverge plus.
+      *Ce qui n'a PAS été ajouté, et pourquoi* : pas de colonne `causation_id` dans l'outbox. Les
+      colonnes `event_id` / `correlation_id` y sont une dénormalisation de diagnostic, et aucune
+      décision n'en dépend — le publisher pose les headers depuis l'enveloppe du **payload désérialisé**.
+      Une colonne `causation_id` ne servirait qu'à regrouper, or c'est `correlation_id` qui regroupe :
+      le `causationId` *ordonne* à l'intérieur d'un groupe, ce qu'`aggregate_sequence` fait déjà ici,
+      mieux et par agrégat. Raison notée dans le javadoc d'`OutboxRecord`, **pas** dans
+      `V2__outbox.sql` : Flyway calcule la somme de contrôle sur le fichier entier, commentaires
+      compris (cf. CLAUDE.md §5).
+      *Verif build* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS, 9 modules, Total time
+      02:25 min**. Nouveaux tests : `SagaChainTest` 8 (les trois chemins de §5 + l'expiration, montés
+      de bout en bout : un seul `correlationId`, une seule racine, chaque `causationId` résolu dans la
+      saga, et la remontée de l'arbre depuis `OrderCompleted`), `KafkaEventPublisherRecordTest` 6
+      (ce que le publisher pose **vraiment** sur le `ProducerRecord` — rien nulle part ne le vérifiait :
+      `KafkaEventPublisherHeadersTest` compare des constantes entre elles et resterait vert si
+      `send()` ne posait aucun header). Étendus : `EventHeadersTest` 3, `RetryChainTest` 5 (les quatre
+      headers de contrat survivent aux deux étages **et** à la DLT), `DltReplayTest` 18 (le rejeu
+      republie les quatre headers de contrat **et eux seuls** — complétude et exclusion).
+      *Ce que le test de `SagaChainTest` a corrigé tout de suite* : la première version faisait causer
+      `StockReserved` par `OrderPlaced`. C'est `PaymentAuthorized` — `inventory-service` projette les
+      lignes à la lecture d'`OrderPlaced` mais ne réserve qu'au paiement autorisé. L'erreur venait de
+      la mémoire, pas du code ; elle aurait été invisible sans un test qui monte la chaîne entière.
+      *Verif infra réelle, chemin nominal* : commande `order-19819da1…` (2 articles, 35,00 EUR),
+      `COMPLETED` en 1,3 s. Filtre CEL `record.headers["correlationId"] == "5e1ab132…"` appliqué aux
+      **quatre** topics via Kafka UI : **6 messages retenus sur 143 lus**, et l'arbre se remonte
+      uniquement avec des headers —
+      `OrderPlaced`(5e1ab132, *cause absente*) → `PaymentAuthorized`(5a94c208) →
+      `StockReserved`(7560e352, `SKU-1`, p2) **et** `StockReserved`(28896927, `SKU-3`, p1), frères de
+      même cause → `ShipmentCreated`(bb4db4d4, causé par le **dernier** des deux) →
+      `OrderCompleted`(2233ceba). Les deux `StockReserved` sont sur des partitions **différentes**
+      (la clé est le `sku`) : l'arbre dit qu'ils sont frères, ce que l'ordre des offsets ne peut pas dire.
+      Dans l'écran Kafka UI, l'onglet *Headers* du message racine montre exactement
+      `eventId`, `correlationId`, `eventType` — **pas** de `causationId`.
+      *Verif infra réelle, §5.2 (refus de paiement)* : `customer-p6t8-ko` → `OrderPlaced`(5f89dd2d,
+      cause absente) → `PaymentDeclined`(7b2fd969) → `OrderCancelled`(dbaed062). 3 retenus.
+      *Verif infra réelle, §5.3 (rupture de stock)* : `SKU-VIDE` → `OrderPlaced`(a14e53a6, cause
+      absente) → `PaymentAuthorized`(d166afbb) → `StockUnavailable`(472bad7b) →
+      `OrderCancelled`(24e5890b) → `PaymentRefunded`(7e82330b). **5 retenus sur 151 lus**, chaque
+      `causationId` résolu. Le remboursement est causé par l'**annulation**, pas par la rupture :
+      `payment-service` n'a jamais lu `StockUnavailable`, et la chaîne dit donc qui a parlé à qui.
+      *Verif infra réelle, expiration (§6.4)* : shipping arrêté, `SAGA_TIMEOUT=45s`. `OrderPlaced`
+      (9e2c1f49, cause absente) → `PaymentAuthorized`(2aa73a31) → `StockReserved`(88d35e90), puis 58 s
+      plus tard `OrderCancelled`(33682e66) **avec header `causationId` absent** → `PaymentRefunded`
+      (32c54913) et `StockReleased`(f9426d96), tous deux causés par elle. 6 retenus.
+      C'est le **seul** événement non racine sans cause du système, et la trace le montre comme tel
+      tout en le gardant dans l'affaire.
+      *Bruit* : `ERROR : 0` partout, sauf 2 `ABANDON vers shop.shipping.events.v1.dlt` au démarrage
+      d'order-service — des `ShipmentCreated` du passif de P6-T7, pour des commandes déjà `CANCELLED`.
+      Antérieurs à cette tâche, sans rapport avec elle.
+      *Hors périmètre, noté* : le `correlationId` ne descend pas encore dans le MDC des logs. §4 de
+      l'enveloppe le renvoie à la phase 11 (observabilité), et la vérification demandée ici est
+      « dans Kafka UI ».
 - [ ] **P6-T9** `docs/patterns/06-saga-choregraphiee.md` : comparaison chorégraphie / orchestration, pièges d'ordre partiel.
 
 ---

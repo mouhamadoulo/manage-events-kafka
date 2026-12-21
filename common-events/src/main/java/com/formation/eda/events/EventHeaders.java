@@ -20,7 +20,8 @@ package com.formation.eda.events;
  * <p>Deux familles, distinguees par le prefixe :
  * <ul>
  *   <li><b>sans prefixe</b> — headers de contrat, poses par le producteur a chaque
- *       publication, recopies tels quels par tout rejeu ;
+ *       publication, recopies tels quels par tout rejeu. Un seul peut manquer, et son absence
+ *       est elle-meme du contrat : {@link #CAUSATION_ID} sur un evenement sans cause ;
  *   <li><b>{@code x-}</b> — headers de diagnostic et d'exploitation, poses par la mecanique de
  *       fiabilite (phase 4). Ils ne font pas partie du contrat metier et ne doivent pas etre
  *       republies sur un topic metier.
@@ -36,6 +37,26 @@ public final class EventHeaders {
 
     /** Identifiant de la transaction metier entiere, constant sur toute la saga. */
     public static final String CORRELATION_ID = "correlationId";
+
+    /**
+     * {@code eventId} de l'evenement qui a cause celui-ci. <b>Absent</b> sur un evenement que
+     * rien n'a cause.
+     *
+     * <p>WHY un header absent plutot qu'une chaine vide : l'absence <b>est</b> l'information.
+     * Un {@code causationId} vide se lit comme « cause inconnue » — une cause existe, on l'a
+     * perdue —, alors qu'il n'y en a reellement aucune : ni pour une racine
+     * ({@link EventEnvelope#root}), ni pour une expiration
+     * ({@link EventEnvelope#continuing}). Celui qui remonte l'arbre a besoin de savoir ou il
+     * s'arrete, et un filtre Kafka UI sur « header absent » distingue exactement les debuts de
+     * saga.
+     *
+     * <p>WHY un header alors que le payload le porte deja (meme raison que les trois
+     * ci-dessus, mais elle se voit ici) : remonter une chaine de sept evenements repartis sur
+     * quatre topics <b>sans</b> header oblige a deserialiser chaque message, donc a resoudre
+     * son schema, donc a disposer de la classe Java. Avec le header, un outil generique
+     * — Kafka UI, un script — reconstitue l'arbre en lisant uniquement des chaines.
+     */
+    public static final String CAUSATION_ID = "causationId";
 
     /**
      * Topic metier d'origine, pose <b>une seule fois</b> lors du premier passage en retry.
