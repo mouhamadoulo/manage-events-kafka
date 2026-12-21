@@ -1,6 +1,8 @@
 package com.formation.eda.notification.application;
 
+import com.formation.eda.events.DomainEvent;
 import com.formation.eda.events.order.OrderPlaced;
+import com.formation.eda.kafka.reliability.DomainEventHandler;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -23,7 +25,7 @@ import java.time.Instant;
  * la bonne forme qu'en phase 6, avec 5 services et 2 etages chacun. A revoir en P6-T1.
  */
 @Component
-public class OrderNotificationHandler {
+public class OrderNotificationHandler implements DomainEventHandler {
 
     private static final Logger log = LoggerFactory.getLogger(OrderNotificationHandler.class);
 
@@ -41,8 +43,9 @@ public class OrderNotificationHandler {
      * @throws com.formation.eda.kafka.reliability.NonRetryableEventException panne definitive
      *         injectee, profil {@code lab} uniquement
      */
-    public void handle(ConsumerRecord<String, OrderPlaced> record) {
-        OrderPlaced event = record.value();
+    @Override
+    public void handle(ConsumerRecord<String, DomainEvent> record) {
+        DomainEvent event = record.value();
 
         // Valeur nulle : tombstone (legitime sur un topic compacte, aberrant ici) ou echec de
         // deserialisation passe par ErrorHandlingDeserializer. Sans ce garde-fou c'est une NPE,
@@ -60,6 +63,19 @@ public class OrderNotificationHandler {
             return;
         }
 
+        // P6-T6 : shop.order.events.v1 porte TROIS types depuis que order-service y publie ses
+        // deux faits terminaux. Ce service n'en traite qu'un — notifier sur OrderCompleted et
+        // OrderCancelled viendra avec le read-side de la phase 7 — mais la propriete
+        // json.value.type qui tenait lieu d'aiguillage jusqu'ici envoyait les deux autres en DLT
+        // EN LES FAISANT PASSER POUR UNE PANNE (CLAUDE.md §5). Le tri se fait donc ici, et la
+        // sortie est NORMALE : il n'y a rien a faire, donc rien a perdre.
+        if (!(event instanceof OrderPlaced placed)) {
+            log.info("type {} non traite par ce service, ignore : topic={} partition={} offset={}",
+                    event.envelope().eventType(), record.topic(), record.partition(),
+                    record.offset());
+            return;
+        }
+
         // AVANT l'effet : une panne injectee doit empecher l'effet, pas s'y ajouter.
         faultInjection.check(record.headers(), event.envelope().eventId());
 
@@ -73,6 +89,6 @@ public class OrderNotificationHandler {
         log.info("traite #{} {} cle={} topic={} partition={} offset={} latence={} ms client={} total={} {}",
                 rank, event.envelope().eventType(), record.key(), record.topic(),
                 record.partition(), record.offset(), lag.toMillis(),
-                event.customerId(), event.totalAmount(), event.currency());
+                placed.customerId(), placed.totalAmount(), placed.currency());
     }
 }

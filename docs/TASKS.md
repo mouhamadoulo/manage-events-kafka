@@ -2,7 +2,7 @@
 
 **Source de vérité de l'avancement du projet.** Toute tâche terminée est cochée ici, datée, avec sa commande de vérification exécutée.
 
-Dernière mise à jour : **2026-11-23**
+Dernière mise à jour : **2026-12-19**
 
 ## Légende
 
@@ -26,8 +26,8 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 2 | Contrats & JSON Schema | 7 | 7 | **terminée** |
 | 3 | Fiabilité producer | 6 | 6 | **terminée** |
 | 4 | Fiabilité consumer : retry, DLQ, idempotence | 8 | 8 | **terminée** |
-| 5 | Outbox transactionnel | 6 | 0 | à faire |
-| 6 | Saga chorégraphiée & compensation | 9 | 0 | à faire |
+| 5 | Outbox transactionnel | 6 | 6 | **terminée** |
+| 6 | Saga chorégraphiée & compensation | 9 | 3 | **en cours** |
 | 7 | Transactions Kafka & exactly-once | 6 | 0 | à faire |
 | 8 | Event sourcing & CQRS | 9 | 0 | à faire |
 | 9 | Kafka Streams | 9 | 0 | à faire |
@@ -35,7 +35,7 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 11 | Observabilité & exploitation | 8 | 0 | à faire |
 | 12 | Prod-readiness & sécurité | 8 | 0 | à faire |
 | 13 | Synthèse & restitution | 5 | 0 | à faire |
-| | **Total** | **105** | **38** | |
+| | **Total** | **105** | **47** | |
 
 ---
 
@@ -304,12 +304,103 @@ Objectif : un consumer qui survit à un message empoisonné et à un rejeu.
 
 Objectif : résoudre le dual-write problem — base et Kafka ne peuvent pas partager une transaction.
 
-- [ ] **P5-T1** **Démontrer le problème** : commit base + crash avant `send()` → événement perdu. Reproductible par test.
-- [ ] **P5-T2** Table `outbox` (`id`, `aggregate_id`, `event_type`, `payload`, `headers`, `created_at`, `published_at`).
-- [ ] **P5-T3** Écriture état + outbox dans **une seule** transaction JPA.
-- [ ] **P5-T4** Publisher par polling (`@Scheduled` + `FOR UPDATE SKIP LOCKED`), au moins une fois.
-- [ ] **P5-T5** Purge des lignes publiées + métrique d'âge de la plus vieille ligne non publiée.
-- [ ] **P5-T6** `docs/patterns/05-outbox-transactionnel.md` + `docs/adr/ADR-003-outbox-polling-vs-cdc.md` (pourquoi pas Debezium ici).
+- [x] **P5-T1** **Démontrer le problème** : commit base + crash avant `send()` → événement perdu. Reproductible par test.
+      *Vérif (2026-11-28)* : `DualWriteLossIT` → **2 tests verts**, les deux moitiés du
+      problème prouvées — état commité sans événement, puis événement publié sans état.
+      Commit `10910d9`.
+      Trois précautions sans lesquelles le test serait vert sans rien prouver : un
+      `TransactionTemplate` **fermé** avant l'envoi (sinon l'exception du publisher annulerait
+      l'écriture et le test démontrerait l'inverse), une vérification lue depuis une **autre**
+      connexion, et un `@BeforeEach` qui remet le double à zéro — il avait manqué, et le test
+      était effectivement vert par accident.
+- [x] **P5-T2** Table `outbox` (`id`, `aggregate_id`, `event_type`, `payload`, `headers`, `created_at`, `published_at`).
+      *Écart acté le 2026-11-28* : la colonne `headers` est remplacée par des colonnes
+      explicites — `event_id`, `correlation_id`, `partition_key`, `topic`. Un blob de headers
+      sérialisés n'est ni interrogeable ni vérifiable, et les trois headers de contrat sont
+      connus et stables (`EventHeaders`). S'ajoutent `aggregate_sequence` (la garantie d'ordre :
+      `id` est attribué à l'`INSERT`, pas au `COMMIT`, donc il ne la donne pas), `attempts` /
+      `last_error` / `quarantined_at` (une ligne impossible à publier arrêterait sinon toute
+      l'outbox sans trace), et une table `outbox_progress` qui porte la borne de contiguïté —
+      elle ne peut pas vivre dans `outbox`, que la purge vide.
+      *Vérif (2026-11-28)* : `OutboxSchemaIT` → **7 tests verts**. Les index partiels sont
+      vérifiés par `explain`, et non par leur simple existence : celui du polling porte sur
+      `(aggregate_id, aggregate_sequence)` et ne sert **pas** `min(created_at)`. Commit `db2e5b8`.
+- [x] **P5-T3** Écriture état + outbox dans **une seule** transaction JPA.
+      *Vérif (2026-12-06)* : `SingleTransactionIT` → **3 tests verts** ; `./mvnw clean verify`
+      → 9 modules, **128 tests**, 0 échec. Commit `6919992`.
+      `@Transactional` est **public** par nécessité : Spring ignore en silence l'annotation sur
+      une méthode non publique, et les deux écritures tomberaient chacune dans sa propre
+      transaction sans aucun signal. Le test force un `flush()` avant l'échec — sans lui,
+      l'`INSERT orders` resterait dans le contexte de persistance et le test ne distinguerait
+      pas un rollback réussi d'une écriture jamais partie. `POST /orders` ne renvoie plus
+      partition ni offset (ils n'existent pas encore) mais `outboxSequence`.
+- [x] **P5-T4** Publisher par polling (`@Scheduled` + `FOR UPDATE SKIP LOCKED`), au moins une fois.
+      *Vérif (2026-12-13)* : `OutboxPublisherIT` → **5 tests verts** ; `./mvnw clean verify` →
+      9 modules, **139 tests**, 0 échec. 20 événements d'un même agrégat : l'ordre des offsets
+      Kafka est **identique** à l'ordre des séquences, et `occurredAt` part bien en ISO-8601.
+      Commit `6a74c03`.
+      Deux beans et non deux méthodes : l'auto-invocation d'un `publishOne()` annoté
+      contournerait le proxy et la transaction par ligne **n'existerait pas**, sans signal.
+      `pg_try_advisory_xact_lock` et non un verrou de **session** : celui-ci survit au retour de
+      la connexion dans le pool Hikari et bloquerait l'outbox définitivement. `SKIP LOCKED`
+      empêche le doublon, **pas** le désordre.
+- [x] **P5-T5** Purge des lignes publiées + métrique d'âge de la plus vieille ligne non publiée.
+      *Vérif (2026-12-18)* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS**, 9 modules,
+      **188 tests**, 0 échec — dont `OutboxQuarantineTest` (7), `OutboxMaintenanceIT` (9),
+      `ProcessedEventMaintenanceTest` (3), `JdbcProcessedEventStoreIT` (10). Commit `3ce0e4b`.
+      Sur **infra réelle** (compose + `order-service` en profil `lab`) : les trois gauges
+      répondent sur `/actuator/metrics`. Ligne insérée avec un **trou de séquence** (2 sans 1)
+      et `created_at` à −600 s → `eda.outbox.oldest.unpublished.age.seconds = 612,39`,
+      `eda.outbox.pending = 1`, et `attempts` **reste à 0**. Ligne supprimée → retour à 0.
+      *Correction apportée le 2026-12-19* : ce `attempts = 0` avait été lu comme « le publisher
+      attend la séquence manquante ». C'était faux — **le publisher ne tournait pas du tout**
+      (`@EnableScheduling` manquant, cf. P5-T6). Les deux causes donnent exactement la même
+      observation, ce qui est précisément le piège. Le comportement d'attente est désormais
+      vérifié avec un publisher vivant (mesures dans la fiche 05).
+      *Écart acté le 2026-12-18* : la tâche ne prévoyait que purge + métrique d'âge. S'ajoutent
+      (a) **deux métriques** de plus, `eda.outbox.pending` et `eda.outbox.quarantined` —
+      l'âge seul ne distingue pas une file vide d'une file arrêtée ; (b) `OutboxQuarantine`,
+      qui compte les échecs et met une ligne définitivement de côté au-delà de `maxAttempts`
+      (immédiatement pour un `event_type` inconnu). Sans elle, les colonnes `attempts` /
+      `last_error` / `quarantined_at` créées en P5-T2 n'étaient jamais écrites : la purge
+      aurait donc tourné pendant qu'une seule ligne impossible arrêtait son agrégat **sans
+      trace de la cause**. Sortir de quarantaine reste une opération humaine — l'équivalent du
+      rejeu DLT de la phase 4 n'est pas au périmètre ; (c) la purge de `processed_event`, qui
+      vit dans `notification-service` et non dans `common-kafka` : ce qui est spécifique au
+      service n'est pas le SQL mais son **ordonnancement**.
+      Piège trouvé en route, et il ne pouvait pas l'être plus tôt : `order-service` refusait de
+      démarrer sur une base **ayant un passé** —
+      `FlywayValidateException: Detected resolved migration not applied to database: 2`. `V1` et
+      `V100` étaient appliquées depuis le 2026-11-28, `V2__outbox.sql` est née après, en P5-T2.
+      Le découpage « 1-99 partagé / ≥ 100 local » garantit donc que toute **nouvelle** migration
+      partagée arrive sous le `V100` déjà appliqué. Les tests d'intégration partent d'une base
+      vierge et ne peuvent pas voir ce défaut. Corrigé par `spring.flyway.out-of-order: true`,
+      sans danger ici : une migration partagée ne dépend jamais d'une locale.
+- [x] **P5-T6** `docs/patterns/05-outbox-transactionnel.md` + `docs/adr/ADR-003-outbox-polling-vs-cdc.md` (pourquoi pas Debezium ici).
+      *Vérif (2026-12-19)* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS**, 9 modules,
+      **189 tests**, 0 échec. Commits `3195b57` (le correctif) et `b68a31e` (la fiche et l'ADR).
+      **Défaut majeur trouvé en écrivant la fiche**, et c'est la raison d'être de l'exigence
+      « vérifier sur l'infra réelle » : `order-service` ne portait **pas** `@EnableScheduling`.
+      Les deux `@Scheduled` de la phase — le polling (P5-T4) et la purge (P5-T5) — étaient donc
+      **inertes et muets** depuis quatre tâches. Observé : `POST /orders` → 202, ligne d'outbox
+      écrite, `attempts = 0`, âge qui monte, **topic vide**, aucun log. Aucun test ne pouvait le
+      voir : tous appellent `publishPending()` directement. Corrigé, plus un test de câblage
+      (`theOutboxPollingAndPurgeAreActuallyScheduled`) qui échoue sans l'annotation.
+      *Effet de bord de cette correction, trouvé dans la foulée* : un `fixedDelay` part
+      **immédiatement** au démarrage du contexte, donc `./mvnw test` a publié dans le vrai
+      broker une ligne en attente de la base de développement. D'où `eda.outbox.initial-delay`,
+      poussé à `1h` par ce test — la tâche reste enregistrée, donc vérifiable, mais ne part pas.
+      Mesures de la fiche, toutes prises sur l'infra réelle avec un publisher vivant :
+      latence de publication **110–385 ms** (moyenne 242 ms ≈ la moitié de l'intervalle de
+      500 ms) ; trou de séquence → agrégat arrêté, `attempts` à 0, puis les deux lignes publiées
+      **dans le même tour** à 40 ms d'écart, séquence 1 à l'offset 6715 et séquence 2 à l'offset
+      6716 alors que son `occurredAt` est **18 s antérieur** (l'ordre des offsets suit la
+      séquence, pas l'horodatage) ; `event_type` inconnu → quarantaine **immédiate**
+      (`attempts = 1`, pas 10), `eda.outbox.quarantined = 1`, et la séquence 2 pourtant valide
+      reste bloquée ; reprise manuelle → les deux publiées dans l'ordre, gauge de retour à 0.
+      Coût d'un tour à vide, `explain (analyze, buffers)` : **1 page lue, 0,088 ms**, par
+      `outbox_pending_idx` — l'index **partiel** est ce qui rend le polling constant quand la
+      table grossit, et donc ce qui rend l'ADR-003 valide.
 
 ---
 
@@ -317,16 +408,458 @@ Objectif : résoudre le dual-write problem — base et Kafka ne peuvent pas part
 
 Objectif : le cœur du fil rouge. Une transaction métier répartie sur 4 services, sans coordinateur.
 
-- [ ] **P6-T1** Cartographier la saga : états, événements, transitions, compensations. Schéma dans `docs/`.
-- [ ] **P6-T2** `payment-service` : consomme `OrderPlaced`, publie `PaymentAuthorized` / `PaymentDeclined`.
-- [ ] **P6-T3** `inventory-service` : consomme `PaymentAuthorized`, publie `StockReserved` / `StockUnavailable`.
-- [ ] **P6-T4** `shipping-service` : consomme `StockReserved`, publie `ShipmentCreated`.
-- [ ] **P6-T5** `order-service` consomme les retours et fait avancer l'agrégat jusqu'à `OrderCompleted`.
-- [ ] **P6-T6** Branche de compensation : `StockUnavailable` → `RefundPayment` → `OrderCancelled`.
-- [ ] **P6-T7** Timeout de saga : commande bloquée en `PENDING_PAYMENT` au-delà de N minutes → annulation.
-- [ ] **P6-T8** Propagation `correlationId` / `causationId` sur toute la chaîne, via headers Kafka.
+- [x] **P6-T1** Cartographier la saga : états, événements, transitions, compensations. Schéma dans `docs/`.
+      *Vérif (2026-12-19)* : [docs/saga-commande.md](saga-commande.md) et
+      [ADR-004](adr/ADR-004-compensation-par-evenements.md) écrits **avant** tout listener. Contrôles
+      exécutés : les 4 topics cités existent tous dans `Topics.java` et dans
+      `infra/topics/create-topics.sh` ; les 6 liens relatifs des deux documents résolvent ; état du
+      code confirmé par lecture — seul `OrderPlaced` existe, les 3 participants sont des squelettes
+      (`@SpringBootApplication` + Actuator). Aucun code produit par cette tâche, donc aucun test :
+      la vérification porte sur la cohérence, pas sur un build. Commit `d48f429`.
+      La carte fixe **5 états** (`PENDING_PAYMENT`, `PENDING_STOCK`, `PENDING_SHIPMENT`,
+      `COMPLETED`, `CANCELLED` — seul le premier existe en base aujourd'hui), **10 événements** dont
+      1 écrit, les 3 chemins de compensation, et les 5 pièges d'ordre partiel que P6-T5 devra
+      absorber (aucune garantie d'ordre **entre** topics ; n réponses de stock sur n partitions ;
+      comptage idempotent obligatoire ; réponse en retard après un état terminal ; 1 événement lu
+      par 3 groupes).
+      *Écarts actés le 2026-12-19* : (a) **`RefundPayment` n'existera pas** — une commande à
+      l'impératif sur un topic d'événements viole CLAUDE.md §4, et un `order-service` qui commande
+      aux autres est un orchestrateur écrit sans le dire. Remplacée par le fait `PaymentRefunded`,
+      déclenché par `OrderCancelled` (ADR-004) ; (b) **`StockReleased` s'ajoute** aux événements
+      prévus : sans lui, une commande annulée après une réservation réussie laisse du stock réservé
+      pour toujours ; (c) **deux états intermédiaires** au lieu d'un : « faire avancer l'agrégat »
+      suppose de savoir où il en est, et « attend le stock » ne se compense pas comme « attend
+      l'expédition ».
+- [x] **P6-T2** `payment-service` : consomme `OrderPlaced`, publie `PaymentAuthorized` / `PaymentDeclined`.
+      *Vérif (2026-12-19)* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS**, 9 modules,
+      0 échec, 02:18 min, dont `AuthorizationPolicyTest` 5, `AuthorizePaymentServiceTest` 5,
+      `PaymentServiceApplicationTest` 6 et `JdbcPaymentLedgerIT` 6 (Testcontainers). Tests écrits
+      **avant** l'implémentation (CLAUDE.md §6 règle 5).
+      Vérification sur l'infra réelle, les deux services lancés : les 12 sujets du Schema Registry
+      enregistrés (`register-schemas.ps1`, 4 suffixes de topic × 3 types) ; 3 commandes posées par
+      `POST /orders` → `AUTHORIZED` 120,00 / `DECLINED LIMIT_EXCEEDED` 600,00 /
+      `DECLINED INSUFFICIENT_FUNDS` 10,00 en base `payments`, et les 3 événements correspondants
+      lus sur `shop.payment.events.v1` avec le `correlationId` de la commande et le `causationId`
+      pointant son `eventId`. Latence outbox mesurée : **0,416 / 0,445 / 0,447 s** (polling 500 ms).
+      Au démarrage, le groupe neuf a rejoué l'historique du topic : **11 autorisées, 1
+      « déjà décidée »** — l'idempotence métier (`on conflict (order_id) do nothing`) s'est donc
+      vérifiée sur un doublon réel, pas sur un cas forgé.
+      Deux défauts trouvés en chemin, tous deux **silencieux**, corrigés et documentés en
+      CLAUDE.md §5 : (a) importer l'outbox **et** la fiabilité donne deux beans
+      `KafkaTemplate<String, Object>` — `payment-service` est le premier service dans ce cas, et le
+      contexte refusait de démarrer ; le résoudre par `@Primary` aurait fait publier l'outbox avec
+      les horloges longues de la DLT ; (b) `valueToTree` d'un `BigDecimal` perd l'échelle
+      (`JsonNodeFactory` appelle `stripTrailingZeros`) : 120,00 EUR partait en `"amount":1.2E+2`,
+      valide au regard du schéma et parfaitement muet.
+      **Hors périmètre, actré** : le listener `OrderCancelled` → `PaymentRefunded`, annoncé par la
+      carte de P6-T1, passe en P6-T6 — rien ne publie encore `OrderCancelled`, et un topic portant
+      deux types exige d'abord un désérialiseur qui aiguille sur l'en-tête `eventType`
+      ([docs/saga-commande.md](saga-commande.md) §7). La colonne `authorization_id` et la
+      contrainte `payment_authorized_shape` sont déjà en place pour lui.
+- [x] **P6-T3** `inventory-service` : consomme `PaymentAuthorized`, publie `StockReserved` / `StockUnavailable`.
+      *Fait le 2026-12-19* — commit `8962754`.
+      Réservation **tout ou rien** dans une seule transaction Postgres (`stock` verrouillé
+      `for update`, sans `skip locked`, `order by sku`), un fait **par article** clé sur `sku`, et
+      `StockUnavailable` nommant l'article fautif, le demandé et le disponible.
+      *Vérif* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS, 9 modules, Total time
+      01:58 min** (inventory-service 11 tests + 9 IT, common-kafka 102, common-events 31).
+      Sur l'infra réelle : rejeu de l'historique par le nouveau groupe → **15 commandes retenues,
+      6 réservées, 7 en rupture, 0 erreur** ; puis deux commandes neuves → la servie publie
+      **2** `StockReserved` (clés `SKU-1`, `SKU-P6T3`), celle en rupture publie **1**
+      `StockUnavailable` et **ne touche pas** au stock de sa ligne servie (tout ou rien vérifié en
+      base).
+      Deux tests qu'aucun test unitaire ne peut rendre : deux connexions Postgres concurrentes sur
+      le dernier article (la seconde attend le verrou puis lit **0**), et un `PaymentAuthorized`
+      orphelin rejoué, qui traverse `.retry-1`, `.retry-2` puis la DLT.
+      **Trois défauts trouvés en vérifiant** : (a) `json.value.type` ne désigne qu'une classe, donc
+      `PaymentDeclined` serait parti en DLT en se faisant passer pour une panne → nouveau
+      `EventTypeRoutingDeserializer`, qui aiguille sur l'en-tête `eventType` ; (b) un message
+      abandonné ne laissait **aucune** trace (`WARN : 0, ERROR : 0` sur la trace complète, alors que
+      la DLT recevait bien le message) → `LoggingDeadLetterPublishingRecoverer`, WARN pour un
+      report et ERROR pour un abandon ; (c) redéfinir `accept(record, exception)` sur un
+      `DeadLetterPublishingRecoverer` ne fait **rien** — le conteneur appelle la version à trois
+      arguments —, défaut payé deux fois et désormais couvert par un test qui entre par le même
+      point que le framework.
+      **Décision structurante** :
+      [ADR-005](adr/ADR-005-projection-locale-et-attente-causale.md) — projection locale des lignes
+      de commande, et attente d'un événement causal par les étages de retry plutôt que par un
+      tampon en mémoire. Y est noté que le délai d'un étage est une **échéance** et non une durée :
+      un événement vieux d'une heure traverse les deux étages et la DLT en **40 ms**, donc rejouer
+      `shop.order.events.v1` avant les topics qui en dépendent.
+- [x] **P6-T4** `shipping-service` : consomme `StockReserved`, publie `ShipmentCreated`.
+      *Fait le 2026-12-19* — commit `72382b1`.
+      **Premier traitement de la saga qui naisse d'un COMPTAGE** et non d'un fait unique : une
+      commande de n articles produit n `StockReserved`, sur jusqu'a n partitions, dans un ordre
+      quelconque. L'expedition ne nait qu'au dernier. Le comptage se fait sur des `sku`
+      **distincts** (cle primaire `(order_id, sku)` + `on conflict do nothing`), jamais par un
+      compteur incremente — un compteur atteindrait le total avec moins d'articles des qu'un
+      evenement est rejoue, et rien ne le dirait. Trois tables locales : `expected_line` (la
+      projection des articles attendus, alimentee par `OrderPlaced`), `reserved_line` (le comptage)
+      et `shipment` (un colis par commande).
+      *Verif build* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS, 9 modules, Total time
+      02:13 min**, dont `CreateShipmentServiceTest` 6, `ShippingServiceApplicationTest`
+      5 et `JdbcShippingIT` 8 (Testcontainers). Tests ecrits **avant** l'implementation.
+      *Verif sur l'infra reelle*, les 4 services lances : les **24** sujets du Schema Registry
+      enregistres (`register-schemas.ps1`, 4 suffixes de topic x 6 types). Le groupe neuf a rejoue
+      l'historique : **7 expeditions creees, 1 commande en attente, 0 erreur**. Puis une commande
+      neuve de **3 lignes** → les 3 `StockReserved` sont arrives des partitions **2, 0 puis 1** (le
+      desordre de §6.2, constate et non suppose) et le service a journalise `WAITING` 1/3,
+      `WAITING` 2/3, puis `CREATED` : **un seul** `ShipmentCreated`, cle `orderId`. Latence de bout
+      en bout **2,4 s** du `POST /orders` a la publication, soit 4 sauts d'outbox a 500 ms de
+      polling.
+      **Le rejeu qui justifie la table `shipment`** : les 38 marques `processed_event` du groupe
+      effacees (ce qu'un rejeu manuel depuis la DLT fait de fait), offsets de
+      `shop.inventory.events.v1` remis a `earliest`, service redemarre → **11
+      `ALREADY_SHIPPED`, 0 `WARN`, 0 `ERROR`**, offsets du topic d'expedition **inchanges**
+      (1/5/2), 8 colis, 8 lignes d'outbox. La deduplication par evenement contournee, c'est la cle
+      primaire sur `order_id` qui a tenu.
+      **Defaut trouve en verifiant, et silencieux en sequentiel** : `on conflict (order_id) do
+      nothing` ne designe qu'**un** arbitre, et la table portait une **seconde** contrainte unique
+      (`shipment_id ... unique`, qui ne faisait que redire ce que la cle primaire garantit deja,
+      `shipmentId` etant derive de l'`orderId`). En sequentiel : rien a signaler. En concurrence :
+      les deux insertions passent la pre-verification sur l'arbitre, les deux inserent, et la
+      perdante leve `duplicate key value violates unique constraint "shipment_shipment_id_key"` au
+      lieu d'ecrire 0 ligne — donc transaction annulee et trajet par les etages de retry pour une
+      situation normale. Vu **uniquement** par le test concurrent sur vraie base
+      (`twoConcurrentLastArticlesCreateOneShipment`). Contrainte retiree, index non unique a la
+      place, et un test garde-fou verifie par `pg_indexes` que `shipment` n'a qu'un seul index
+      unique. Note en CLAUDE.md §5.
+      **Hors perimetre, acte** : `StockUnavailable` ne declenche **rien** ici et sort normalement —
+      aucun colis n'a ete engage, donc rien a defaire ; l'annulation est le travail d'`order-service`
+      (P6-T5) et les compensations partent d'`OrderCancelled` (ADR-004). Et les six listeners
+      (2 topics x 3 etages) repetent ceux d'`inventory-service` : la factorisation attend P6-T9 et
+      les cinq services ecrits, l'attribut `topics` d'un `@KafkaListener` exigeant des constantes de
+      compilation.
+- [x] **P6-T5** `order-service` consomme les retours et fait avancer l'agrégat jusqu'à `OrderCompleted`.
+      *Fait le 2026-12-19* — commit `7f23b44`.
+      **La boucle de la saga se ferme** : `order-service` cesse d'etre seulement producteur. Il
+      consomme les **trois** topics des trois autres domaines (9 listeners : 3 topics x 3 etages),
+      fait avancer l'agregat `PENDING_PAYMENT` -> `PENDING_STOCK` -> `PENDING_SHIPMENT` ->
+      `COMPLETED`, et publie `OrderCompleted` dans la **meme transaction** que le changement d'etat.
+      **Une machine a etats, pas une sequence.** Chaque reponse est classee par rapport a l'etat
+      courant, et il n'y a que trois cas : l'etat vise est celui qu'on a (on applique), il est
+      **devant** (evenement arrive trop tot : on **leve** une exception transitoire, et l'attente
+      devient un etage de retry), il est **derriere** (relivraison : rien a faire, sortie normale).
+      C'est la dissymetrie qui compte — sortir normalement d'un chemin ou il reste du travail
+      laisserait la marque d'idempotence en place et bloquerait la commande pour toujours, tandis
+      que lever sur une relivraison enverrait un evenement sain en DLT en le faisant passer pour une
+      panne.
+      Trois tables ajoutees par `V101__order_saga.sql` : `order_line` (ce que la commande attend,
+      ecrit par `PlaceOrderService` dans la transaction de la commande), `order_reservation` (le
+      comptage, cle primaire `(order_id, sku)`) et la colonne `status_changed_at`, que P6-T7 lira.
+      Les transitions passent par `select ... for update` **sans** `skip locked` : trois threads de
+      conteneur peuvent traiter trois evenements de la **meme** commande en parallele.
+      *Verif build* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS, 9 modules, Total time
+      02:16 min**, dont `AdvanceOrderServiceTest` 13, `OrderCompletedTest` 5,
+      `OrderServiceApplicationTest` 7 et `JdbcOrderSagaStoreIT` 8 (Testcontainers). Tests ecrits
+      **avant** l'implementation.
+      *Verif sur l'infra reelle*, les 4 services lances : **28** sujets au Schema Registry (4
+      suffixes x 7 types). Commande neuve de **3 lignes** → `ADVANCED` sur `PaymentAuthorized`,
+      puis `WAITING` 1/3, `WAITING` 2/3, `ADVANCED` au 3e article, puis `ADVANCED` sur
+      `ShipmentCreated` : **COMPLETED**, un seul `OrderCompleted` publie, **2,9 s** de bout en bout
+      (5 sauts d'outbox a 500 ms). Les trois reponses sont arrivees sur **trois threads de
+      conteneur differents** (`#7` paiement, `#6` stock, `#8` expedition) — la concurrence que le
+      verrou de ligne protege, constatee et non supposee. Le `correlationId` de l'`OrderCompleted`
+      publie est **l'`eventId` de l'`OrderPlaced` racine** : la trace survit a 4 services, 3 topics
+      et 2 changements de cle de partition.
+      **Le desordre entre topics, observe pour de vrai** : au rejeu des trois topics par le groupe
+      neuf, **40** reports « arrive trop tot » et des `ShipmentCreated` traversant
+      `shop.shipping.events.v1.retry-1` (**8**) puis `.retry-2` (**8**) — exactement le chemin
+      qu'ADR-005 decrit, sur des evenements reels et non forges.
+      **Defaut trouve en ecrivant le garde-fou, et qui serait parti en production** : « contient
+      tous les articles attendus » est trivialement **vrai** quand il n'y en a aucun. Une commande
+      sans `order_line` serait donc passee a `PENDING_SHIPMENT` des la premiere reservation venue,
+      puis a `COMPLETED`, et un `OrderCompleted` serait parti pour une commande dont **rien** n'a
+      ete servi. Le cas n'est pas theorique : les **16** commandes de la base de developpement sont
+      anterieures a cette tache et n'ont pas de lignes. Au rejeu, le garde-fou a refuse **11**
+      `StockReserved` (`NonRetryableEventException` → DLT), ce qui est exactement ce qu'il doit
+      faire.
+      **Hors perimetre, acte** : `PaymentDeclined` et `StockUnavailable` **levent** une
+      `NonRetryableEventException` nommant P6-T6 (10 au rejeu), au lieu de sortir normalement. WHY :
+      les marquer traites les rendrait **irrecuperables** quand la branche d'annulation existera —
+      la commande resterait en `PENDING_PAYMENT` et seul le timeout de P6-T7 la ramasserait, sans
+      jamais dire pourquoi. En DLT, ils sont visibles et rejouables (`POST /admin/dlt/replay`). Une
+      reponse arrivant apres `CANCELLED` leve de meme (§6.4 : ni ignorer, ni rouvrir, mais
+      compenser). Ce service **n'ecoute pas** son propre topic : il n'a rien a apprendre de ses
+      propres faits — c'est la phase 8 qui l'y abonnera.
+- [x] **P6-T6** Branche de compensation : `StockUnavailable` → `RefundPayment` → `OrderCancelled`.
+      *Fait le 2026-12-20* — commit `6d210ba`.
+      **Le contrat de la tache etait faux, et ADR-004 l'avait deja corrige** : il n'y a pas de
+      commande `RefundPayment`. Une commande nommerait son destinataire, donc recreerait le
+      couplage que la choregraphie supprime, et obligerait `order-service` a savoir **qui** a
+      engage quoi — c'est-a-dire a tenir une copie de l'etat des autres services, le travail d'un
+      orchestrateur. La forme reelle est un **fait** : `OrderCancelled`, que chaque participant lit
+      pour decider seul de ce qu'il a a defaire.
+      **Les deux chemins d'echec se rejoignent sur un seul evenement.** `PaymentDeclined` et
+      `StockUnavailable` font tous deux passer la commande a `CANCELLED` et publient un
+      `OrderCancelled` portant un motif **enumere** — le motif decide de ce qu'il y a a compenser,
+      donc il ne peut pas etre du texte libre. Le `detail`, lui, est libre et n'est jamais lu par
+      une machine : c'est ce qui permet de le changer sans casser personne.
+      **La classification d'une reponse d'echec n'est PAS celle d'une reponse nominale**, et c'est
+      pourquoi le code n'est pas partage avec P6-T5. Une reponse d'echec n'a pas d'etat « deja
+      depasse » : au-dela de l'etat qu'elle vise, elle est une **contradiction** (un refus de
+      paiement sur une commande deja payee, une rupture sur un article deja servi), et aucun
+      reessai ne rendra coherents deux faits qui s'excluent — DLT, et bruyamment. Le seul etat ou
+      l'annulation ne fait rien est `CANCELLED` lui-meme, et c'est le cas **normal** d'une commande
+      a plusieurs lignes manquantes.
+      **`OrderCancelled` ne porte ni montant ni reference d'autorisation.** `payment-service` les a
+      dans sa propre table ; les recopier donnerait au message plus d'autorite qu'a la ligne de
+      base qui dit ce qui a reellement ete engage. Le `PaymentRefunded` qu'il publie, lui, les
+      porte — l'annulation demande de defaire, le remboursement dit ce qui a ete defait.
+      **Une compensation n'est pas un rollback.** La ligne de `payment` garde son statut
+      `AUTHORIZED` et gagne `refund_id` / `refunded_at` (`V101__payment_refund.sql`) : le debit a eu
+      lieu, il reste dans l'historique du client, et un second mouvement le compense. Ecraser le
+      statut effacerait le premier mouvement, que le releve bancaire du client portera toujours.
+      L'idempotence vient d'**une seule instruction SQL** (`update ... where status = 'AUTHORIZED'
+      and refund_id is null`), jamais d'une lecture suivie d'une ecriture : deux consumers du meme
+      groupe concluraient tous deux « pas encore rembourse », et le client serait credite deux fois.
+      **REGRESSION DE P6-T5 TROUVEE ET REPAREE.** `payment-service` et `notification-service`
+      etaient epingles a `json.value.type: OrderPlaced`, et `shop.order.events.v1` porte trois types
+      depuis que P6-T5 y publie `OrderCompleted` : le 2026-12-19 a **19:06:02.969**, un
+      `OrderCompleted` parfaitement valide est parti dans `shop.order.events.v1.dlt` **en se faisant
+      passer pour une panne**. Le piege etait deja ecrit dans CLAUDE.md §5 et il a quand meme ete
+      paye — parce qu'ajouter un type a un topic ne touche a aucune ligne du code des consumers.
+      Les cinq services aiguillent maintenant sur l'en-tete `eventType`, et un test de
+      **configuration** le garde dans `PaymentServiceApplicationTest` : une configuration ne se
+      compile pas.
+      *Verif build* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS, 9 modules, 02:21 min**.
+      Tests ecrits **avant** l'implementation : `OrderCancelledTest` 7, `PaymentRefundedTest` 7,
+      `AdvanceOrderServiceTest` 21 (8 neufs), `RefundPaymentServiceTest` 5,
+      `JdbcPaymentLedgerIT` 12 (6 neufs, Testcontainers), `PaymentServiceApplicationTest` 8.
+      **36** sujets au Schema Registry (9 types × 4 suffixes).
+      *Verif sur l'infra reelle*, les 4 services lances :
+      — **§5.1, paiement refuse** : commande a 600,00 EUR → `DECLINED` → `ADVANCED` cote commande
+      (`PENDING_PAYMENT` → `CANCELLED`), `OrderCancelled(PAYMENT_DECLINED)` publie, puis
+      `NOTHING_TO_REFUND` — rien n'a ete engage, rien n'a ete publie en retour.
+      — **§5.2, stock indisponible** : commande de 2 lignes dont `SKU-VIDE` → `AUTHORIZED` →
+      `UNAVAILABLE` → `OrderCancelled(STOCK_UNAVAILABLE)` avec le detail `SKU-VIDE : 3 demandes, 0
+      disponibles` → `REFUNDED` → `PaymentRefunded` de **120.00 EUR** → `compensation confirmee`
+      cote commande. Le stock de `SKU-1` est reste a **93/7** : la reservation est tout ou rien,
+      donc il n'y avait rien a liberer — §5.2 verifiee, et non supposee.
+      — **Le `correlationId` publie sur le `PaymentRefunded` est l'`eventId` de l'`OrderPlaced`
+      racine** : la trace survit a 5 evenements, 3 topics et 2 changements de cle de partition. Et
+      le montant part en `120.00`, pas en `1.2E+2` : l'echelle tient.
+      — **Idempotence de la compensation, sur donnees reelles** : marques de deduplication
+      supprimees (24), offsets de `payment-service` remis a `earliest` sur `shop.order.events.v1`,
+      service redemarre → **22 `ALREADY_DECIDED`, 1 `ALREADY_REFUNDED`, 1 `NOTHING_TO_REFUND`,
+      0 WARN, 0 ERROR**. Les offsets de `shop.payment.events.v1` n'ont **pas bouge** (5/11/6) et
+      `refund_id` est reste le meme : rien n'a ete republie, personne n'a ete credite deux fois.
+      Au passage, l'`OrderCompleted` du meme topic a ete **ignore par son nom** au lieu de partir en
+      DLT — la regression ci-dessus, constatee reparee.
+      **Hors perimetre, acte** : `StockReleased` n'existe pas encore, et ce n'est pas un oubli —
+      §5.2 l'exclut explicitement (reservation tout ou rien : quand une ligne manque, aucune n'a ete
+      posee). Il n'apparait que sur le chemin de l'**expiration** (§5.3), avec P6-T7. De meme, une
+      annulation qui arriverait **avant** toute decision de paiement leve une
+      `NonRetryableEventException` nommant P6-T7 : c'est la memoire d'annulation, et seule
+      l'expiration peut devancer le paiement. Enfin, `notification-service` ignore encore
+      `OrderCompleted` et `OrderCancelled` au lieu de prevenir le client — il ne fait, en P6-T6, que
+      cesser de s'etouffer dessus.
+- [x] **P6-T7** Timeout de saga : commande bloquée en `PENDING_PAYMENT` au-delà de N minutes → annulation. *(2026-12-20, commit `b56c445`)*
+      Le **seul changement d'état du projet qu'aucun événement ne déclenche**. Toute la saga est faite
+      de réactions à des faits ; ici le fait est qu'il ne s'est **rien** passé, et une chorégraphie n'a
+      personne pour le constater. Chaque agrégat surveille donc son propre abandon — c'est précisément
+      ce que coûte l'absence d'orchestrateur.
+      `SagaTimeoutService.sweep()`, appelé par un `@Scheduled(fixedDelay)` sur son **propre**
+      ordonnanceur (`sagaScheduler`) : le poser sur `outboxScheduler`, qui n'a qu'un thread parce que
+      c'est ce qui fait que l'ordre des séquences est l'ordre de publication, ferait attendre la
+      publication derrière une transaction qui verrouille jusqu'à cent lignes — et le balayage **écrit**
+      dans l'outbox.
+      `lockExpired` prend `for update skip locked`, l'**inverse** du verrou de `lock()` : celui-ci vise
+      une commande *nommée* par un événement, la sauter ferait conclure qu'elle n'existe pas ; ici
+      n'importe quelle commande expirée fait l'affaire, et celle qu'une autre instance tient déjà sera
+      annulée par elle. Le prédicat est exactement celui de l'index partiel `orders_unfinished_idx`
+      créé en P6-T5, et la borne est lue avec l'horloge de la **base** (`clock_timestamp() - ?::interval`) :
+      deux instances dont les horloges dérivent annuleraient sinon à des âges différents.
+      **Tous** les états non terminaux expirent, pas seulement `PENDING_PAYMENT` : une commande payée
+      dont le stock ne répond jamais est **pire** qu'une commande sans paiement, le client est débité.
+      `V102__order_correlation.sql` ajoute `correlation_id` sur `orders`, parce qu'une expiration n'a
+      **aucune enveloppe d'où partir** — « il ne s'est rien passé pendant N minutes » n'est pas un fait
+      publié. D'où `EventEnvelope.continuing(...)` et `OrderCancelled.byTimeout(...)` : la correlation
+      est conservée, le `causationId` reste **nul**, ce qui est la vérité. Réutiliser `causedBy` avec
+      l'enveloppe de l'`OrderPlaced` désignerait comme cause l'événement qui a lancé tout le chemin
+      nominal, celui-là même qui n'a pas abouti.
+      Nouvel événement `StockReleased` (clé = `sku`, un fait par article, comme `StockReserved`), et
+      `ReleaseStockService` : `markReleased` en **une** instruction conditionnée sur l'état, parce
+      qu'une lecture suivie d'une écriture rendrait deux fois le stock d'un `OrderCancelled` relivré,
+      et l'article apparaîtrait en double dans l'inventaire. Le même tri par `sku` qu'à la réservation,
+      seule chose qui rend l'interblocage impossible entre une annulation et une réservation
+      concurrentes sur les mêmes articles.
+      **La mémoire d'annulation (§6.4)**, côté paiement comme côté stock, vit dans la table **existante**
+      (`payment`, `reservation`) et non dans une table à part : c'est ainsi que la **clé primaire**
+      arbitre. Une vérification préalable laisserait une fenêtre entre lire et écrire, et deux threads —
+      l'un sur `OrderCancelled`, l'autre sur un `OrderPlaced` sorti de `.retry-1` — pourraient tous deux
+      ne rien lire puis écrire chacun leur ligne : l'argent débité **et** la commande annulée, sans plus
+      aucun événement pour les relier. Le `on conflict (order_id) do nothing` déjà en place refuse donc
+      l'autorisation tardive sans une ligne de code de plus (`V102__payment_cancellation.sql`,
+      `V102__reservation_release.sql`).
+      *Verif build* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS, 9 modules, Total time
+      02:12 min**, dont `SagaTimeoutServiceTest` 7, `StockReleasedTest` 5, `OrderCancelledTest` 8,
+      `JdbcOrderSagaStoreIT` 12, `RefundPaymentServiceTest` 8, `AuthorizePaymentServiceTest` 6,
+      `JdbcPaymentLedgerIT` 17, `ReleaseStockServiceTest` 9, `ReserveStockServiceTest` 7,
+      `JdbcInventoryLedgerIT` 16. Tests écrits **avant** l'implémentation (règle §6.5).
+      *Verif registre* : `register-schemas.ps1` → **40 sujets** (10 types × 4 suffixes), dont les
+      quatre `StockReleased`.
+      *Verif infra réelle, balayage du passif* : order + payment + inventory démarrés (`SAGA_TIMEOUT=45s`,
+      `SAGA_SWEEP_INTERVAL=15s`), shipping volontairement arrêté. Premier tour à 12:36:41 :
+      **16 commandes annulées en un lot**, toutes antérieures (« expirée après 17 heures en
+      PENDING_STOCK »), et **la commande `COMPLETED` n'a pas été touchée** — l'invariant qui compte.
+      Suites : **14 `REFUNDED`** + 2 `NOTHING_TO_REFUND` (les paiements refusés), **7 `RELEASED`** +
+      6 `NOTHING_TO_RELEASE` (les ruptures, où le tout-ou-rien n'avait rien posé) et
+      **3 `CANCELLATION_REMEMBERED`** côté stock — le chemin §6.4 s'est donc produit **tout seul** sur
+      des données réelles. `ERROR : 0` dans les trois services, aucun `ABANDON vers`, et les quatre DLT
+      inchangées (25 / 11 / 38 / 16).
+      *Verif infra réelle, commande neuve* : `order-be1474da…`, 2 articles, 35,00 EUR, shipping arrêté.
+      `PENDING_PAYMENT → PENDING_STOCK → PENDING_SHIPMENT` en 0,8 s, puis expiration à 12:38:57
+      (54 s plus tard) : `OrderCancelled(TIMEOUT)` → `PaymentRefunded` 35,00 EUR →
+      `StockReleased` × 2 (`SKU-1` quantité 2, `SKU-2` quantité 3), et order-service a journalisé les
+      **trois** compensations. En base : commande `CANCELLED`, `correlation_id` = l'`eventId` de
+      l'`OrderPlaced` (`5b7613db…`), paiement resté `AUTHORIZED` **avec** `refund_id` (une compensation
+      n'est pas un rollback), réservation `RELEASED`, et stock **exactement** revenu à son état d'avant
+      la commande (`SKU-1` 99/1, `SKU-2` 98/2).
+      *Verif infra réelle, §6.4 dans l'ordre inverse* : commande `order-e7cd6ee6…` placée payment et
+      inventory **arrêtés**, expirée en `PENDING_PAYMENT`. `OrderPlaced` à l'offset 6734, `OrderCancelled`
+      à 6735 ; groupe `payment-service` remis à **6735** (`--reset-offsets --to-offset`), donc l'annulation
+      est vue **avant** la demande : `CANCELLATION_REMEMBERED`, ligne `CANCELLED` avec montant, devise,
+      autorisation et motif **tous nuls**. Groupe ensuite rembobiné à **6734** : l'`OrderPlaced` arrive
+      après la mémoire → `ORDER_ALREADY_CANCELLED`, **0 événement publié**, ligne inchangée, `ERROR : 0`.
+      *Limite assumée* : shipping-service ignore `OrderCancelled`. §5.3 ne lui demande rien — une
+      expiration en `PENDING_SHIPMENT` signifie que le `ShipmentCreated` n'est jamais arrivé. Un colis
+      créé dont l'événement traînerait dans un étage de retry ne serait donc pas annulé : c'est un trou
+      connu, hors du périmètre de §5.3, à traiter si la phase 7 donne un état au colis.
+- [x] **P6-T8** Propagation `correlationId` / `causationId` sur toute la chaîne, via headers Kafka.
       *Vérif* : tracer une commande de bout en bout par son `correlationId` dans Kafka UI.
-- [ ] **P6-T9** `docs/patterns/06-saga-choregraphiee.md` : comparaison chorégraphie / orchestration, pièges d'ordre partiel.
+      **Fait le 2026-12-21**, commit `3664d6e`.
+      *Ce qui manquait* : des quatre champs de l'enveloppe, trois étaient en headers depuis la phase 3
+      et le **`causationId` n'y était pas**. `correlationId` seul donne le **groupe** d'une saga ;
+      il faut `causationId` pour en avoir l'**arbre** — qui a réagi à quoi. Sans lui, reconstituer
+      l'enchaînement oblige à désérialiser chaque message, donc à résoudre son schéma, donc à disposer
+      de la classe Java : impossible depuis Kafka UI ou un script.
+      *Le header est ABSENT, jamais vide, quand il n'y a pas de cause* (`EventHeaders.CAUSATION_ID`).
+      L'absence **est** l'information : une chaîne vide se lirait « cause inconnue » — une cause existe,
+      on l'a perdue — alors qu'il n'y en a réellement aucune, ni pour une racine (`EventEnvelope.root`)
+      ni pour une expiration (`EventEnvelope.continuing`, P6-T7). C'est aussi ce qui permet au filtre
+      « header absent » d'isoler les débuts de trace.
+      *Trou trouvé par l'audit* : `DltReplayService.republish()` **reconstruit** le `ProducerRecord` à la
+      main et recopiait trois headers. Le nouveau aurait été perdu à chaque rejeu depuis la DLT, et la
+      trace de la saga aurait montré une **racine de plus** là où il n'y a eu qu'un échec rejoué. Rien
+      n'aurait échoué : le message repart, il est traité. Même risque dans `LabProducerController`, qui
+      recopie la liste lui aussi — l'appel y est désormais présent, inerte (un `OrderPlaced` est une
+      racine) mais présent, pour que la liste ne diverge plus.
+      *Ce qui n'a PAS été ajouté, et pourquoi* : pas de colonne `causation_id` dans l'outbox. Les
+      colonnes `event_id` / `correlation_id` y sont une dénormalisation de diagnostic, et aucune
+      décision n'en dépend — le publisher pose les headers depuis l'enveloppe du **payload désérialisé**.
+      Une colonne `causation_id` ne servirait qu'à regrouper, or c'est `correlation_id` qui regroupe :
+      le `causationId` *ordonne* à l'intérieur d'un groupe, ce qu'`aggregate_sequence` fait déjà ici,
+      mieux et par agrégat. Raison notée dans le javadoc d'`OutboxRecord`, **pas** dans
+      `V2__outbox.sql` : Flyway calcule la somme de contrôle sur le fichier entier, commentaires
+      compris (cf. CLAUDE.md §5).
+      *Verif build* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS, 9 modules, Total time
+      02:25 min**. Nouveaux tests : `SagaChainTest` 8 (les trois chemins de §5 + l'expiration, montés
+      de bout en bout : un seul `correlationId`, une seule racine, chaque `causationId` résolu dans la
+      saga, et la remontée de l'arbre depuis `OrderCompleted`), `KafkaEventPublisherRecordTest` 6
+      (ce que le publisher pose **vraiment** sur le `ProducerRecord` — rien nulle part ne le vérifiait :
+      `KafkaEventPublisherHeadersTest` compare des constantes entre elles et resterait vert si
+      `send()` ne posait aucun header). Étendus : `EventHeadersTest` 3, `RetryChainTest` 5 (les quatre
+      headers de contrat survivent aux deux étages **et** à la DLT), `DltReplayTest` 18 (le rejeu
+      republie les quatre headers de contrat **et eux seuls** — complétude et exclusion).
+      *Ce que le test de `SagaChainTest` a corrigé tout de suite* : la première version faisait causer
+      `StockReserved` par `OrderPlaced`. C'est `PaymentAuthorized` — `inventory-service` projette les
+      lignes à la lecture d'`OrderPlaced` mais ne réserve qu'au paiement autorisé. L'erreur venait de
+      la mémoire, pas du code ; elle aurait été invisible sans un test qui monte la chaîne entière.
+      *Verif infra réelle, chemin nominal* : commande `order-19819da1…` (2 articles, 35,00 EUR),
+      `COMPLETED` en 1,3 s. Filtre CEL `record.headers["correlationId"] == "5e1ab132…"` appliqué aux
+      **quatre** topics via Kafka UI : **6 messages retenus sur 143 lus**, et l'arbre se remonte
+      uniquement avec des headers —
+      `OrderPlaced`(5e1ab132, *cause absente*) → `PaymentAuthorized`(5a94c208) →
+      `StockReserved`(7560e352, `SKU-1`, p2) **et** `StockReserved`(28896927, `SKU-3`, p1), frères de
+      même cause → `ShipmentCreated`(bb4db4d4, causé par le **dernier** des deux) →
+      `OrderCompleted`(2233ceba). Les deux `StockReserved` sont sur des partitions **différentes**
+      (la clé est le `sku`) : l'arbre dit qu'ils sont frères, ce que l'ordre des offsets ne peut pas dire.
+      Dans l'écran Kafka UI, l'onglet *Headers* du message racine montre exactement
+      `eventId`, `correlationId`, `eventType` — **pas** de `causationId`.
+      *Verif infra réelle, §5.1 (refus de paiement)* : `customer-p6t8-ko` → `OrderPlaced`(5f89dd2d,
+      cause absente) → `PaymentDeclined`(7b2fd969) → `OrderCancelled`(dbaed062). 3 retenus.
+      *Verif infra réelle, §5.2 (rupture de stock)* : `SKU-VIDE` → `OrderPlaced`(a14e53a6, cause
+      absente) → `PaymentAuthorized`(d166afbb) → `StockUnavailable`(472bad7b) →
+      `OrderCancelled`(24e5890b) → `PaymentRefunded`(7e82330b). **5 retenus sur 151 lus**, chaque
+      `causationId` résolu. Le remboursement est causé par l'**annulation**, pas par la rupture :
+      `payment-service` n'a jamais lu `StockUnavailable`, et la chaîne dit donc qui a parlé à qui.
+      *Verif infra réelle, expiration (§5.3, cas de §6.4)* : shipping arrêté, `SAGA_TIMEOUT=45s`. `OrderPlaced`
+      (9e2c1f49, cause absente) → `PaymentAuthorized`(2aa73a31) → `StockReserved`(88d35e90), puis 58 s
+      plus tard `OrderCancelled`(33682e66) **avec header `causationId` absent** → `PaymentRefunded`
+      (32c54913) et `StockReleased`(f9426d96), tous deux causés par elle. 6 retenus.
+      C'est le **seul** événement non racine sans cause du système, et la trace le montre comme tel
+      tout en le gardant dans l'affaire.
+      *Bruit* : `ERROR : 0` partout, sauf 2 `ABANDON vers shop.shipping.events.v1.dlt` au démarrage
+      d'order-service — des `ShipmentCreated` du passif de P6-T7, pour des commandes déjà `CANCELLED`.
+      Antérieurs à cette tâche, sans rapport avec elle.
+      *Hors périmètre, noté* : le `correlationId` ne descend pas encore dans le MDC des logs. §4 de
+      l'enveloppe le renvoie à la phase 11 (observabilité), et la vérification demandée ici est
+      « dans Kafka UI ».
+- [x] **P6-T9** `docs/patterns/06-saga-choregraphiee.md` : comparaison chorégraphie / orchestration, pièges d'ordre partiel.
+      *Fait le 2026-12-21* — commit `6221e65`.
+      **La fiche** ([docs/patterns/06-saga-choregraphiee.md](patterns/06-saga-choregraphiee.md), 367
+      lignes) : un tableau chorégraphie / orchestration ligne à ligne, le mécanisme (des faits
+      jamais des commandes, les compensations aussi, l'ordre des étapes choisi au **coût des
+      compensations**, la machine à états à trois cas), puis les **huit pièges d'ordre partiel**
+      payés pendant la phase, chacun avec son symptôme réel : aucun ordre entre topics, n lignes →
+      n réponses sur n partitions, `containsAll` d'un ensemble vide, la réponse en retard après un
+      état terminal, l'arbitre unique d'`on conflict`, les cinq groupes de consumers, le type
+      ajouté à un topic, le `@Scheduled` qui lève. Plus un tableau « comment le casser » de sept
+      sabotages et ce qu'on observe de chacun.
+      **La factorisation annoncée depuis P6-T3 est faite, et elle n'a PAS touché aux 27
+      déclarations `@KafkaListener`** : l'attribut `topics` exige des constantes de compilation,
+      donc ni boucle, ni liste calculée, ni héritage ne les réduisent. Ce qui se redisait sans être
+      vérifié, en revanche, est parti :
+      — **le corps d'un étage de retry** → `RetryStageSupport.processRetryRecord`, avec une
+      interface `DomainEventHandler` qui nomme la signature que les cinq handlers avaient écrite
+      chacun de son côté. Trois lignes recopiées cinq fois n'était pas le problème ; le problème
+      est que la **règle** l'était avec elles — un sixième service qui appellerait son handler sans
+      `requireDue` compilerait, passerait ses tests, et les étages n'attendraient plus rien, sans
+      une erreur nulle part.
+      — **la vérification du câblage** → `RetryStageWiringValidator`, qui lit le registre des
+      conteneurs. Les cinq `LISTENED_STAGES = 2` et leur commentaire « doit rester égal au nombre
+      de méthodes de retry » étaient un **invariant que personne ne vérifiait** : supprimer une
+      méthode laissait la constante à 2, le contrôle passait, et l'étage orphelin bloquait sa
+      partition — le défaut même que la constante prétendait empêcher. Et un nombre ne dit rien de
+      **quels** topics : écouter deux topics métier en oubliant le `.retry-2` de l'un des deux
+      compte toujours deux étages. Le nouveau contrôle vérifie **par topic métier** et nomme les
+      topics fautifs.
+      **Le défaut trouvé en vérifiant, et qui se faisait passer pour une réussite.** Première
+      version : `SmartLifecycle` de phase 0, registre injecté au constructeur. Le garde-fou levait
+      bien, et l'erreur était la bonne — mais **après** que les neuf conteneurs se soient abonnés
+      (neuf `Subscribed to topic` sur `main`, puis l'échec, dans une trace de **2 185** lignes).
+      `DefaultLifecycleProcessor.doStart` démarre d'abord les **dépendances** du bean, quelle que
+      soit leur phase. Le message d'erreur étant juste, rien n'invitait à regarder l'ordre.
+      Remède : résoudre le registre **dans** `start()` (`ObjectProvider` côté configuration,
+      `Supplier` côté bean) — trace de démarrage ramenée à **124 lignes**, **0 abonnement** avant
+      l'échec. Noté en CLAUDE.md §5.
+      *Verif build* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS, 9 modules, Total time
+      06:51 min**, **0 échec sur 412 tests** (common-events 71, common-kafka **117** dont les 8 du
+      nouveau `RetryStageWiringValidatorTest`, order 38 + 38 IT, payment 27 + 17, inventory 21 + 16,
+      shipping 11 + 8, notification 37 + 10, analytics 1). Les deux nouveaux tests ont été **prouvés
+      mordants** en sabotant le code : validateur neutralisé → 3 échecs sur 8
+      (`aDeclaredStageWithoutListenerFails`, `aListenedStageWithoutDelayFails`,
+      `onlyTheIncompleteTopicIsReported`) ; `requireDue` retiré de `processRetryRecord` → 1 échec
+      (`processRetryRecordDoesNotCallTheHandlerBeforeTheDeadline`). Sans cette vérification, un
+      test vert ne prouve rien d'un garde-fou.
+      *Verif sur l'infra réelle*, `order-service` lancé sur le vrai broker, **sans toucher au
+      code** — le sabotage passe par une variable d'environnement :
+      `RETRY_STAGE_DELAYS=5s` (un seul délai) → le contexte **ne démarre pas**,
+      `Failed to start bean 'retryStageWiringValidator'`, et le message nomme les **trois** topics
+      fautifs (`shop.payment`, `shop.inventory`, `shop.shipping` `.events.v1.retry-2`) là où
+      l'ancien `requireStageCount` n'aurait su dire que « 1 déclaré, 2 écoutés ».
+      Configuration nominale → `cablage des etages de retry verifie : 2 etage(s) declare(s) pour
+      [shop.payment.events.v1, shop.shipping.events.v1, shop.inventory.events.v1]` en **ligne 73**,
+      premier abonnement en ligne 292, `Started OrderServiceApplication in 14.838 seconds`,
+      **ERROR : 0**, 1 `WARN` (`HHH90000025`, Hibernate, préexistant).
+      *Corrigé au passage* : l'entrée P6-T8 citait §5.2 / §5.3 / §6.4 de `saga-commande.md` avec un
+      cran de décalage — les chemins sont §5.1 (paiement refusé), §5.2 (stock indisponible) et §5.3
+      (expiration).
+      *Hors périmètre, noté* : la factorisation des 27 `@KafkaListener` eux-mêmes est **impossible**
+      sans quitter l'annotation, et la quitter pour un `MessageListenerContainer` construit à la
+      main échangerait 27 déclarations lisibles contre une fabrique à expliquer. Non fait, et non
+      reporté : il n'y a rien à reporter.
 
 ---
 

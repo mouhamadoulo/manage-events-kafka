@@ -30,6 +30,22 @@ public class JdbcProcessedEventStore implements ProcessedEventStore {
             where event_id = ? and consumer_group = ?
             """;
 
+    // Purge bornee. Le sous-select sur la cle primaire composite est la seule facon d'appliquer
+    // un LIMIT a un DELETE en Postgres.
+    //
+    // Pas d'index sur processed_at, donc ce balayage est sequentiel. C'est assume : la purge
+    // tourne une fois par heure sur un thread dedie, et un index en plus couterait a CHAQUE
+    // insert, c'est-a-dire a chaque evenement consomme. L'arbitrage est inverse de celui de
+    // l'outbox, ou l'age est lu par une gauge toutes les quelques secondes.
+    private static final String PURGE = """
+            delete from processed_event
+             where (event_id, consumer_group) in (
+                 select event_id, consumer_group from processed_event
+                  where processed_at < ?
+                  limit ?
+             )
+            """;
+
     private final JdbcClient jdbcClient;
 
     public JdbcProcessedEventStore(JdbcClient jdbcClient) {
@@ -51,6 +67,14 @@ public class JdbcProcessedEventStore implements ProcessedEventStore {
         jdbcClient.sql(DELETE)
                 .param(eventId)
                 .param(consumerGroup)
+                .update();
+    }
+
+    @Override
+    public int purgeBefore(java.time.Instant threshold, int limit) {
+        return jdbcClient.sql(PURGE)
+                .param(java.sql.Timestamp.from(threshold))
+                .param(limit)
                 .update();
     }
 }

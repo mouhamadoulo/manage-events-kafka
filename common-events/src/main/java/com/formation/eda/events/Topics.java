@@ -31,6 +31,40 @@ public final class Topics {
     public static final String ORDER_EVENTS_RETRY_2 = ORDER_EVENTS + ".retry-2";
     public static final String ORDER_EVENTS_DLT = ORDER_EVENTS + ".dlt";
 
+    /**
+     * Topics derives de {@link #PAYMENT_EVENTS}, pour les memes raisons.
+     *
+     * <p>Ils naissent en P6-T3 : {@code inventory-service} est le premier service a consommer le
+     * topic de paiement, donc le premier a avoir besoin de ses etages de retry. Un etage sans
+     * listener est un topic ou les echecs s'accumulent sans que personne ne les relise.
+     */
+    public static final String PAYMENT_EVENTS_RETRY_1 = PAYMENT_EVENTS + ".retry-1";
+    public static final String PAYMENT_EVENTS_RETRY_2 = PAYMENT_EVENTS + ".retry-2";
+    public static final String PAYMENT_EVENTS_DLT = PAYMENT_EVENTS + ".dlt";
+
+    /**
+     * Topics derives de {@link #INVENTORY_EVENTS}, pour les memes raisons.
+     *
+     * <p>Ils naissent en P6-T4 : {@code shipping-service} est le premier service a consommer les
+     * evenements de stock, et il en consomme n par commande — c'est precisement par ces etages que
+     * passe l'attente du dernier article.
+     */
+    public static final String INVENTORY_EVENTS_RETRY_1 = INVENTORY_EVENTS + ".retry-1";
+    public static final String INVENTORY_EVENTS_RETRY_2 = INVENTORY_EVENTS + ".retry-2";
+    public static final String INVENTORY_EVENTS_DLT = INVENTORY_EVENTS + ".dlt";
+
+    /**
+     * Topics derives de {@link #SHIPPING_EVENTS}, pour les memes raisons.
+     *
+     * <p>Ils naissent en P6-T5 : {@code order-service} est le premier service a consommer les
+     * evenements d'expedition, et c'est le dernier maillon de la saga — un {@code ShipmentCreated}
+     * perdu laisserait une commande en {@code PENDING_SHIPMENT} alors que le colis existe, sans
+     * que rien ni personne ne vienne la debloquer.
+     */
+    public static final String SHIPPING_EVENTS_RETRY_1 = SHIPPING_EVENTS + ".retry-1";
+    public static final String SHIPPING_EVENTS_RETRY_2 = SHIPPING_EVENTS + ".retry-2";
+    public static final String SHIPPING_EVENTS_DLT = SHIPPING_EVENTS + ".dlt";
+
     /** Topic de rejeu etage (phase 4). {@code n} commence a 1. */
     public static String retry(String topic, int n) {
         return topic + ".retry-" + n;

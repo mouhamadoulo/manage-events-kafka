@@ -47,4 +47,28 @@ public interface ProcessedEventStore {
      * transaction que l'effet metier — c'est la phase 5, et c'est sa raison d'etre.
      */
     void forget(UUID eventId, String consumerGroup);
+
+    /**
+     * Supprime les marques posees avant {@code threshold}, au plus {@code limit} a la fois.
+     *
+     * <p>WHY cette operation existe ici et pas dans l'outbox de la phase 5 :
+     * {@code V1__processed_event.sql} annonce par ecrit que « la purge des lignes anciennes
+     * viendra avec la metrique d'age de la phase 5 (P5-T5) ». Elle vit chez le PROPRIETAIRE de
+     * la table — ce registre — et non dans {@code OutboxRepository}, qui ne connait que les
+     * tables de l'outbox. Les services qui ont ce registre sans avoir d'outbox
+     * ({@code notification-service} aujourd'hui, 4 de plus en phase 6) peuvent ainsi purger
+     * sans porter l'outbox.
+     *
+     * <p>WHY une borne {@code limit} : sans elle, la premiere purge apres des mois de
+     * fonctionnement supprimerait des millions de lignes en une transaction, tenant un verrou
+     * et gonflant le WAL. Plusieurs petits passages valent mieux.
+     *
+     * <p><b>Ce que purger signifie</b> : cette table borne la fenetre de DEDUPLICATION. Retirer
+     * une marque, c'est accepter de retraiter l'evenement correspondant s'il revient — par un
+     * rejeu depuis la DLT, par exemple. La retention est donc un pari sur le delai au-dela
+     * duquel un rejeu tardif n'arrivera plus, et elle est plus longue que celle de l'outbox.
+     *
+     * @return le nombre de marques supprimees.
+     */
+    int purgeBefore(java.time.Instant threshold, int limit);
 }

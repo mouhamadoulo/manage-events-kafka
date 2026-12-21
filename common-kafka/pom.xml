@@ -55,5 +55,26 @@
             <artifactId>spring-boot-starter-flyway</artifactId>
             <optional>true</optional>
         </dependency>
+
+        <!--
+          micrometer-core, en portee compile et NON optional, contrairement aux deux
+          precedentes.
+
+          WHY la regle ci-dessus ne s'applique pas : ce qui cassait les 5 services sans base,
+          c'etait les AUTO-CONFIGURATIONS apportees par jdbc et flyway (DataSourceAutoConfiguration,
+          FlywayAutoConfiguration), qui reclament une DataSource au demarrage. micrometer-core
+          n'en apporte aucune : c'est une bibliotheque nue, et le MeterRegistry vient de
+          spring-boot-starter-actuator, que chaque service declare pour lui-meme. La mettre
+          optional n'eviterait donc aucun echec de contexte, mais poserait un piege
+          NoClassDefFoundError pour tout service qui importerait OutboxConfiguration sans
+          actuator.
+
+          spring-boot-starter-kafka n'apporte que micrometer-OBSERVATION (verifie par
+          dependency:tree) ; Gauge et MeterRegistry vivent dans micrometer-core.
+        -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-core</artifactId>
+        </dependency>
     </dependencies>
 </project>

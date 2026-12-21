@@ -1,0 +1,94 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "ShipmentCreated",
+  "description": "Une expedition a ete creee pour une commande dont toutes les lignes sont reservees. Un seul evenement par commande, apres n reponses de stock.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "envelope",
+    "orderId",
+    "shipmentId",
+    "carrier",
+    "trackingNumber"
+  ],
+  "properties": {
+    "envelope": {
+      "$ref": "#/definitions/EventEnvelope"
+    },
+    "orderId": {
+      "description": "Commande expediee. Cle de partition : on expedie une commande, pas un article.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "shipmentId": {
+      "description": "Identifiant de l'expedition. Stable pour une commande, ce qui rend la creation rejouable.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "carrier": {
+      "description": "Transporteur retenu.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "trackingNumber": {
+      "description": "Numero de suivi communicable au client.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    }
+  },
+  "definitions": {
+    "EventEnvelope": {
+      "description": "Enveloppe technique commune a tous les evenements (cf. CLAUDE.md §4).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "eventId",
+        "eventType",
+        "occurredAt",
+        "correlationId",
+        "aggregateId",
+        "version"
+      ],
+      "properties": {
+        "eventId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "eventType": {
+          "type": "string",
+          "minLength": 1
+        },
+        "occurredAt": {
+          "description": "Instant du fait metier, en ISO-8601 UTC. Distinct du timestamp Kafka du record.",
+          "type": "string",
+          "format": "date-time"
+        },
+        "correlationId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "causationId": {
+          "description": "eventId du dernier StockReserved recu. La causalite reelle est l'ensemble des n reservations ; l'enveloppe n'en porte qu'une.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "aggregateId": {
+          "description": "La commande : on expedie une commande, pas un article.",
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "description": "Version du CONTRAT de l'evenement, pas la sequence de l'agregat.",
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    }
+  }
+}

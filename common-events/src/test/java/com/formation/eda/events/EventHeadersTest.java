@@ -19,6 +19,7 @@ class EventHeadersTest {
         assertThat(EventHeaders.EVENT_ID).isEqualTo("eventId");
         assertThat(EventHeaders.EVENT_TYPE).isEqualTo("eventType");
         assertThat(EventHeaders.CORRELATION_ID).isEqualTo("correlationId");
+        assertThat(EventHeaders.CAUSATION_ID).isEqualTo("causationId");
         assertThat(EventHeaders.ORIGIN_TOPIC).isEqualTo("x-origin-topic");
         assertThat(EventHeaders.ORIGIN_TIMESTAMP).isEqualTo("x-origin-timestamp");
         assertThat(EventHeaders.RETRY_STAGE).isEqualTo("x-retry-stage");
@@ -33,10 +34,36 @@ class EventHeadersTest {
         assertThat(EventHeaders.EVENT_ID).doesNotStartWith("x-");
         assertThat(EventHeaders.EVENT_TYPE).doesNotStartWith("x-");
         assertThat(EventHeaders.CORRELATION_ID).doesNotStartWith("x-");
+        assertThat(EventHeaders.CAUSATION_ID).doesNotStartWith("x-");
 
         assertThat(EventHeaders.ORIGIN_TOPIC).startsWith("x-");
         assertThat(EventHeaders.ORIGIN_TIMESTAMP).startsWith("x-");
         assertThat(EventHeaders.RETRY_STAGE).startsWith("x-");
         assertThat(EventHeaders.FAILED_AT).startsWith("x-");
+    }
+
+    /**
+     * WHY ce test, qui a l'air de ne rien verifier : les noms des headers de contrat sont
+     * exactement ceux des champs de l'enveloppe, et c'est <b>deliberé</b> — un outil generique
+     * qui lit le header {@code correlationId} et un autre qui lit le champ
+     * {@code envelope.correlationId} doivent parler de la meme chose. Renommer un champ de
+     * l'enveloppe sans renommer le header passerait tous les autres tests du depot : le header
+     * continuerait d'etre pose, avec l'ancien nom, et rien ne serait faux — seulement incoherent.
+     */
+    @Test
+    @DisplayName("les headers de contrat portent le nom des champs de l'enveloppe")
+    void contractHeadersAreNamedAfterTheEnvelopeFields() {
+        EventEnvelope cause = EventEnvelope.root("Cause", "agg-1", 1);
+        EventEnvelope envelope = EventEnvelope.causedBy("Suite", "agg-1", 1, cause);
+
+        assertThat(fieldNames(envelope))
+                .contains(EventHeaders.EVENT_ID, EventHeaders.EVENT_TYPE,
+                        EventHeaders.CORRELATION_ID, EventHeaders.CAUSATION_ID);
+    }
+
+    private static java.util.List<String> fieldNames(EventEnvelope envelope) {
+        return java.util.Arrays.stream(envelope.getClass().getRecordComponents())
+                .map(java.lang.reflect.RecordComponent::getName)
+                .toList();
     }
 }

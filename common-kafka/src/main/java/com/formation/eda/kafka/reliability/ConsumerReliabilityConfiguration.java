@@ -1,5 +1,6 @@
 package com.formation.eda.kafka.reliability;
 
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -303,8 +304,13 @@ public class ConsumerReliabilityConfiguration {
         templates.put(byte[].class, byteArrayDltTemplate);
         templates.put(Object.class, eventDltTemplate);
 
+        // WHY une sous-classe qui journalise : spring-kafka annonce ces decisions en DEBUG, et
+        // personne ne tourne en DEBUG en production. Constate en P6-T3 sur l'infra reelle — un
+        // evenement orphelin a traverse les deux etages puis la DLT en laissant « WARN : 0,
+        // ERROR : 0 » dans la trace du service. La mecanique qui doit rendre les pannes visibles
+        // etait elle-meme muette.
         DeadLetterPublishingRecoverer recoverer =
-                new DeadLetterPublishingRecoverer(templates, destinationResolver(props));
+                new LoggingDeadLetterPublishingRecoverer(templates, destinationResolver(props));
         recoverer.setHeadersFunction(diagnosticHeaders);
         recoverer.setAppendOriginalHeaders(false);
         // WHY: sans cela, une publication en DLT qui echoue est journalisee et oubliee. Le
@@ -316,6 +322,26 @@ public class ConsumerReliabilityConfiguration {
     @Bean
     RetryStageSupport retryStageSupport(ConsumerReliabilityProperties props, Clock clock) {
         return new RetryStageSupport(props, clock);
+    }
+
+    /**
+     * Garde-fou de demarrage : les etages configures et les {@code @KafkaListener} du contexte
+     * doivent concorder.
+     *
+     * <p>WHY un bean et non un appel dans le constructeur de chaque classe de listeners : la
+     * verite sur les etages ecoutes n'est pas dans une classe, elle est dans le registre des
+     * conteneurs. Cf. {@link RetryStageWiringValidator} pour ce que la version precedente, une
+     * constante par service, ne pouvait pas voir.
+     *
+     * <p>WHY un {@link ObjectProvider} : injecter le registre en ferait une <b>dependance</b> du
+     * validateur, et {@code DefaultLifecycleProcessor} demarre les dependances d'un bean avant
+     * lui, <b>quelle que soit leur phase</b>. Les conteneurs seraient donc deja abonnes quand la
+     * verification tourne.
+     */
+    @Bean
+    RetryStageWiringValidator retryStageWiringValidator(ObjectProvider<ListenerContainerRegistry> registry,
+                                                        ConsumerReliabilityProperties props) {
+        return new RetryStageWiringValidator(registry::getObject, props);
     }
 
     /**

@@ -2,6 +2,7 @@ package com.formation.eda.notification.application;
 
 import com.formation.eda.events.EventHeaders;
 import com.formation.eda.events.order.OrderLine;
+import com.formation.eda.events.DomainEvent;
 import com.formation.eda.events.order.OrderPlaced;
 import com.formation.eda.kafka.reliability.NonRetryableEventException;
 import com.formation.eda.kafka.reliability.TransientProcessingException;
@@ -68,7 +69,7 @@ class OrderNotificationHandlerTest {
     void failTimesTwoThrowsTwiceThenSucceeds() {
         OrderNotificationHandler handler = new OrderNotificationHandler(counters, new LabFaultInjection());
         OrderPlaced event = orderPlaced();
-        ConsumerRecord<String, OrderPlaced> record = record(event, headers(EventHeaders.FAIL_TIMES, "2"));
+        ConsumerRecord<String, DomainEvent> record = record(event, headers(EventHeaders.FAIL_TIMES, "2"));
 
         assertThatThrownBy(() -> handler.handle(record)).isInstanceOf(TransientProcessingException.class);
         assertThatThrownBy(() -> handler.handle(record)).isInstanceOf(TransientProcessingException.class);
@@ -81,8 +82,8 @@ class OrderNotificationHandlerTest {
     @DisplayName("le compte d'echecs est tenu par eventId, pas globalement")
     void theFailureCountIsKeptPerEventId() {
         OrderNotificationHandler handler = new OrderNotificationHandler(counters, new LabFaultInjection());
-        ConsumerRecord<String, OrderPlaced> first = record(orderPlaced(), headers(EventHeaders.FAIL_TIMES, "1"));
-        ConsumerRecord<String, OrderPlaced> second = record(orderPlaced(), headers(EventHeaders.FAIL_TIMES, "1"));
+        ConsumerRecord<String, DomainEvent> first = record(orderPlaced(), headers(EventHeaders.FAIL_TIMES, "1"));
+        ConsumerRecord<String, DomainEvent> second = record(orderPlaced(), headers(EventHeaders.FAIL_TIMES, "1"));
 
         assertThatThrownBy(() -> handler.handle(first)).isInstanceOf(TransientProcessingException.class);
         // Un compteur global ferait reussir le second du premier coup, et l'experience des
@@ -124,7 +125,7 @@ class OrderNotificationHandlerTest {
         return headers;
     }
 
-    private static ConsumerRecord<String, OrderPlaced> record(OrderPlaced event, Headers headers) {
+    private static ConsumerRecord<String, DomainEvent> record(OrderPlaced event, Headers headers) {
         if (event != null) {
             headers.add(EventHeaders.EVENT_ID,
                     event.envelope().eventId().toString().getBytes(StandardCharsets.UTF_8));

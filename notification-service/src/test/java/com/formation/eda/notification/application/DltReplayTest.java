@@ -9,7 +9,10 @@ import com.formation.eda.kafka.json.SchemaCatalog;
 import com.formation.eda.kafka.reliability.ProcessedEventStore;
 import io.confluent.kafka.schemaregistry.client.SchemaRegistryClient;
 import io.confluent.kafka.schemaregistry.testutil.MockSchemaRegistry;
+import org.apache.kafka.clients.consumer.Consumer;
+import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.header.Headers;
 import org.apache.kafka.common.header.internals.RecordHeaders;
 import org.junit.jupiter.api.AfterAll;
@@ -29,7 +32,9 @@ import org.springframework.test.context.ActiveProfiles;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -62,6 +67,13 @@ import static org.awaitility.Awaitility.await;
 class DltReplayTest {
 
     static final String SCOPE = "dlt-replay";
+
+    /**
+     * La cause posee sur les messages mis en DLT par ce test. {@code OrderPlaced} est une
+     * racine : la valeur est donc inventee, parce que ce qui est teste est le TRANSPORT du
+     * header a travers un rejeu, pas la legitimite de la cause.
+     */
+    static final String CAUSATION = "11111111-2222-3333-4444-555555555555";
 
     @Autowired
     private DltReplayService replayService;
@@ -151,6 +163,63 @@ class DltReplayTest {
         await().during(Duration.ofSeconds(3))
                 .atMost(Duration.ofSeconds(10))
                 .untilAsserted(() -> assertThat(counters.receivedCount()).isEqualTo(1));
+    }
+
+    /**
+     * WHY ce test (P6-T8) : le rejeu reconstruit un {@code ProducerRecord} a la main, donc la
+     * liste des headers recopies est ecrite en dur dans {@code republish()}. Rien d'autre ne la
+     * garde. En oublier un ne casse aucun test existant — le message repart, il est traite, et
+     * seule la trace de la saga est amputee. La <b>completude</b> comme l'<b>exclusion</b> sont
+     * verifiees ici : un header de diagnostic qui reviendrait ferait croire au prochain echec
+     * que le message vient deja d'un etage de retry, et {@code x-origin-timestamp} fausserait
+     * le calcul des echeances.
+     */
+    @Test
+    @DisplayName("le rejeu republie les quatre headers de contrat, et eux seuls")
+    void theReplayRepublishesTheFourContractHeadersAndNothingElse() {
+        OrderPlaced event = orderPlaced();
+        long offset = putInDeadLetterTopic(event, Topics.ORDER_EVENTS, "panne simulee");
+
+        replayService.replay(new DltReplayService.ReplayRequest(
+                Topics.ORDER_EVENTS_DLT, 0, List.of(offset)));
+
+        Map<String, String> headers = headersOfLastRecord(Topics.ORDER_EVENTS);
+        assertThat(headers).containsOnlyKeys(
+                EventHeaders.EVENT_ID, EventHeaders.EVENT_TYPE,
+                EventHeaders.CORRELATION_ID, EventHeaders.CAUSATION_ID);
+        assertThat(headers)
+                .containsEntry(EventHeaders.EVENT_ID, event.envelope().eventId().toString())
+                .containsEntry(EventHeaders.EVENT_TYPE, OrderPlaced.TYPE)
+                .containsEntry(EventHeaders.CORRELATION_ID, event.envelope().correlationId())
+                .containsEntry(EventHeaders.CAUSATION_ID, CAUSATION);
+    }
+
+    /** Tous les headers du dernier record du topic, sans filtrage. */
+    private Map<String, String> headersOfLastRecord(String topic) {
+        Map<String, Object> configs = new HashMap<>();
+        configs.put("bootstrap.servers", broker.getBrokersAsString());
+        configs.put("key.deserializer",
+                org.apache.kafka.common.serialization.StringDeserializer.class);
+        configs.put("value.deserializer",
+                org.apache.kafka.common.serialization.ByteArrayDeserializer.class);
+        // Pas de group.id : cette lecture ne commite rien et ne perturbe pas le groupe du
+        // service, qui consomme le meme topic.
+        try (Consumer<String, byte[]> consumer = new KafkaConsumer<>(configs)) {
+            TopicPartition partition = new TopicPartition(topic, 0);
+            consumer.assign(Set.of(partition));
+            Map<String, String> headers = new HashMap<>();
+            await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> {
+                long end = consumer.endOffsets(Set.of(partition)).get(partition);
+                assertThat(end).as("aucun record sur %s", topic).isPositive();
+                consumer.seek(partition, end - 1);
+                var records = consumer.poll(Duration.ofMillis(500)).records(partition);
+                assertThat(records).isNotEmpty();
+                headers.clear();
+                records.getLast().headers().forEach(header -> headers.put(header.key(),
+                        new String(header.value(), StandardCharsets.UTF_8)));
+            });
+            return headers;
+        }
     }
 
     @Test
@@ -400,6 +469,7 @@ class DltReplayTest {
                 event.envelope().eventType().getBytes(StandardCharsets.UTF_8));
         headers.add(EventHeaders.CORRELATION_ID,
                 event.envelope().correlationId().getBytes(StandardCharsets.UTF_8));
+        headers.add(EventHeaders.CAUSATION_ID, CAUSATION.getBytes(StandardCharsets.UTF_8));
         headers.add(EventHeaders.ORIGIN_TOPIC, originTopic.getBytes(StandardCharsets.UTF_8));
         headers.add("kafka_dlt-exception-message", cause.getBytes(StandardCharsets.UTF_8));
         headers.add("kafka_dlt-exception-fqcn",
@@ -435,6 +505,14 @@ class DltReplayTest {
                 @Override
                 public void forget(UUID eventId, String consumerGroup) {
                     marks.remove(eventId + "|" + consumerGroup);
+                }
+
+                @Override
+                public int purgeBefore(java.time.Instant threshold, int limit) {
+                    // Ce double ne garde pas d'horodatage. Le rejeu DLT ne purge pas, donc
+                    // lever est plus honnete que repondre 0 : si une evolution faisait purger
+                    // ce chemin, le test le dirait.
+                    throw new UnsupportedOperationException("hors sujet pour le rejeu DLT");
                 }
             };
         }

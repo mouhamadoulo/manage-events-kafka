@@ -1,5 +1,7 @@
 package com.formation.eda.order.api;
 
+import com.formation.eda.kafka.outbox.EventPublisher;
+
 import com.formation.eda.events.EventHeaders;
 import com.formation.eda.events.Topics;
 import com.formation.eda.events.order.OrderLine;
@@ -267,11 +269,16 @@ public class LabProducerController {
 
         ProducerRecord<String, Object> record =
                 new ProducerRecord<>(Topics.ORDER_EVENTS, null, event.partitionKey(), event);
-        // Les memes trois headers que KafkaEventPublisher : sans eventId, l'intercepteur
+        // Les memes headers de contrat que KafkaEventPublisher : sans eventId, l'intercepteur
         // d'idempotence du consumer traiterait le message SANS dedupliquer.
         header(record, EventHeaders.EVENT_ID, event.envelope().eventId().toString());
         header(record, EventHeaders.EVENT_TYPE, event.envelope().eventType());
         header(record, EventHeaders.CORRELATION_ID, event.envelope().correlationId());
+        // Nul ici, toujours : ce controleur ne publie que des OrderPlaced, qui sont des
+        // racines. Le header n'est donc jamais pose — mais l'appel reste, parce qu'un
+        // producteur qui recopie la liste a la main est exactement l'endroit ou un header
+        // nouveau se perd (constate en P6-T8 : le rejeu depuis la DLT en avait oublie un).
+        header(record, EventHeaders.CAUSATION_ID, event.envelope().causationId());
         if (failTimes != null) {
             header(record, EventHeaders.FAIL_TIMES, String.valueOf(failTimes));
         }
@@ -297,7 +304,10 @@ public class LabProducerController {
         }
     }
 
+    /** Une valeur nulle ne pose aucun header, comme dans {@code KafkaEventPublisher}. */
     private static void header(ProducerRecord<String, ?> record, String name, String value) {
-        record.headers().add(name, value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        if (value != null) {
+            record.headers().add(name, value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
     }
 }

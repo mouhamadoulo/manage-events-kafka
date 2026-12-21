@@ -1,6 +1,7 @@
 package com.formation.eda.order.api;
 
-import com.formation.eda.order.application.EventPublicationFailedException;
+import com.formation.eda.kafka.outbox.EventPublisher;
+
 import com.formation.eda.order.application.PlaceOrderService;
 import com.formation.eda.order.application.PlaceOrderService.PlacedOrder;
 import jakarta.validation.Valid;
@@ -41,33 +42,20 @@ public class OrderController {
         return PlaceOrderResponse.from(placed);
     }
 
-    /**
-     * 503 et non 500 : la commande n'a pas ete prise, mais rien n'est casse cote serveur.
-     * Le client peut reessayer, et comme l'{@code eventId} est genere avant l'envoi, un
-     * reessai cote serveur serait meme detectable.
+    /*
+     * Le handler qui rendait 503 sur EventPublicationFailedException a ete retire en phase 5.
      *
-     * <p>Attention a ce que ce handler ne dit PAS : l'absence d'erreur ne prouve pas que
-     * l'evenement est ecrit. Avec {@code acks=0}, le producteur ne le sait pas lui-meme
-     * (cf. experience P3-T3).
+     * WHY: il n'est plus atteignable depuis ce chemin. POST /orders ne publie plus — il ecrit
+     * l'etat et l'evenement dans une seule transaction, et la publication a lieu plus tard,
+     * dans le publisher de l'outbox, ou un echec ne concerne aucun client HTTP. Un echec
+     * d'ECRITURE, lui, est un 500 : la base est la ressource dont ce service depend, et son
+     * indisponibilite n'est pas quelque chose que le client peut contourner en reessayant
+     * immediatement.
+     *
+     * Le 503 vivait ici parce que la publication etait synchrone. C'est precisement ce que
+     * l'outbox a supprime.
      */
-    @ExceptionHandler(EventPublicationFailedException.class)
-    public ProblemDetail onPublicationFailure(EventPublicationFailedException exception) {
-        ProblemDetail problem = ProblemDetail.forStatus(HttpStatus.SERVICE_UNAVAILABLE);
-        problem.setTitle("Commande non prise");
-        // WHY un message generique : le message d'origine vient du client Kafka et nomme
-        // l'infrastructure (hote et port du broker, du Schema Registry, sujet, timeouts).
-        // Le client HTTP n'en a pas besoin pour reessayer, et cela lui apprendrait la
-        // topologie interne. Le detail reste cote serveur, deja journalise avec l'eventId
-        // par KafkaEventPublisher.
-        problem.setDetail("Publication indisponible, reessayez.");
-        return problem;
-    }
 
-    /**
-     * Les invariants des records d'evenements levent {@code IllegalArgumentException}. Sans ce
-     * handler, une commande refusee par le contrat d'evenement sortirait en 500 — une erreur
-     * serveur pour une faute du client.
-     */
     @ExceptionHandler(IllegalArgumentException.class)
     public ProblemDetail onInvalidOrder(IllegalArgumentException exception) {
         ProblemDetail problem = ProblemDetail.forStatus(HttpStatus.BAD_REQUEST);

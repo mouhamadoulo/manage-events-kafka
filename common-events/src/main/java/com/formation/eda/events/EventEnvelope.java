@@ -81,6 +81,36 @@ public record EventEnvelope(
     }
 
     /**
+     * Enveloppe d'un evenement qu'<b>aucun evenement n'a cause</b>, mais qui appartient a une
+     * affaire deja commencee : le temps qui passe.
+     *
+     * <p>WHY cette troisieme fabrique. Une expiration (P6-T7) n'a pas de cause au sens de la
+     * saga — « il ne s'est rien passe pendant N minutes » n'est pas un fait que quelqu'un a
+     * publie, et il n'y a donc aucune enveloppe d'ou partir. Mais l'affaire, elle, a un
+     * identifiant depuis son premier evenement, et le perdre couperait la trace <b>exactement</b>
+     * la ou elle est la plus utile : sur la saga qui est morte.
+     *
+     * <p>Le {@code causationId} reste nul, comme pour une racine, et c'est la verite : rien n'a
+     * cause cet evenement. Reutiliser {@link #causedBy} avec l'enveloppe de l'{@code OrderPlaced}
+     * mentirait — elle designerait comme cause un evenement vieux de N minutes, qui a en realite
+     * declenche tout le chemin nominal.
+     *
+     * @param correlationId celui de l'affaire, conserve par l'agregat.
+     */
+    public static EventEnvelope continuing(String eventType, String aggregateId, int version,
+                                           String correlationId) {
+        requireText(correlationId, "correlationId");
+        return new EventEnvelope(
+                UUID.randomUUID(),
+                eventType,
+                Instant.now(),
+                correlationId,
+                null,
+                aggregateId,
+                version);
+    }
+
+    /**
      * Enveloppe d'un evenement <b>consecutif</b> : produit en reaction a {@code cause}.
      *
      * <p>WHY: correlationId est recopie (meme affaire), causationId prend l'eventId de la

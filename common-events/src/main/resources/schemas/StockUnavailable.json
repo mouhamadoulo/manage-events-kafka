@@ -1,0 +1,93 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "StockUnavailable",
+  "description": "Le stock d'un article ne permet pas de servir une commande. Resultat metier normal : il ne se reessaie pas. La reservation etant tout ou rien, il n'y a rien a liberer.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "envelope",
+    "orderId",
+    "sku",
+    "requested",
+    "available"
+  ],
+  "properties": {
+    "envelope": {
+      "$ref": "#/definitions/EventEnvelope"
+    },
+    "orderId": {
+      "description": "Commande pour laquelle le mouvement a lieu. N'est PAS la cle de partition.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "sku": {
+      "description": "Article concerne. Cle de partition : l'ordre qui compte est celui de l'article.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "requested": {
+      "description": "Quantite demandee par la commande.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000
+    },
+    "available": {
+      "description": "Quantite reellement disponible au moment de la decision. Toujours strictement inferieure a requested : sinon ce n'est pas une rupture.",
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "definitions": {
+    "EventEnvelope": {
+      "description": "Enveloppe technique commune a tous les evenements (cf. CLAUDE.md §4).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "eventId",
+        "eventType",
+        "occurredAt",
+        "correlationId",
+        "aggregateId",
+        "version"
+      ],
+      "properties": {
+        "eventId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "eventType": {
+          "type": "string",
+          "minLength": 1
+        },
+        "occurredAt": {
+          "description": "Instant du fait metier, en ISO-8601 UTC. Distinct du timestamp Kafka du record.",
+          "type": "string",
+          "format": "date-time"
+        },
+        "correlationId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "causationId": {
+          "description": "eventId de la cause. Jamais null ici : un mouvement de stock a toujours une cause.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "aggregateId": {
+          "description": "Le SKU, et non la commande : l'agregat de ces evenements est l'article.",
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "description": "Version du CONTRAT de l'evenement, pas la sequence de l'agregat.",
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    }
+  }
+}

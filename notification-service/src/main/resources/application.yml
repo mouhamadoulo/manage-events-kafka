@@ -75,11 +75,13 @@ spring:
       value-deserializer: ${VALUE_DESERIALIZER:org.springframework.kafka.support.serializer.ErrorHandlingDeserializer}
       properties:
         # Le deserialiseur reel, derriere ErrorHandlingDeserializer.
-        spring.deserializer.value.delegate.class: io.confluent.kafka.serializers.json.KafkaJsonSchemaDeserializer
-        # Le type a construire. Le wire format dit QUEL schema a servi, pas quelle classe Java
-        # instancier : les deux informations sont distinctes, et c'est voulu — un consumer
-        # Python lit le meme message sans connaitre ce nom.
-        json.value.type: com.formation.eda.events.order.OrderPlaced
+        # CHANGE EN P6-T6 : shop.order.events.v1 porte trois types depuis P6-T5, et
+        # json.value.type n'en designait qu'un — les deux autres partaient en DLT en se faisant
+        # passer pour une panne. Le wire format dit QUEL schema a servi, pas quelle classe Java
+        # instancier : le type logique vient de l'en-tete eventType, et la classe a construire de
+        # EventTypeRegistry. Ce service n'en traite toujours qu'un, mais il IGNORE les autres au
+        # lieu d'echouer dessus.
+        spring.deserializer.value.delegate.class: com.formation.eda.kafka.json.EventTypeRoutingDeserializer
         # Valide aussi a la lecture : un message hors contrat est refuse au lieu d'etre
         # silencieusement tronque. Defaut false.
         json.fail.invalid.schema: true

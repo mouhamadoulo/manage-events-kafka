@@ -1,0 +1,87 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "OrderCompleted",
+  "description": "La saga a abouti : la commande est payee, servie et expediee. Seul order-service peut l'ecrire, parce que lui seul connait le nombre de reponses attendues.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "envelope",
+    "orderId",
+    "customerId",
+    "shipmentId"
+  ],
+  "properties": {
+    "envelope": {
+      "$ref": "#/definitions/EventEnvelope"
+    },
+    "orderId": {
+      "description": "Commande achevee. Cle de partition.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "customerId": {
+      "description": "Client a prevenir. Porte ici parce que notification-service ne consomme pas la base des commandes.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "shipmentId": {
+      "description": "Expedition qui a clos la saga. Cle de rapprochement avec ShipmentCreated, qui porte le numero de suivi.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    }
+  },
+  "definitions": {
+    "EventEnvelope": {
+      "description": "Enveloppe technique commune a tous les evenements (cf. CLAUDE.md §4).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "eventId",
+        "eventType",
+        "occurredAt",
+        "correlationId",
+        "aggregateId",
+        "version"
+      ],
+      "properties": {
+        "eventId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "eventType": {
+          "type": "string",
+          "minLength": 1
+        },
+        "occurredAt": {
+          "description": "Instant du fait metier, en ISO-8601 UTC. Distinct du timestamp Kafka du record.",
+          "type": "string",
+          "format": "date-time"
+        },
+        "correlationId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "causationId": {
+          "description": "eventId du ShipmentCreated qui a fait passer la commande a COMPLETED. Causalite exacte : un seul evenement declenche cette transition.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "aggregateId": {
+          "description": "La commande.",
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "description": "Version du CONTRAT de l'evenement, pas la sequence de l'agregat.",
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    }
+  }
+}

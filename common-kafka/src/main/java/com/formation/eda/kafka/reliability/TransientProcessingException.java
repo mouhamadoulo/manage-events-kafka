@@ -20,4 +20,16 @@ public class TransientProcessingException extends RuntimeException {
     public TransientProcessingException(String message, Throwable cause) {
         super(message, cause);
     }
+
+    /**
+     * Sans cause technique : la condition transitoire est un <b>fait</b>, pas un echec.
+     *
+     * <p>Le cas qui l'a fait naitre (P6-T3) : {@code inventory-service} recoit un
+     * {@code PaymentAuthorized} dont l'{@code OrderPlaced} n'est pas encore arrive. Les deux
+     * viennent de topics differents, donc rien ne garantit leur ordre — rien n'est casse, il n'y a
+     * aucune exception a enchainer, et il faut simplement reessayer plus tard.
+     */
+    public TransientProcessingException(String message) {
+        super(message);
+    }
 }

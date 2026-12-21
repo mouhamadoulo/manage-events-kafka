@@ -1,16 +1,121 @@
 spring:
   application:
     name: payment-service
+
+  # Base payment-service : processed_event (phase 4), outbox (phase 5) et payment (P6-T2). Une
+  # base par service (infra/postgres/init-databases.sh) : aucune jointure possible avec orders,
+  # le couplage ne peut passer que par les evenements Kafka.
+  #
+  # Les TROIS tables sont dans la MEME base, et ce n'est pas un detail : la marque d'idempotence,
+  # la decision de paiement et la ligne d'outbox sont ecrites dans une seule transaction.
+  datasource:
+    url: ${POSTGRES_URL:jdbc:postgresql://localhost:5432/payments}
+    username: ${POSTGRES_USER:eda}
+    password: ${POSTGRES_PASSWORD:eda}
+    hikari:
+      # Sans ces bornes, un Postgres injoignable fait attendre le demarrage indefiniment : le
+      # thread reste bloque sur la lecture de la socket, et le test parait « gele » (piege
+      # rencontre en P5-T6).
+      connection-timeout: 5000
+      initialization-fail-timeout: 5000
+      data-source-properties:
+        connectTimeout: 5
+        socketTimeout: 30
+
+  flyway:
+    # Emplacements FRERES, jamais imbriques : Flyway ecarte en silence une location qui est la
+    # sous-location d'une autre (« Discarding location ... as it is a sub-location of ... »), et
+    # les deux se confondraient alors en un seul scan recursif (CLAUDE.md §5).
+    #   shared  : vient du jar de common-kafka, versions 1 a 99 (processed_event, outbox).
+    #   payment : local au service, versions 100 et plus.
+    locations: classpath:db/migration/shared,classpath:db/migration/payment
+    # WHY out-of-order : reserver 1-99 au partage garantit que toute migration partagee NEE APRES
+    # une migration locale sera hors ordre. Une base ayant deja applique V100 refuserait alors une
+    # V3 partagee (« Detected resolved migration not applied to database: 3 ») et le service ne
+    # demarrerait pas. Sans danger tant qu'une migration partagee ne depend jamais d'une locale —
+    # elle vit dans le jar de common-kafka, qui ignore la table payment.
+    out-of-order: true
+
   kafka:
     # Listener EXTERNAL du broker : annonce localhost:9092 (cf. infra/docker-compose.yml).
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    properties:
+      schema.registry.url: ${SCHEMA_REGISTRY_URL:http://localhost:8081}
+
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: com.formation.eda.kafka.json.EventJsonSchemaSerializer
+      # Defaut 1 depuis Kafka 3. Explicite : un evenement de saga perdu laisse la commande en
+      # attente pour toujours, et aucun orchestrateur ne viendra s'en apercevoir.
+      acks: all
+      properties:
+        # Le contrat est publie par infra/schemas/register-schemas.ps1, pas par effet de bord du
+        # premier demarrage : un schema derive au vol n'est jamais revu (cf. P2-T3).
+        auto.register.schemas: false
+        # Defaut FALSE : sans cela, un message hors contrat part sans un mot (CLAUDE.md §5).
+        json.fail.invalid.schema: true
+
     consumer:
-      # earliest en dev : un nouveau consumer group rejoue tout l'historique du topic.
-      # Defaut Kafka = latest, qui masquerait les messages deja publies.
+      # Groupe propre a ce service. C'est ce qui fait que payment-service et notification-service
+      # recoivent les MEMES OrderPlaced : les partitions se repartissent entre membres d'un meme
+      # groupe, jamais entre groupes differents.
+      group-id: ${CONSUMER_GROUP:payment-service}
+      # earliest en dev : un nouveau groupe rejoue tout l'historique du topic. Defaut Kafka =
+      # latest, qui masquerait les commandes deja publiees. N'agit QUE sans offset commite.
       auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      # ErrorHandlingDeserializer delegue, attrape l'echec de desserialisation et produit un
+      # record a valeur NULLE portant l'exception en header. Sans lui, l'echec se produit avant le
+      # listener, l'offset n'est jamais commite, et la partition est bloquee pour toujours.
+      value-deserializer: ${VALUE_DESERIALIZER:org.springframework.kafka.support.serializer.ErrorHandlingDeserializer}
+      properties:
+        # CHANGE EN P6-T6, et c'etait une REGRESSION a reparer : json.value.type ne designe
+        # qu'UNE classe Java, et shop.order.events.v1 en porte trois depuis que P6-T5 y publie
+        # OrderCompleted. Le second type arrivait au constructeur compact d'OrderPlaced, levait,
+        # et un evenement parfaitement valide partait en DLT EN SE FAISANT PASSER POUR UNE PANNE
+        # (constate le 2026-12-19 a 19:06:02 sur shop.order.events.v1.dlt). Le type logique vient
+        # maintenant de l'en-tete eventType — a defaut, d'envelope.eventType dans le payload — et
+        # la classe a construire de EventTypeRegistry.
+        spring.deserializer.value.delegate.class: com.formation.eda.kafka.json.EventTypeRoutingDeserializer
+        json.fail.invalid.schema: true
+        # Defaut true : un champ inconnu ferait echouer la lecture. A false, un consumer qui n'a
+        # pas encore le nouveau schema ignore les champs ajoutes — c'est ce qui rend l'evolution
+        # BACKWARD supportable (cf. P2-T5).
+        json.fail.unknown.properties: false
+
+eda:
+  payment:
+    # Plafond d'autorisation, inclus. Au-dela : PaymentDeclined / LIMIT_EXCEEDED. Reglable par
+    # variable d'env pour promener la saga sur son chemin d'echec sans recompiler.
+    authorization-limit: ${PAYMENT_AUTHORIZATION_LIMIT:500.00}
+
+  outbox:
+    # Intervalle de polling de l'outbox. La latence moyenne de publication vaut la moitie de cet
+    # intervalle (mesure en P5-T6 : 242 ms pour 500 ms de polling).
+    poll-interval: ${OUTBOX_POLL_INTERVAL:500ms}
+
+  reliability:
+    # Un delai par etage, dans l'ordre : .retry-1 puis .retry-2. Le delai se compte depuis la
+    # publication d'origine (header x-origin-timestamp), pas depuis l'arrivee dans l'etage.
+    stage-delays: ${RETRY_STAGE_DELAYS:5s,30s}
+    # Reessais BLOQUANTS sur le topic principal. Petit volontairement : ils occupent le thread du
+    # consumer et retardent les commandes suivantes de la partition.
+    blocking-retries: 2
+    blocking-initial-interval: 200ms
+    blocking-multiplier: 2.0
+    # Sans jitter, N instances du meme groupe reessaient a la meme milliseconde.
+    blocking-jitter: 50ms
 
 server:
-  port: 8092
+  # Lie au LOOPBACK, pas a toutes les interfaces.
+  #
+  # WHY: Spring Boot ecoute par defaut sur 0.0.0.0. CLAUDE.md §1 impose que tout port du labo soit
+  # lie a 127.0.0.1. L'infra locale est entierement en PLAINTEXT, sans authentification : sur
+  # 0.0.0.0, n'importe quelle machine du reseau local atteindrait les endpoints de ce service.
+  # L'authentification est P12-T8 ; le bind loopback est ce qui rend son absence acceptable en
+  # attendant.
+  address: ${SERVER_ADDRESS:127.0.0.1}
+  port: ${SERVER_PORT:8092}
 
 management:
   endpoints:

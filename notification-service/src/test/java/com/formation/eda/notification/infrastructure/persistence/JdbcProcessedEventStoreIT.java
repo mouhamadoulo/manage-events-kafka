@@ -160,6 +160,86 @@ class JdbcProcessedEventStoreIT {
                 .param(eventId).query(java.time.OffsetDateTime.class).single()).isNotNull();
     }
 
+    @Test
+    @DisplayName("la purge supprime les marques plus anciennes que le seuil, pas les recentes")
+    void thePurgeDeletesMarksOlderThanTheThreshold() {
+        UUID vieux = UUID.randomUUID();
+        UUID recent = UUID.randomUUID();
+        store.markProcessed(vieux, GROUP, TOPIC);
+        store.markProcessed(recent, GROUP, TOPIC);
+        processedAt(vieux, java.time.Instant.now().minus(java.time.Duration.ofDays(31)));
+        processedAt(recent, java.time.Instant.now().minus(java.time.Duration.ofDays(29)));
+
+        // Sans cette purge, la table grossit d'une ligne par evenement consomme et par groupe,
+        // POUR TOUJOURS. V1__processed_event.sql l'annoncait par ecrit : « la purge des lignes
+        // anciennes viendra avec la metrique d'age de la phase 5 (P5-T5) ».
+        int supprimees = store.purgeBefore(
+                java.time.Instant.now().minus(java.time.Duration.ofDays(30)), 1_000);
+
+        assertThat(supprimees).isEqualTo(1);
+        assertThat(jdbcClient.sql("select event_id from processed_event").query(UUID.class).list())
+                .containsExactly(recent);
+    }
+
+    @Test
+    @DisplayName("la purge respecte la borne du lot")
+    void thePurgeHonoursItsBatchBound() {
+        // La borne n'est pas cosmetique : la premiere purge apres des mois de fonctionnement
+        // supprimerait des millions de lignes en une transaction — un verrou long et un WAL
+        // qui gonfle. Verifiee a 2 au lieu des 1 000 de production : un `limit` oublie dans le
+        // sous-select ne se verrait QUE comme ca.
+        for (int i = 0; i < 3; i++) {
+            UUID eventId = UUID.randomUUID();
+            store.markProcessed(eventId, GROUP, TOPIC);
+            processedAt(eventId, java.time.Instant.now().minus(java.time.Duration.ofDays(31)));
+        }
+        java.time.Instant seuil = java.time.Instant.now().minus(java.time.Duration.ofDays(30));
+
+        assertThat(store.purgeBefore(seuil, 2)).isEqualTo(2);
+        assertThat(count()).isEqualTo(1);
+
+        // Borner retarde, ca ne perd rien : le passage suivant finit le travail.
+        assertThat(store.purgeBefore(seuil, 2)).isEqualTo(1);
+        assertThat(count()).isZero();
+    }
+
+    @Test
+    @DisplayName("la purge ne touche pas les marques des autres groupes si elles sont recentes")
+    void thePurgeIsDrivenByAgeAloneNotByGroup() {
+        UUID eventId = UUID.randomUUID();
+        store.markProcessed(eventId, GROUP, TOPIC);
+        store.markProcessed(eventId, OTHER_GROUP, TOPIC);
+        processedAt(eventId, GROUP, java.time.Instant.now().minus(java.time.Duration.ofDays(31)));
+
+        // La cle est COMPOSITE : les deux lignes portent le meme event_id mais sont deux
+        // marques independantes. Purger l'une ne doit pas purger l'autre, sinon le groupe
+        // encore a jour retraiterait l'evenement a son prochain rejeu.
+        int supprimees = store.purgeBefore(
+                java.time.Instant.now().minus(java.time.Duration.ofDays(30)), 1_000);
+
+        assertThat(supprimees).isEqualTo(1);
+        assertThat(jdbcClient.sql("select consumer_group from processed_event")
+                .query(String.class).list()).containsExactly(OTHER_GROUP);
+    }
+
+    private long count() {
+        return jdbcClient.sql("select count(*) from processed_event").query(Long.class).single();
+    }
+
+    private void processedAt(UUID eventId, java.time.Instant instant) {
+        jdbcClient.sql("update processed_event set processed_at = ? where event_id = ?")
+                .param(java.sql.Timestamp.from(instant)).param(eventId).update();
+    }
+
+    private void processedAt(UUID eventId, String consumerGroup, java.time.Instant instant) {
+        jdbcClient.sql("""
+                        update processed_event set processed_at = ?
+                         where event_id = ? and consumer_group = ?
+                        """)
+                .param(java.sql.Timestamp.from(instant)).param(eventId).param(consumerGroup)
+                .update();
+    }
+
     /**
      * WHY {@link DriverManagerDataSource} et non {@code PGSimpleDataSource} : le pilote
      * Postgres est en portee {@code runtime}, donc absent du classpath de COMPILATION des

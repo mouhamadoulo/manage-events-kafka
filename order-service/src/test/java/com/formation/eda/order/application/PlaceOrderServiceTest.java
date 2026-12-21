@@ -1,56 +1,60 @@
 package com.formation.eda.order.application;
 
-import com.formation.eda.events.DomainEvent;
 import com.formation.eda.events.order.OrderLine;
-import com.formation.eda.events.order.OrderPlaced;
+import com.formation.eda.kafka.outbox.OutboxRecord;
+import com.formation.eda.kafka.outbox.OutboxRepository;
+import com.formation.eda.kafka.outbox.OutboxWriter;
+import com.formation.eda.order.infrastructure.persistence.OrderEntity;
+import com.formation.eda.order.infrastructure.persistence.OrderRepository;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Le cas d'usage se teste sans broker : c'est tout l'interet du port {@link EventPublisher}.
- * Les tests avec un vrai Kafka arrivent en phase 10.
+ * Le cas d'usage se teste sans broker ET sans base : c'est l'interet d'avoir sorti la
+ * publication derriere un port et l'ecriture derriere un repository.
+ *
+ * <p>Ce que ce test ne peut PAS prouver : que les deux ecritures partagent une transaction.
+ * Cela demande un vrai gestionnaire de transactions et une vraie base — c'est
+ * {@code SingleTransactionIT}.
  */
 class PlaceOrderServiceTest {
 
-    /** Publisher d'essai : retient le dernier envoi au lieu de l'emettre. */
-    private static final class CapturingPublisher implements EventPublisher {
-        private String topic;
-        private DomainEvent event;
-
-        @Override
-        public Publication publish(String topic, DomainEvent event) {
-            this.topic = topic;
-            this.event = event;
-            return new Publication(topic, 2, 17L);
-        }
-    }
-
-    private final CapturingPublisher publisher = new CapturingPublisher();
-    private final PlaceOrderService service = new PlaceOrderService(publisher);
+    private final CapturingOutbox outbox = new CapturingOutbox();
+    private final CapturingOrders orders = new CapturingOrders();
+    private final PlaceOrderService service = new PlaceOrderService(
+            orders, new OutboxWriter(outbox, JsonMapper.builder().build()));
 
     @Test
-    @DisplayName("publie un OrderPlaced sur shop.order.events.v1, cle = orderId")
-    void publishesOrderPlacedKeyedByOrderId() {
+    @DisplayName("ecrit la commande et son evenement, cle = orderId")
+    void writesTheOrderAndItsEventKeyedByOrderId() {
         var placed = service.placeOrder(
                 "customer-7",
                 List.of(new OrderLine("SKU-1", 2, new BigDecimal("10.00"))),
                 "EUR");
 
-        assertThat(publisher.topic).isEqualTo("shop.order.events.v1");
-        assertThat(publisher.event).isInstanceOf(OrderPlaced.class);
-        // La cle est l'orderId, pas le customerId : l'ordre est garanti par commande.
-        assertThat(publisher.event.partitionKey()).isEqualTo(placed.orderId());
-        assertThat(publisher.event.envelope().eventId()).isEqualTo(placed.eventId());
-        assertThat(publisher.event.envelope().aggregateId()).isEqualTo(placed.orderId());
+        assertThat(orders.saved).hasSize(1);
+        assertThat(orders.saved.get(0).getOrderId()).isEqualTo(placed.orderId());
+        assertThat(orders.saved.get(0).getTotalAmount()).isEqualByComparingTo("20.00");
 
-        OrderPlaced event = (OrderPlaced) publisher.event;
-        assertThat(event.totalAmount()).isEqualByComparingTo("20.00");
-        assertThat(event.customerId()).isEqualTo("customer-7");
+        OutboxRecord row = outbox.inserted.get(0);
+        assertThat(row.topic()).isEqualTo("shop.order.events.v1");
+        assertThat(row.eventType()).isEqualTo("OrderPlaced");
+        // La cle est l'orderId, pas le customerId : l'ordre est garanti par commande.
+        assertThat(row.partitionKey()).isEqualTo(placed.orderId());
+        assertThat(row.eventId()).isEqualTo(placed.eventId());
+        assertThat(row.aggregateId()).isEqualTo(placed.orderId());
+        assertThat(row.aggregateSequence()).isEqualTo(1L);
     }
 
     @Test
@@ -62,7 +66,104 @@ class PlaceOrderServiceTest {
         var second = service.placeOrder("customer-7", lines, "EUR");
 
         assertThat(first.orderId()).isNotEqualTo(second.orderId());
-        // Consequence : deux commandes du meme client peuvent partir sur deux partitions
-        // differentes et etre traitees en parallele. L'ordre n'est garanti que par commande.
+        // Consequence : deux commandes du meme client sont deux agregats, donc chacune demarre
+        // sa propre sequence a 1 et elles peuvent partir sur deux partitions differentes.
+        // L'ordre n'est garanti que par commande.
+        assertThat(first.outboxSequence()).isEqualTo(1L);
+        assertThat(second.outboxSequence()).isEqualTo(1L);
+    }
+
+    private static final class CapturingOutbox implements OutboxRepository {
+        private final List<OutboxRecord> inserted = new ArrayList<>();
+        private final Map<String, Long> sequences = new HashMap<>();
+
+        @Override
+        public long nextSequenceFor(String aggregateId) {
+            return sequences.merge(aggregateId, 1L, Long::sum);
+        }
+
+        @Override
+        public long insert(OutboxRecord record) {
+            inserted.add(record);
+            return inserted.size();
+        }
+
+        @Override
+        public OptionalLong lastPublishedSequence(String aggregateId) {
+            return OptionalLong.empty();
+        }
+
+        @Override
+        public List<OutboxRecord> pendingCandidates(int limit) {
+            // Ce double ne sert qu'a l'ECRITURE : la lecture est testee par
+            // OutboxPublisherTest, avec son propre double.
+            throw new UnsupportedOperationException();
+        }
+    }
+
+    private static final class CapturingOrders implements OrderRepository {
+        private final List<OrderEntity> saved = new ArrayList<>();
+
+        @Override
+        public <S extends OrderEntity> S save(S entity) {
+            saved.add(entity);
+            return entity;
+        }
+
+        @Override
+        public <S extends OrderEntity> Iterable<S> saveAll(Iterable<S> entities) {
+            entities.forEach(this::save);
+            return entities;
+        }
+
+        @Override
+        public Optional<OrderEntity> findById(String id) {
+            return saved.stream().filter(o -> o.getOrderId().equals(id)).findFirst();
+        }
+
+        @Override
+        public boolean existsById(String id) {
+            return findById(id).isPresent();
+        }
+
+        @Override
+        public Iterable<OrderEntity> findAll() {
+            return saved;
+        }
+
+        @Override
+        public Iterable<OrderEntity> findAllById(Iterable<String> ids) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public long count() {
+            return saved.size();
+        }
+
+        @Override
+        public void deleteById(String id) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void delete(OrderEntity entity) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void deleteAllById(Iterable<? extends String> ids) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void deleteAll(Iterable<? extends OrderEntity> entities) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void deleteAll() {
+            saved.clear();
+        }
     }
 }

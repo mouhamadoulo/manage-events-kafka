@@ -1,6 +1,89 @@
 spring:
   application:
     name: order-service
+
+  # Base order-service : l'etat des commandes et la table outbox. Une base par service
+  # (infra/postgres/init-databases.sh) : aucune jointure possible entre services, le couplage
+  # ne peut passer que par les evenements Kafka.
+  datasource:
+    url: ${POSTGRES_URL:jdbc:postgresql://localhost:5432/orders}
+    username: ${POSTGRES_USER:eda}
+    password: ${POSTGRES_PASSWORD:eda}
+
+    hikari:
+      # Attente d'une connexion LIBRE du pool. Defaut 30 s.
+      connection-timeout: 5000
+      # Echouer au demarrage plutot que de laisser la premiere requete decouvrir la panne.
+      initialization-fail-timeout: 5000
+      data-source-properties:
+        # Bornes du PILOTE, en SECONDES, et elles ne font pas double emploi avec les deux
+        # precedentes : celles-ci bornent le pool, celles-la bornent la SOCKET.
+        #
+        # WHY elles existent, constate le 2026-12-13 : Docker Desktop a rendu l'ame en gardant
+        # le port 5432 publie. Le connect TCP reussissait donc — c'est le proxy de Docker qui
+        # repondait — mais plus personne ne terminait la poignee de main Postgres. Sans
+        # socketTimeout, le pilote attend SANS FIN : le build est reste bloque 18 minutes sur
+        # `HikariPool-1 - Starting...`, sans un message, et une application en production
+        # serait restee pendue de la meme facon. Un hote a moitie mort est pire qu'un hote
+        # mort, parce qu'il accepte la connexion.
+        connectTimeout: 5
+        socketTimeout: 30
+
+  jpa:
+    # Dialecte EPINGLE, et ce n'est pas une optimisation.
+    #
+    # WHY: sans cette ligne, Hibernate ouvre une connexion AU DEMARRAGE pour lire les
+    # metadonnees JDBC et deduire le dialecte (JdbcEnvironmentInitiator). Le contexte ne peut
+    # donc pas demarrer sans base — ce qui contredisait le javadoc d'OrderServiceApplicationTest,
+    # qui affirmait « ni broker ni base requis ». C'etait faux depuis que la phase 5 a ajoute
+    # JPA : le test ne passait que parce qu'une base repondait. Epingler le dialecte rend
+    # l'affirmation vraie, et le demarrage deterministe.
+    #
+    # Le service ne cible que Postgres (jsonb, SKIP LOCKED, pg_try_advisory_xact_lock,
+    # clock_timestamp) : il n'y a aucun dialecte a deduire.
+    database-platform: org.hibernate.dialect.PostgreSQLDialect
+    # Les migrations Flyway sont la source de verite du schema. ddl-auto=none pour qu'Hibernate
+    # ne cree ni ne modifie jamais une table : deux outils qui ecrivent le schema divergent.
+    hibernate:
+      ddl-auto: none
+    # Defaut true en dev avec un pool : garde une connexion ouverte pour toute la requete HTTP.
+    # A false, la connexion n'est prise qu'au moment de la transaction.
+    open-in-view: false
+
+  flyway:
+    # DEUX emplacements, et ils sont FRERES, jamais imbriques.
+    #   shared  vient du jar de common-kafka : processed_event (phase 4) et outbox (phase 5),
+    #           identiques pour tous les services. Versions 1 a 99.
+    #   order   est local a ce service : la table orders. Versions >= 100.
+    # Flyway ECARTE une sous-location d'une autre location, en silence — piege constate en
+    # P4-T6, ou db/migration/shared imbrique dans db/migration faisait disparaitre le premier.
+    locations: classpath:db/migration/shared,classpath:db/migration/order
+
+    # CONSEQUENCE directe du decoupage en deux plages, constatee le 2026-12-18 sur la base
+    # `orders` de developpement : le service refusait de demarrer sur
+    #   FlywayValidateException: Detected resolved migration not applied to database: 2.
+    # L'historique contenait V1 (partagee) et V100 (locale), appliquees le 2026-11-28 ; la
+    # V2__outbox.sql partagee est nee APRES, en P5-T2. Une migration de version INFERIEURE a la
+    # plus haute deja appliquee est « out of order », et Flyway refuse par defaut.
+    #
+    # WHY ce n'est pas un accident de poste de travail mais un defaut du schema de numerotation :
+    # reserver 1-99 au partage garantit que toute NOUVELLE migration partagee arrivera toujours
+    # sous le V100 deja applique. Le cas ne s'est pas presente plus tot parce que les tests
+    # d'integration partent d'une base vierge, ou l'ordre est trivialement respecte — un defaut
+    # que seule une base ayant un passe peut reveler. En phase 6, les 4 services restants
+    # auront chacun ses migrations locales : le probleme serait apparu quatre fois.
+    #
+    # WHY c'est sans danger ICI, alors que `out-of-order` est en general a eviter : une
+    # migration partagee ne depend JAMAIS d'une migration locale (elle vit dans le jar de
+    # common-kafka, qui ignore l'existence de la table `orders`). L'ordre relatif entre les deux
+    # plages n'a donc aucun sens metier. Ce qui doit rester ordonne — les partagees entre elles,
+    # les locales entre elles — le reste : Flyway ne saute aucune migration, il accepte
+    # seulement de combler un trou.
+    #
+    # L'alternative serait de renumeroter la migration partagee au-dessus de tout ce qui est
+    # applique, donc de connaitre les numeros locaux de tous les services depuis common-kafka :
+    # exactement le couplage que les deux plages existent pour eviter.
+    out-of-order: true
   kafka:
     # Listener EXTERNAL du broker : annonce localhost:9092 (cf. infra/docker-compose.yml).
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
@@ -69,9 +152,62 @@ spring:
         # remplissent pas — d'ou le lien direct avec linger.ms.
         compression.type: zstd
     consumer:
+      # Groupe propre a ce service : il recoit donc les MEMES evenements qu'inventory-service,
+      # shipping-service et notification-service, et non une part d'entre eux (§6.5). C'est aussi
+      # ce qui rend la cle d'idempotence composite (event_id, consumer_group) indispensable.
+      group-id: ${CONSUMER_GROUP:order-service}
       # earliest en dev : un nouveau consumer group rejoue tout l'historique du topic.
       # Defaut Kafka = latest, qui masquerait les messages deja publies.
       auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      # ErrorHandlingDeserializer delegue, attrape l'echec et produit un record a valeur NULLE
+      # portant l'exception en header : la partition avance au lieu de bloquer.
+      value-deserializer: ${VALUE_DESERIALIZER:org.springframework.kafka.support.serializer.ErrorHandlingDeserializer}
+      properties:
+        # Aiguillage sur l'en-tete eventType : ce service lit TROIS topics portant quatre types
+        # (PaymentAuthorized, PaymentDeclined, StockReserved, StockUnavailable, ShipmentCreated).
+        # json.value.type ne designe qu'UNE classe : les autres arriveraient au constructeur compact
+        # du mauvais record et partiraient en DLT en se faisant passer pour une panne.
+        spring.deserializer.value.delegate.class: com.formation.eda.kafka.json.EventTypeRoutingDeserializer
+        # Defaut FALSE : sans cela, un message hors contrat passe sans un mot (CLAUDE.md §5).
+        json.fail.invalid.schema: true
+        # Defaut true : un champ inconnu ferait echouer la lecture. A false, un consumer qui n'a pas
+        # encore le nouveau schema ignore les champs ajoutes — c'est ce qui rend l'evolution
+        # BACKWARD supportable (cf. P2-T5).
+        json.fail.unknown.properties: false
+
+eda:
+  # Le timeout de saga (P6-T7). C'est le seul changement d'etat du projet qu'aucun evenement ne
+  # declenche : une choregraphie n'a pas d'orchestrateur pour constater qu'il ne s'est rien passe.
+  saga:
+    # Sans changement d'etat depuis cette duree, la commande est declaree abandonnee et annulee.
+    # Court ici parce que la chaine complete prend trois secondes ; en production, ce reglage se
+    # lit « combien de temps un client accepte d'attendre sans nouvelle ».
+    timeout: ${SAGA_TIMEOUT:5m}
+    # Frequence du balayage. Un fixedDelay, donc deux tours ne se chevauchent jamais.
+    sweep-interval: ${SAGA_SWEEP_INTERVAL:1m}
+    # PIEGE CLAUDE.md §5 : un fixedDelay part IMMEDIATEMENT au demarrage du contexte. Un delai
+    # initial laisse les consumers reprendre leurs partitions avant qu'on declare quoi que ce
+    # soit abandonne — au redemarrage, TOUTES les commandes en vol paraissent immobiles.
+    initial-delay: ${SAGA_INITIAL_DELAY:30s}
+    # Borne la transaction du balayage, donc la duree des verrous qu'il tient.
+    batch-size: ${SAGA_BATCH_SIZE:100}
+  outbox:
+    # La latence moyenne de publication vaut la moitie de cet intervalle (mesure en P5-T6).
+    poll-interval: ${OUTBOX_POLL_INTERVAL:500ms}
+
+  reliability:
+    # Un delai par etage : .retry-1 puis .retry-2, comptes depuis la publication d'origine.
+    #
+    # C'est par ces etages que passe le DESORDRE ENTRE TOPICS, et ce service est celui qui en
+    # souffre le plus : il consomme trois topics alimentes par trois services, et un
+    # ShipmentCreated peut precéder le PaymentAuthorized qui l'a cause. Il y attend 5 s, puis 30 s.
+    stage-delays: ${RETRY_STAGE_DELAYS:5s,30s}
+    blocking-retries: 2
+    blocking-initial-interval: 200ms
+    blocking-multiplier: 2.0
+    # Sans jitter, N instances du meme groupe reessaient a la meme milliseconde.
+    blocking-jitter: 50ms
 
 server:
   # Lie au LOOPBACK, pas a toutes les interfaces.

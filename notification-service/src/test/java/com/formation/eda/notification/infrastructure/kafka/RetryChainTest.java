@@ -197,6 +197,70 @@ class RetryChainTest {
         assertThat(published(Topics.ORDER_EVENTS_DLT)).isZero();
     }
 
+    /**
+     * WHY ce test (P6-T8) : la mecanique de fiabilite republie le message a chaque etage, et
+     * c'est elle, pas notre code, qui decide quels headers repartent. Un
+     * {@code DeadLetterPublishingRecoverer} configure avec un selecteur de headers trop
+     * restrictif laisserait tout fonctionner — retry, DLT, rejeu — en perdant simplement la
+     * trace. Le message arriverait en DLT sans affaire ni cause, donc impossible a rattacher a
+     * la commande qui l'a produit : exactement l'information dont on a besoin au moment ou on
+     * regarde une DLT.
+     */
+    @Test
+    @DisplayName("les headers de contrat survivent aux deux etages puis a la dlt")
+    void contractHeadersSurviveBothStagesThenTheDeadLetterTopic() {
+        OrderPlaced event = orderPlaced();
+        String correlation = event.envelope().correlationId();
+        // OrderPlaced est une racine : on lui pose une cause a la main, parce que ce test porte
+        // sur le TRANSPORT du header, pas sur la legitimite de la cause.
+        String causation = UUID.randomUUID().toString();
+        publish(event, Map.of(
+                EventHeaders.FAIL_TIMES, "9",
+                EventHeaders.CORRELATION_ID, correlation,
+                EventHeaders.CAUSATION_ID, causation));
+
+        await().atMost(Duration.ofSeconds(20)).untilAsserted(() ->
+                assertThat(published(Topics.ORDER_EVENTS_DLT)).isEqualTo(1));
+
+        for (String topic : List.of(Topics.ORDER_EVENTS_RETRY_1, Topics.ORDER_EVENTS_RETRY_2,
+                Topics.ORDER_EVENTS_DLT)) {
+            assertThat(contractHeadersOfLastRecord(topic))
+                    .as("headers de contrat sur %s", topic)
+                    .containsEntry(EventHeaders.EVENT_ID, event.envelope().eventId().toString())
+                    .containsEntry(EventHeaders.EVENT_TYPE, OrderPlaced.TYPE)
+                    .containsEntry(EventHeaders.CORRELATION_ID, correlation)
+                    .containsEntry(EventHeaders.CAUSATION_ID, causation);
+        }
+    }
+
+    /** Les headers sans prefixe {@code x-} du dernier record du topic. */
+    private Map<String, String> contractHeadersOfLastRecord(String topic) {
+        Map<String, Object> configs = new HashMap<>();
+        configs.put("bootstrap.servers", broker.getBrokersAsString());
+        configs.put("key.deserializer", StringDeserializer.class);
+        configs.put("value.deserializer", ByteArrayDeserializer.class);
+        try (Consumer<String, byte[]> consumer = new KafkaConsumer<>(configs)) {
+            TopicPartition partition = new TopicPartition(topic, 0);
+            consumer.assign(Set.of(partition));
+            long end = consumer.endOffsets(Set.of(partition)).get(partition);
+            assertThat(end).as("aucun record sur %s", topic).isPositive();
+            consumer.seek(partition, end - 1);
+
+            Map<String, String> headers = new HashMap<>();
+            await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+                var records = consumer.poll(Duration.ofMillis(500)).records(partition);
+                assertThat(records).isNotEmpty();
+                records.getLast().headers().forEach(header -> {
+                    if (!header.key().startsWith("x-") && !header.key().startsWith("kafka_")) {
+                        headers.put(header.key(),
+                                new String(header.value(), StandardCharsets.UTF_8));
+                    }
+                });
+            });
+            return headers;
+        }
+    }
+
     private void publish(OrderPlaced event, Map<String, String> headers) {
         ProducerRecord<String, Object> record =
                 new ProducerRecord<>(Topics.ORDER_EVENTS, null, event.partitionKey(), event);
@@ -266,6 +330,14 @@ class RetryChainTest {
                 @Override
                 public void forget(UUID eventId, String consumerGroup) {
                     marks.remove(eventId + "|" + consumerGroup);
+                }
+
+                @Override
+                public int purgeBefore(java.time.Instant threshold, int limit) {
+                    // Ce double ne garde pas d'horodatage, et la chaine de retry ne purge pas.
+                    // Lever plutot que repondre 0 : un 0 silencieux masquerait une evolution
+                    // qui ferait purger ce chemin.
+                    throw new UnsupportedOperationException("hors sujet pour la chaine de retry");
                 }
             };
         }
