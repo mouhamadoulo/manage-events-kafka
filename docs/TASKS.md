@@ -947,7 +947,7 @@ Objectif : comprendre ce que l'EOS couvre vraiment, et ce qu'il coûte.
       `transaction-id-prefix`. Restaurations vérifiées après chacun. **Non vérifié** : les tests d'intégration Testcontainers et la vérification sur l'infra
       réelle — le moteur Docker local répond `500 Internal Server Error` sur chaque appel de son API depuis le milieu de
       cette tâche (`docker ps` ne rend plus la main), panne indépendante de ce changement.
-- [x] **P7-T2** Pattern consume-process-produce atomique (offsets commités dans la transaction). — 2026-12-24, commit `__COMMIT__`
+- [x] **P7-T2** Pattern consume-process-produce atomique (offsets commités dans la transaction). — 2026-12-24, commit [`fac68a9`](../../../commit/fac68a9bc6b43b93f1db6a03bb6cd95481eb5bca)
       **Le périmètre est le vrai sujet de cette tâche.** Dans ce dépôt, un listener de la saga ne produit
       *presque* rien : l'événement métier part par l'**outbox**, donc par une tâche ordonnancée, sur un autre
       thread, hors de toute transaction du listener. La seule production qui vive réellement dans le cycle
