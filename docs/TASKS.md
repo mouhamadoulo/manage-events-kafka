@@ -1034,7 +1034,7 @@ Objectif : comprendre ce que l'EOS couvre vraiment, et ce qu'il coûte.
       `Failed to start bean 'consumerIsolationLevelValidator'`, `shipping-service` resté vert dans le même run.
       Restauration vérifiée. **Non vérifié** : le comportement sur un vrai broker (P7-T4), le moteur Docker
       répondant toujours `500` sur `_ping`.
-- [x] **P7-T4** **Expérience** : crash au milieu d'une transaction → vérifier qu'aucun aval ne voit le message abandonné. — 2026-12-24, commit `__COMMIT__`
+- [x] **P7-T4** **Expérience** : crash au milieu d'une transaction → vérifier qu'aucun aval ne voit le message abandonné. — 2026-12-24, commit [`95cdb39`](../../../commit/95cdb39193eb53145fc3b99d4c35b83b63813948)
       **Il y a DEUX façons de ne pas commiter, et les tutoriels n'en montrent qu'une.** C'est le résultat
       principal de cette expérience, et il n'était pas prévu au départ.
 
