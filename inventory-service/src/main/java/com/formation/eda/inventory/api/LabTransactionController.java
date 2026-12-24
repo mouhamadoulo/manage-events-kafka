@@ -123,7 +123,12 @@ public class LabTransactionController {
 
         List<String> keys = new ArrayList<>();
         try {
-            producer.initTransactions();
+            // WHY pas d'initTransactions() ici : DefaultKafkaProducerFactory.createProducer()
+            // delegue a doCreateTxProducer quand la fabrique a un prefixe transactionnel, et
+            // CELLE-CI appelle deja initTransactions() (verifie par javap -c : la methode porte
+            // meme les messages d'erreur "initTransactions() failed"). Un second appel leve, et
+            // l'endpoint repondait 500 sans un mot utile dans le corps de la reponse. Le reflexe
+            // vient du KafkaProducer NU, ou l'appel est au contraire obligatoire.
             producer.beginTransaction();
             for (int i = 0; i < count; i++) {
                 String key = tag + "-" + i;

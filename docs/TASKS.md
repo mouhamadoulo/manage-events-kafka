@@ -1034,7 +1034,62 @@ Objectif : comprendre ce que l'EOS couvre vraiment, et ce qu'il coûte.
       `Failed to start bean 'consumerIsolationLevelValidator'`, `shipping-service` resté vert dans le même run.
       Restauration vérifiée. **Non vérifié** : le comportement sur un vrai broker (P7-T4), le moteur Docker
       répondant toujours `500` sur `_ping`.
-- [ ] **P7-T4** **Expérience** : crash au milieu d'une transaction → vérifier qu'aucun aval ne voit le message abandonné.
+- [x] **P7-T4** **Expérience** : crash au milieu d'une transaction → vérifier qu'aucun aval ne voit le message abandonné. — 2026-12-24, commit `__COMMIT__`
+      **Il y a DEUX façons de ne pas commiter, et les tutoriels n'en montrent qu'une.** C'est le résultat
+      principal de cette expérience, et il n'était pas prévu au départ.
+
+      - **L'abandon propre** (`abortTransaction`) écrit un *marqueur d'abandon*. Le dernier offset stable (LSO)
+        avance aussitôt, et un lecteur `read_committed` saute les records sans attendre une seconde.
+      - **Le vrai crash** laisse la transaction **ouverte**. Aucun marqueur n'est écrit. Le LSO reste collé
+        **avant** les records, et le lecteur `read_committed` n'est pas seulement privé d'eux : il est privé de
+        **tout ce qui les suit**, y compris d'un record **non transactionnel** écrit après par un autre
+        producteur. Ce dernier point est le plus parlant — un record commité par nature, invisible à cause de la
+        transaction ouverte d'un processus mort.
+
+      **Mesures, infra réelle** (`shop.lab.transactions.v1`, 1 partition, `transaction.timeout.ms` = 30 000) :
+
+      | Ce qui est écrit | `read_uncommitted` | `read_committed` |
+      |---|---|---|
+      | 3 records abandonnés proprement | visibles | **absents** |
+      | 1 sentinelle commitée juste après l'abandon | visible | **visible** — la lecture a bien dépassé leur offset |
+      | 3 records d'une transaction laissée ouverte, processus tué | visibles tout de suite | **absents, pour toujours** |
+      | 1 record **non transactionnel** écrit après ce crash | visible tout de suite | **retenu 23 s**, puis livré |
+
+      Les 3 records de la transaction ouverte restent invisibles **pour toujours** : le broker a écrit le marqueur
+      d'abandon à la place du producteur disparu. **Un crash ne fait pas perdre la garantie, il la fait
+      attendre** — et cette attente est le coût réel de l'EOS, celui que P7-T5 doit chiffrer.
+
+      **La sentinelle n'est pas un détail de confort.** « `read_committed` ne contient pas les records
+      abandonnés » serait vrai aussi d'une lecture qui n'a rien lu du tout. Un record commité *après* l'abandon,
+      et vu, est ce qui prouve que la lecture a dépassé leur offset. Même raisonnement que dans
+      `KafkaTransactionTest` depuis P7-T1.
+
+      **Outillage** : `LabTransactionController` (`@Profile("lab")`) produit les trois fins possibles d'une
+      transaction — `/commit`, `/abort`, et `/hang` qui la laisse ouverte et rend son propre PID pour qu'on
+      puisse tuer le processus pendant ce temps. Préfixe transactionnel distinct (deux fabriques qui partagent un
+      préfixe se barrièrent dans la même JVM) et topic de laboratoire à part : abandonner des records et laisser
+      une transaction pendante sur un topic métier y figerait le LSO et bloquerait les consumers
+      `read_committed` de la saga. Script : `infra/experiments/p7-t4-crash-transaction.ps1`.
+
+      **Deux pièges payés en chemin**, tous deux consignés dans `CLAUDE.md` §5.
+      `DefaultKafkaProducerFactory.createProducer()` appelle **déjà** `initTransactions()` quand la fabrique a un
+      préfixe transactionnel : le second appel levait, et l'endpoint répondait `500` avec un corps de réponse
+      **vide** — rien à lire ni dans la réponse ni dans un test, seuls la trace du service ou le bytecode
+      répondent. Et le processus **fils** de `spring-boot:run` ne peut pas être trouvé par le nom du module : le
+      plugin passe le classpath par un fichier `@argfile`, donc `inventory-service` n'apparaît nulle part dans sa
+      ligne de commande. Un « arrêt » déclaré réussi (`restants : 0`) a laissé le service répondre sur
+      `/actuator/health` — troisième occurrence de ce piège, et sa forme exacte cette fois.
+
+      *Vérif* : expérience menée sur l'infra réelle, **8 verdicts sur 8 au vert** (3 pour l'abandon propre,
+      5 pour le crash), déblocage mesuré à **23 s** pour un `transaction.timeout.ms` de 30 s.
+      `./mvnw clean verify` → **BUILD SUCCESS**, **346 tests, 0 échec**, et
+      `./mvnw clean verify -Pintegration` → **BUILD SUCCESS**, `Total time: 02:26 min`, **89 tests d'intégration
+      Testcontainers, 0 échec** sur 10 classes (inventory 16, payment 17, order 38 sur 6 classes, notification 10,
+      shipping 8) — ce qui **lève la réserve** ouverte en P7-T1 et P7-T2, où le moteur Docker rendait ces tests
+      impossibles. L'infra a d'abord dû être réparée : le
+      moteur Docker était mort depuis P7-T1, d'abord parce que le service WSL répondait
+      `RPC_S_CALL_FAILED`, puis parce que les arrêts forcés avaient laissé des sockets AF_UNIX orphelines que
+      plus rien ne pouvait supprimer (piège §5).
 - [ ] **P7-T5** Mesurer le coût : débit avec et sans transactions.
 - [ ] **P7-T6** `docs/patterns/07-transactions-exactly-once.md` : pourquoi l'EOS ne couvre pas les effets de bord externes (mail, appel HTTP).
 
