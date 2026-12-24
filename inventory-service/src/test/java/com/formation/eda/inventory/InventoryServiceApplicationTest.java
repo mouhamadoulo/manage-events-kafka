@@ -10,9 +10,13 @@ import com.formation.eda.kafka.reliability.ProcessedEventStore;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.ApplicationContext;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.core.ProducerFactory;
+import org.springframework.kafka.transaction.KafkaTransactionManager;
 import org.springframework.scheduling.config.ScheduledTask;
 import org.springframework.scheduling.config.ScheduledTaskHolder;
 import org.springframework.util.ClassUtils;
@@ -61,6 +65,21 @@ class InventoryServiceApplicationTest {
 
     @Autowired
     private KafkaListenerEndpointRegistry listenerRegistry;
+
+    @Autowired
+    private ProducerFactory<?, ?> producerFactory;
+
+    @Autowired
+    @Qualifier("eventDltTemplate")
+    private KafkaTemplate<String, Object> eventDltTemplate;
+
+    @Autowired
+    @Qualifier("byteArrayDltTemplate")
+    private KafkaTemplate<String, byte[]> byteArrayDltTemplate;
+
+    @Autowired
+    @Qualifier("outboxKafkaTemplate")
+    private KafkaTemplate<String, Object> outboxKafkaTemplate;
 
     @Autowired
     private Map<String, DataSource> dataSources;
@@ -153,5 +172,84 @@ class InventoryServiceApplicationTest {
                 .as("les taches de l'outbox doivent etre enregistrees : %s", scheduled)
                 .anyMatch(task -> task.contains("OutboxPollingTrigger.poll"))
                 .anyMatch(task -> task.contains("OutboxPurgeTrigger.purge"));
+    }
+
+    // --- P7-T1 : le producteur transactionnel ------------------------------------------------
+
+    @Test
+    @DisplayName("le producteur est transactionnel, et le prefixe est celui qu'on a configure")
+    void theProducerIsTransactionalWithTheConfiguredPrefix() {
+        // WHY un test de CONFIGURATION : une propriete ne se compile pas. La retirer ne casse
+        // aucune compilation et ne leve rien au demarrage — le producteur redeviendrait
+        // simplement non transactionnel, et tout ce que la phase 7 construit par-dessus
+        // s'appliquerait a du vide.
+        assertThat(producerFactory.transactionCapable()).isTrue();
+        assertThat(context.getEnvironment()
+                .getProperty("spring.kafka.producer.transaction-id-prefix"))
+                .isEqualTo("inventory-tx-");
+    }
+
+    @Test
+    @DisplayName("le KafkaTransactionManager de Boot existe et porte la fabrique du service")
+    void bootAutoConfiguresTheTransactionManagerOnTheServiceFactory() {
+        // Boot le declare sous @ConditionalOnProperty("spring.kafka.producer.transaction-id-prefix")
+        // (javap -v sur KafkaAutoConfiguration) : aucun bean a ecrire, mais rien non plus qui
+        // previendrait de sa disparition si la propriete partait.
+        Map<String, KafkaTransactionManager> managers =
+                context.getBeansOfType(KafkaTransactionManager.class);
+
+        assertThat(managers).hasSize(1);
+        assertThat(managers.values().iterator().next().getProducerFactory())
+                .as("le gestionnaire doit porter LA fabrique du service, sinon il ouvrirait "
+                        + "des transactions sur un autre producteur que celui qui publie")
+                .isSameAs(producerFactory);
+    }
+
+    @Test
+    @DisplayName("le template de DLT est transactionnel mais tolere l'envoi hors transaction")
+    void theDeadLetterTemplateToleratesNonTransactionalSends() {
+        // LE piege de P7-T1. eventDltTemplate est le seul template a recevoir la fabrique de Boot
+        // elle-meme : il devient donc transactionnel avec elle, et sans allowNonTransactional
+        // toute publication en DLT hors transaction leverait « No transaction is in process ».
+        // La mecanique censee sauver les messages s'arreterait, et seulement a l'execution.
+        assertThat(eventDltTemplate.isTransactional())
+                .as("il partage la fabrique du service, donc il suit sa capacite transactionnelle")
+                .isTrue();
+        assertThat(eventDltTemplate.isAllowNonTransactional())
+                .as("sans cela, la DLT ne fonctionne plus des qu'un service devient transactionnel")
+                .isTrue();
+    }
+
+    @Test
+    @DisplayName("les deux templates de DLT s'accordent sur transactional, avec des prefixes distincts")
+    void bothDeadLetterTemplatesAgreeOnTransactionalWithDistinctPrefixes() {
+        // DeadLetterPublishingRecoverer recoit une MAP des deux templates (l'un pour un payload
+        // type, l'autre pour les octets bruts d'un echec de deserialisation) et spring-kafka exige
+        // qu'ils s'accordent : sinon le contexte ne demarre PAS, sur « All templates must have the
+        // same setting for transactional ». Trouve en lancant ce test, pas en relisant le code.
+        assertThat(byteArrayDltTemplate.isTransactional()).isTrue();
+        assertThat(byteArrayDltTemplate.isAllowNonTransactional()).isTrue();
+
+        // Et les prefixes doivent DIFFERER : le suffixe est un compteur par fabrique, donc deux
+        // fabriques du meme prefixe mintent le meme transactional.id et se barrierent.
+        assertThat(byteArrayDltTemplate.getProducerFactory().getTransactionIdPrefix())
+                .isEqualTo("inventory-tx-dlt-")
+                .isNotEqualTo(producerFactory.getTransactionIdPrefix());
+    }
+
+    @Test
+    @DisplayName("l'outbox garde un producteur NON transactionnel")
+    void theOutboxProducerStaysNonTransactional() {
+        // Sa fabrique est construite a partir de getConfigurationProperties(), qui ne contient pas
+        // transactional.id : le constructeur de DefaultKafkaProducerFactory lit cette cle, appelle
+        // setTransactionIdPrefix et la RETIRE de la map (javap -c). Seul
+        // copyWithConfigurationOverride la reporte.
+        //
+        // Et c'est voulu : l'outbox ouvre UNE transaction de base par ligne. Une transaction Kafka
+        // englobante regrouperait des lignes independantes et perdrait la propriete « une ligne
+        // publiee est une ligne marquee », qui est tout l'interet du pattern.
+        assertThat(outboxKafkaTemplate.isTransactional())
+                .as("une transaction Kafka par-dessus l'outbox regrouperait des lignes independantes")
+                .isFalse();
     }
 }

@@ -37,6 +37,27 @@ spring:
     producer:
       key-serializer: org.apache.kafka.common.serialization.StringSerializer
       value-serializer: com.formation.eda.kafka.json.EventJsonSchemaSerializer
+      # NOUVEAU en P7-T1. Non vide, cette propriete rend le producteur TRANSACTIONNEL, et elle est
+      # la seule chose a poser : Boot auto-configure alors un KafkaTransactionManager, sous
+      # @ConditionalOnProperty("spring.kafka.producer.transaction-id-prefix") (verifie par javap -v
+      # sur KafkaAutoConfiguration). Defaut : vide, donc pas de transactions.
+      #
+      # L'identifiant complet est ce prefixe plus un SUFFIXE, un compteur par JVM
+      # (DefaultTransactionIdSuffixStrategy : un AtomicInteger). D'ou la tension a comprendre :
+      #
+      #   - il doit etre STABLE d'un redemarrage a l'autre, sinon le producteur ne peut pas
+      #     clôturer la transaction que son incarnation precedente a laissee ouverte. Un UUID
+      #     tire au demarrage laisse une transaction pendante a chaque redemarrage, qui ne
+      #     disparait qu'au bout de transactional.id.expiration.ms (defaut 7 JOURS) ;
+      #   - il doit etre UNIQUE par instance, sinon deux instances tirent toutes deux le suffixe 0,
+      #     donc le MEME transactional.id, et s'excluent mutuellement : la derniere a appeler
+      #     initTransactions() barriere la precedente, qui leve ProducerFencedException a son
+      #     commit suivant. Avec les deux en service, elles se barrierent en boucle.
+      #
+      # Les deux a la fois exigent donc une identite d'instance stable — un ordinal de StatefulSet,
+      # pas un nom de pod aleatoire. En local il n'y a qu'une instance : le defaut suffit, et la
+      # variable d'environnement est la pour que ce ne soit pas une impasse.
+      transaction-id-prefix: ${KAFKA_TRANSACTION_ID_PREFIX:inventory-tx-}
       # Defaut 1 depuis Kafka 3. Explicite : un StockReserved perdu immobilise de la marchandise
       # qu'aucune commande n'attend plus, et la saga n'a pas d'orchestrateur pour s'en apercevoir.
       acks: all

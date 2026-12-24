@@ -223,7 +223,26 @@ public class ConsumerReliabilityConfiguration {
      */
     @Bean
     KafkaTemplate<String, Object> eventDltTemplate(ProducerFactory<?, ?> producerFactory) {
-        return new KafkaTemplate<>(typedProducer(producerFactory));
+        KafkaTemplate<String, Object> template = new KafkaTemplate<>(typedProducer(producerFactory));
+        // WHY allowNonTransactional, ajoute en P7-T1. Ce template est le SEUL a recevoir la
+        // fabrique de Boot elle-meme ; les deux autres (byteArrayDltTemplate ici,
+        // outboxKafkaTemplate dans OutboxConfiguration) en recopient les proprietes par
+        // getConfigurationProperties(), qui ne contient PAS transactional.id — seul
+        // copyWithConfigurationOverride le reporte (verifie par javap -c). Des qu'un service pose
+        // spring.kafka.producer.transaction-id-prefix, ce template devient donc transactionnel
+        // (KafkaTemplate lit producerFactory.transactionCapable() au constructeur) et toute
+        // publication en DLT hors transaction leve « No transaction is in process ». La mecanique
+        // de fiabilite de la phase 4 s'arreterait, et sur le chemin meme qui doit sauver les
+        // messages.
+        //
+        // WHY cela plutot qu'une fabrique non transactionnelle a part, comme byteArrayDltTemplate :
+        // allowNonTransactional ne fait que lever l'exigence d'une transaction, il n'empeche pas
+        // d'en REJOINDRE une. Un envoi en DLT depuis un listener transactionnel rejoint donc la
+        // transaction du conteneur — le record de DLT et le commit de l'offset deviennent
+        // atomiques, ce qui est exactement ce que la phase 7 cherche. Une fabrique a part
+        // l'interdirait, et un abandon republierait un doublon en DLT au reessai.
+        template.setAllowNonTransactional(true);
+        return template;
     }
 
     @SuppressWarnings("unchecked")
@@ -250,7 +269,35 @@ public class ConsumerReliabilityConfiguration {
         configs.put(org.apache.kafka.clients.producer.ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG,
                 ByteArraySerializer.class);
         this.byteArrayProducerFactory = new DefaultKafkaProducerFactory<>(configs);
-        return new KafkaTemplate<>(this.byteArrayProducerFactory);
+
+        // WHY ce template doit suivre eventDltTemplate, ajoute en P7-T1 : le recoverer recoit une
+        // MAP des deux, et spring-kafka exige qu'ils s'accordent — sinon le contexte ne demarre
+        // plus du tout, sur « All templates must have the same setting for transactional ».
+        // Constate : des que le service pose transaction-id-prefix, eventDltTemplate devient
+        // transactionnel (il partage la fabrique de Boot) et celui-ci ne l'est pas, puisque
+        // getConfigurationProperties() ne contient pas transactional.id.
+        //
+        // WHY un prefixe DISTINCT et non celui du service : le suffixe est un compteur PAR
+        // fabrique (DefaultTransactionIdSuffixStrategy en declare un chacune). Deux fabriques du
+        // meme prefixe mintent donc toutes deux le suffixe 0, donc le MEME transactional.id, et se
+        // barrierent mutuellement — c'est la collision decrite dans l'application.yml du service,
+        // mais a l'interieur d'une seule JVM.
+        //
+        // WHY AVANT de construire le template : KafkaTemplate lit transactionCapable() dans son
+        // CONSTRUCTEUR et le fige (javap : getfield transactionIdPrefix, putfield transactional).
+        // Poser le prefixe apres laisse donc un template non transactionnel sur une fabrique
+        // transactionnelle — et l'erreur qu'on recoit est celle du recoverer, qui ne designe ni
+        // ce bean ni l'ordre des deux lignes.
+        String prefix = producerFactory.getTransactionIdPrefix();
+        if (prefix != null) {
+            this.byteArrayProducerFactory.setTransactionIdPrefix(prefix + "dlt-");
+        }
+
+        KafkaTemplate<String, byte[]> template = new KafkaTemplate<>(this.byteArrayProducerFactory);
+        if (prefix != null) {
+            template.setAllowNonTransactional(true);
+        }
+        return template;
     }
 
     /**

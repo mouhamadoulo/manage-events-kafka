@@ -867,7 +867,62 @@ Objectif : le cœur du fil rouge. Une transaction métier répartie sur 4 servic
 
 Objectif : comprendre ce que l'EOS couvre vraiment, et ce qu'il coûte.
 
-- [ ] **P7-T1** `KafkaTransactionManager` + `transactional.id` sur `inventory-service`.
+- [x] **P7-T1** `KafkaTransactionManager` + `transactional.id` sur `inventory-service`. — 2026-12-22, commit `__COMMIT__`
+      **Une seule propriété, et quatre pièges.** `spring.kafka.producer.transaction-id-prefix` suffit à tout : Boot
+      auto-configure alors un `KafkaTransactionManager`, son bean étant `@ConditionalOnProperty` sur cette clé exacte
+      (vérifié par `javap -v` sur `KafkaAutoConfiguration`). Les deux livrables de la tâche sont donc **une ligne** —
+      et c'est tout ce qui est simple dans cette tâche.
+
+      **Piège 1 — le contexte ne démarre plus.** `eventDltTemplate` reçoit la fabrique de Boot *elle-même*, donc il
+      devient transactionnel avec elle ; `byteArrayDltTemplate` et `outboxKafkaTemplate` recopient par
+      `getConfigurationProperties()`, qui ne rend **pas** `transactional.id` (seul `copyWithConfigurationOverride` le
+      reporte, et c'est le *constructeur* de `DefaultKafkaProducerFactory` qui lit la clé, appelle
+      `setTransactionIdPrefix`, puis la retire de la map). Le `DeadLetterPublishingRecoverer` reçoit une map des deux
+      templates et refuse le désaccord : `IllegalArgumentException: All templates must have the same setting for
+      transactional`, levée à la création du bean — **aucun** test du service ne passait plus. Le framework attrape donc
+      le défaut, franchement, ce qui vaut mieux qu'une DLT muette en production.
+
+      **Piège 2 — le remède évident est le mauvais.** Rendre `eventDltTemplate` non transactionnel à son tour (une
+      fabrique à part, comme la binaire) ferait démarrer le contexte et interdirait à la publication en DLT de
+      **rejoindre** une transaction de conteneur : en P7-T2, un abandon republierait un doublon en DLT au réessai. Retenu
+      à la place : les deux templates transactionnels, `setAllowNonTransactional(true)` des deux côtés — cela ne lève que
+      l'*exigence* d'une transaction, pas la possibilité d'en rejoindre une, donc le rejeu depuis `/admin/dlt/replay`
+      continue de fonctionner hors transaction.
+
+      **Piège 3 — même préfixe, barrièrement mutuel, dans une seule JVM.** Le suffixe de `transactional.id` est tiré par
+      un `DefaultTransactionIdSuffixStrategy` **par fabrique**, donc deux fabriques du même préfixe mintent toutes deux
+      `prefix-0` : la seconde à appeler `initTransactions()` barrière la première. D'où `inventory-tx-dlt-` pour la DLT
+      binaire, distinct de `inventory-tx-` du service, et un test qui l'assert.
+
+      **Piège 4 — l'ordre de deux lignes.** `KafkaTemplate` lit `transactionCapable()` dans son **constructeur** et le
+      fige. Poser le préfixe sur la fabrique *après* avoir construit le template laisse un template non transactionnel
+      sur une fabrique transactionnelle — et le message reçu est celui du recoverer, qui ne désigne ni ce bean ni l'ordre.
+      Payé une fois ici.
+
+      **Ce que le test de comportement a coûté, et appris.** `KafkaTransactionTest` (broker embarqué) a produit **deux
+      conclusions fausses sur Kafka** avant d'être juste. Le lecteur ne faisait qu'un `poll()`, donc ne rendait que le
+      premier lot : le record abandonné semblait absent, ce qui a d'abord fait conclure que `abortTransaction()` jette
+      le lot avant l'envoi, puis qu'un `flush()` est nécessaire — et ajouter ce `flush()` faisait **passer** le test,
+      donc confirmait la mauvaise explication. Le lecteur boucle maintenant jusqu'à `endOffsets`. Fait vérifié : un
+      record abandonné **est écrit**, sans aucun `flush`, et seul `isolation.level` du consumer le cache. Observation
+      non expliquée, laissée telle quelle : avec une transaction commitée qui le précède dans le même test, le record
+      abandonné n'était toujours pas visible en `read_uncommitted` après 20 s — ce test reste donc seul dans son test et
+      n'assert comme *garantie* que l'absence en `read_committed`.
+
+      **Tension d'architecture à trancher en P7-T2.** `inventory-service` publie par l'**outbox**, donc une transaction
+      Kafka ne peut pas englober son écriture Postgres, et son listener ne produit rien directement. Le seul vrai
+      consume-process-produce de ce dépôt est le chemin de **republication** (étages de retry, DLT). Le périmètre de
+      P7-T2 est donc un choix à faire explicitement, pas une évidence — et découvrir que cette architecture laisse à
+      l'EOS très peu à couvrir est précisément la leçon de P7-T6.
+
+      *Vérif* : `./mvnw clean verify` → **BUILD SUCCESS**, `Total time: 02:40 min`, **331 tests, 0 echec** sur les 9 modules (common-events 71, common-kafka 117, order 38, payment 27, inventory 29, shipping 11, notification 37, analytics 1). Sabotage de la propriété (ligne commentée) → **4 échecs**
+      de câblage (`theProducerIsTransactionalWithTheConfiguredPrefix`,
+      `bootAutoConfiguresTheTransactionManagerOnTheServiceFactory`,
+      `theDeadLetterTemplateToleratesNonTransactionalSends`,
+      `bothDeadLetterTemplatesAgreeOnTransactionalWithDistinctPrefixes`) **+ 3** sur `KafkaTransactionTest`, puis
+      restauration vérifiée. **Non vérifié** : les tests d'intégration Testcontainers et la vérification sur l'infra
+      réelle — le moteur Docker local répond `500 Internal Server Error` sur chaque appel de son API depuis le milieu de
+      cette tâche (`docker ps` ne rend plus la main), panne indépendante de ce changement.
 - [ ] **P7-T2** Pattern consume-process-produce atomique (offsets commités dans la transaction).
 - [ ] **P7-T3** `isolation.level=read_committed` côté consumers aval.
 - [ ] **P7-T4** **Expérience** : crash au milieu d'une transaction → vérifier qu'aucun aval ne voit le message abandonné.
