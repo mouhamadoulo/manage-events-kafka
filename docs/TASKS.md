@@ -990,7 +990,7 @@ Objectif : comprendre ce que l'EOS couvre vraiment, et ce qu'il coûte.
       dissymétrie attendue. Restauration vérifiée (2 sites). **Non vérifié** : le comportement sur un vrai broker.
       C'est l'objet de **P7-T4** (crash au milieu d'une transaction), et l'infra locale reste indisponible — le
       moteur Docker répond `500` sur `_ping`, y compris à `docker compose up`.
-- [x] **P7-T3** `isolation.level=read_committed` côté consumers aval. — 2026-12-24, commit `__COMMIT__`
+- [x] **P7-T3** `isolation.level=read_committed` côté consumers aval. — 2026-12-24, commit [`512f5fe`](../../../commit/512f5fe81cc5dcd1116ef2709f48d3b6a6bf5983)
       **« Aval » ne veut pas dire ce qu'on croit.** `inventory-service` republie transactionnellement vers
       `shop.order.events.v1.retry-N` et `shop.payment.events.v1.retry-N` — des topics qui ne sont pas à lui :
       `shop.order.events.v1.retry-1` est consommé par **quatre** services (inventory, notification, payment,
