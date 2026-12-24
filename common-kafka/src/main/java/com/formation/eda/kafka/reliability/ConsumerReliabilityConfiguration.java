@@ -393,6 +393,19 @@ public class ConsumerReliabilityConfiguration {
     }
 
     /**
+     * Garde-fou de lecture transactionnelle (P7-T3).
+     *
+     * <p>Declare dans cette configuration, donc present dans les cinq services de la saga : un
+     * record abandonne par le producteur transactionnel d'un service est ecrit dans un topic que
+     * d'AUTRES services consomment, et seul leur {@code isolation.level} decide s'ils le voient.
+     */
+    @Bean
+    ConsumerIsolationLevelValidator consumerIsolationLevelValidator(
+            ObjectProvider<ConsumerFactory<?, ?>> consumerFactory) {
+        return new ConsumerIsolationLevelValidator(consumerFactory::getObject);
+    }
+
+    /**
      * Ordonnanceur dedie a la reprise des partitions mises en pause.
      *
      * <p>WHY un bean a nous et non le {@code TaskScheduler} de Boot : Boot n'en configure un que

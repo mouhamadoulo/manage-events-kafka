@@ -990,7 +990,50 @@ Objectif : comprendre ce que l'EOS couvre vraiment, et ce qu'il coûte.
       dissymétrie attendue. Restauration vérifiée (2 sites). **Non vérifié** : le comportement sur un vrai broker.
       C'est l'objet de **P7-T4** (crash au milieu d'une transaction), et l'infra locale reste indisponible — le
       moteur Docker répond `500` sur `_ping`, y compris à `docker compose up`.
-- [ ] **P7-T3** `isolation.level=read_committed` côté consumers aval.
+- [x] **P7-T3** `isolation.level=read_committed` côté consumers aval. — 2026-12-24, commit `__COMMIT__`
+      **« Aval » ne veut pas dire ce qu'on croit.** `inventory-service` republie transactionnellement vers
+      `shop.order.events.v1.retry-N` et `shop.payment.events.v1.retry-N` — des topics qui ne sont pas à lui :
+      `shop.order.events.v1.retry-1` est consommé par **quatre** services (inventory, notification, payment,
+      shipping), chacun dans son groupe. Un service qui ne produit rien de transactionnel est donc quand même
+      lecteur d'un producteur transactionnel, et il le devient **sans qu'une ligne de son code ne change**. Le
+      raisonnement « ce service n'a pas de transactions, donc pas besoin de `read_committed` » est faux par
+      construction. D'où : les **cinq** services de la saga, pas le seul producteur.
+
+      **Pourquoi c'est la seule chose qui rende P7-T1 et P7-T2 observables.** Un record abandonné n'est pas effacé
+      du log : il y est écrit, et un marqueur d'abandon le cache — aux seuls lecteurs `read_committed`. Le défaut
+      de Kafka, et de Boot, est `read_uncommitted` : sans ce réglage, tout le travail des deux tâches précédentes
+      ne produit **aucune garantie observable**, et l'échec est parfaitement muet, rien ne distinguant un record
+      abandonné d'un record normal une fois passé au listener.
+
+      **Garde-fou plutôt que cinq assertions.** `ConsumerIsolationLevelValidator` (`SmartLifecycle` phase 0, dans
+      `common-kafka`, donc présent dans les cinq services) lit
+      `ConsumerFactory.getConfigurationProperties()` et refuse le démarrage si la valeur n'est pas
+      `read_committed`. Il lit la **fabrique**, pas le fichier : vérifier que la ligne est dans l'`application.yml`
+      ne prouverait que l'existence de la ligne, alors que ce qui compte est ce que le consumer reçoit après
+      liaison relâchée de Boot et après tout `spring.kafka.consumer.properties.*`. Comme pour
+      `RetryStageWiringValidator`, la fabrique est résolue **dans** `start()` via un `Supplier` et non injectée —
+      `DefaultLifecycleProcessor.doStart` démarre d'abord les dépendances déclarées, quelle que soit leur phase.
+
+      **Découverte au passage** : Boot émet **toujours** la clé `isolation.level`
+      (`KafkaProperties$IsolationLevel`, défaut `read-uncommitted`). Dans une application Boot, le défaut arrive
+      donc *explicitement* — un garde-fou qui n'aurait testé que l'absence de la clé n'aurait jamais rien vu.
+
+      **Portée assumée** : `analytics-service` est laissé de côté, n'étant encore qu'une coquille sans consumer ;
+      Kafka Streams règle cela par `processing.guarantee`, et c'est l'affaire de la phase 9. La preuve
+      *comportementale* de la garantie existe déjà depuis P7-T1 —
+      `KafkaTransactionTest.anAbortedRecordIsNeverDeliveredToCommittedReaders`, avec sa sentinelle commitée après
+      l'abandon pour que « ne contient pas » ne soit pas vrai d'une lecture qui n'a rien lu.
+
+      *Vérif* : phase **rouge** obtenue avant l'implémentation — le garde-fou posé, les services sans la propriété
+      refusent de démarrer (`order-service` : 8 tests, 8 erreurs,
+      `IllegalStateException: isolation.level vaut 'read_uncommitted', et doit valoir read_committed`), puis verts
+      une fois la propriété posée. `./mvnw clean verify` → **BUILD SUCCESS**, `Total time: 02:29 min`,
+      **344 tests, 0 échec** (common-events 71, common-kafka 126, order 38, payment 28, inventory 32, shipping 11,
+      notification 37, analytics 1). Sabotage sur `notification-service`, celui qui ne produit **rien** de
+      transactionnel et qu'on serait tenté d'exempter → 5 tests, 5 erreurs,
+      `Failed to start bean 'consumerIsolationLevelValidator'`, `shipping-service` resté vert dans le même run.
+      Restauration vérifiée. **Non vérifié** : le comportement sur un vrai broker (P7-T4), le moteur Docker
+      répondant toujours `500` sur `_ping`.
 - [ ] **P7-T4** **Expérience** : crash au milieu d'une transaction → vérifier qu'aucun aval ne voit le message abandonné.
 - [ ] **P7-T5** Mesurer le coût : débit avec et sans transactions.
 - [ ] **P7-T6** `docs/patterns/07-transactions-exactly-once.md` : pourquoi l'EOS ne couvre pas les effets de bord externes (mail, appel HTTP).

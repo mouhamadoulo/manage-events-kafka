@@ -60,6 +60,19 @@ spring:
       # recoivent les MEMES OrderPlaced : les partitions se repartissent entre membres d'un meme
       # groupe, jamais entre groupes differents.
       group-id: ${CONSUMER_GROUP:payment-service}
+      # read_committed (P7-T3) : ne PAS livrer les records dont la transaction du producteur a ete
+      # abandonnee. Defaut Kafka et Boot = read_uncommitted, qui les livre comme les autres.
+      #
+      # WHY sur CE service, qui ne produit rien de transactionnel : un record abandonne n'est pas
+      # efface du log, il y est ecrit et un marqueur d'abandon le cache — aux seuls lecteurs
+      # read_committed. Or les topics .retry-N que ce service consomme sont ALIMENTES par les
+      # autres services de la saga, dont inventory-service, transactionnel depuis P7-T1. La
+      # garantie est donc une propriete de LECTURE : elle tombe pour tout le chemin que sert un
+      # consumer laisse au defaut, sans qu'une ligne de son code ne change.
+      #
+      # Cout : un consumer read_committed ne lit pas au-dela du dernier offset stable (LSO), donc
+      # une transaction ouverte sur une partition retarde tout ce qui la suit. Mesure en P7-T5.
+      isolation-level: read_committed
       # earliest en dev : un nouveau groupe rejoue tout l'historique du topic. Defaut Kafka =
       # latest, qui masquerait les commandes deja publiees. N'agit QUE sans offset commite.
       auto-offset-reset: earliest
