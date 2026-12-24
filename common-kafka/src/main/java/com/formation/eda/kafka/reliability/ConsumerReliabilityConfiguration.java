@@ -16,6 +16,7 @@ import org.springframework.kafka.core.DefaultKafkaProducerFactory;
 import org.springframework.kafka.core.KafkaOperations;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.core.ProducerFactory;
+import org.springframework.kafka.transaction.KafkaTransactionManager;
 import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
 import org.springframework.kafka.listener.ConsumerRecordRecoverer;
 import org.springframework.kafka.listener.DefaultErrorHandler;
@@ -475,14 +476,58 @@ public class ConsumerReliabilityConfiguration {
     ConcurrentKafkaListenerContainerFactory<String, Object> retryContainerFactory(
             ConsumerFactory<?, ?> consumerFactory,
             @Qualifier("retryErrorHandler") DefaultErrorHandler retryErrorHandler,
-            IdempotentRecordInterceptor idempotentRecordInterceptor) {
+            IdempotentRecordInterceptor idempotentRecordInterceptor,
+            ObjectProvider<KafkaTransactionManager<?, ?>> kafkaTransactionManager) {
 
         ConcurrentKafkaListenerContainerFactory<String, Object> factory =
                 new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(typed(consumerFactory));
         factory.setCommonErrorHandler(retryErrorHandler);
         factory.setRecordInterceptor(idempotentRecordInterceptor);
+        // Les etages de retry republient vers l'etage suivant ou la DLT : ils produisent, donc ils
+        // ont la meme raison que le topic principal d'etre transactionnels.
+        applyProducerTransaction(factory, kafkaTransactionManager);
         return factory;
+    }
+
+    /**
+     * Fait executer le listener <b>dans</b> une transaction de producteur, quand le service en a un.
+     *
+     * <p>C'est ce reglage, et lui seul, qui met les <b>offsets</b> dans la transaction : le
+     * conteneur appelle {@code sendOffsetsToTransaction()} a chaque acquittement, garde par un
+     * {@code ifnull} sur son champ {@code producer} (verifie par {@code javap -c} sur
+     * {@code KafkaMessageListenerContainer$ListenerConsumer}), et ce producteur vient du
+     * gestionnaire Kafka-aware. « Consommer » et « produire » deviennent alors un seul acte : un
+     * abandon laisse l'offset non commite, donc le record est redistribue, et le record republie
+     * en DLT n'est jamais livre a un lecteur {@code read_committed}.
+     *
+     * <p><b>WHY {@code setKafkaAwareTransactionManager} et non {@code setTransactionManager}</b> :
+     * les deux setters existent sur {@code ContainerProperties}, et le second accepte n'importe
+     * quel {@code PlatformTransactionManager}. Y poser le gestionnaire JDBC compile, demarre, et
+     * donne un tout AUTRE pattern — une transaction de base autour du listener, les offsets
+     * commites normalement a cote, sans aucune atomicite entre les deux. Aucune erreur ne le
+     * signale.
+     *
+     * <p><b>WHY conditionnel</b> : cette classe est importee par les CINQ services de la saga, et
+     * un seul pose {@code transaction-id-prefix}. Ailleurs le bean n'existe meme pas (il est
+     * {@code @ConditionalOnProperty}), et l'exiger empecherait ces services de demarrer.
+     *
+     * <p><b>Ce qui n'est PAS couvert, et ne peut pas l'etre.</b> L'ecriture en base du listener
+     * reste dans sa propre transaction JDBC, imbriquee dans celle-ci : elle commite <b>avant</b> la
+     * transaction Kafka. Entre les deux commits, une panne laisse la base ecrite et l'offset non
+     * commite, donc le record est redistribue — c'est la table {@code processed_event}, et elle
+     * seule, qui empeche l'effet de se reproduire. L'« exactly-once » de Kafka ne couvre que Kafka ;
+     * la couture avec une autre ressource reste un « best effort 1PC », et c'est pourquoi l'outbox
+     * ne disparait pas pour autant.
+     */
+    private static void applyProducerTransaction(
+            ConcurrentKafkaListenerContainerFactory<String, Object> factory,
+            ObjectProvider<KafkaTransactionManager<?, ?>> kafkaTransactionManager) {
+
+        KafkaTransactionManager<?, ?> manager = kafkaTransactionManager.getIfAvailable();
+        if (manager != null) {
+            factory.getContainerProperties().setKafkaAwareTransactionManager(manager);
+        }
     }
 
     /**
@@ -513,13 +558,17 @@ public class ConsumerReliabilityConfiguration {
     ConcurrentKafkaListenerContainerFactory<String, Object> mainContainerFactory(
             ConsumerFactory<?, ?> consumerFactory,
             DefaultErrorHandler mainErrorHandler,
-            IdempotentRecordInterceptor idempotentRecordInterceptor) {
+            IdempotentRecordInterceptor idempotentRecordInterceptor,
+            ObjectProvider<KafkaTransactionManager<?, ?>> kafkaTransactionManager) {
 
         ConcurrentKafkaListenerContainerFactory<String, Object> factory =
                 new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(typed(consumerFactory));
         factory.setCommonErrorHandler(mainErrorHandler);
         factory.setRecordInterceptor(idempotentRecordInterceptor);
+        // P7-T2 : le listener tourne dans une transaction de producteur, donc son offset est
+        // commite PAR cette transaction (cf. applyProducerTransaction).
+        applyProducerTransaction(factory, kafkaTransactionManager);
         return factory;
     }
 

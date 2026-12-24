@@ -947,7 +947,49 @@ Objectif : comprendre ce que l'EOS couvre vraiment, et ce qu'il coûte.
       `transaction-id-prefix`. Restaurations vérifiées après chacun. **Non vérifié** : les tests d'intégration Testcontainers et la vérification sur l'infra
       réelle — le moteur Docker local répond `500 Internal Server Error` sur chaque appel de son API depuis le milieu de
       cette tâche (`docker ps` ne rend plus la main), panne indépendante de ce changement.
-- [ ] **P7-T2** Pattern consume-process-produce atomique (offsets commités dans la transaction).
+- [x] **P7-T2** Pattern consume-process-produce atomique (offsets commités dans la transaction). — 2026-12-24, commit `__COMMIT__`
+      **Le périmètre est le vrai sujet de cette tâche.** Dans ce dépôt, un listener de la saga ne produit
+      *presque* rien : l'événement métier part par l'**outbox**, donc par une tâche ordonnancée, sur un autre
+      thread, hors de toute transaction du listener. La seule production qui vive réellement dans le cycle
+      consommer-traiter-produire est la **republication** — étage de retry suivant, ou DLT. C'est donc elle,
+      plus le commit d'offset, que cette tâche rend atomiques. Découvrir que cette architecture laisse à l'EOS
+      si peu à couvrir n'est pas un contretemps : c'est la leçon que P7-T6 doit écrire.
+
+      **Le câblage tient en un setter**, posé sur les deux fabriques de conteneurs
+      (`mainContainerFactory` et `retryContainerFactory`, les étages de retry republiant eux aussi) :
+      `getContainerProperties().setKafkaAwareTransactionManager(...)`. C'est ce réglage, et lui seul, qui met les
+      offsets dans la transaction — le conteneur appelle `sendOffsetsToTransaction()` à chaque acquittement,
+      gardé par un `ifnull` sur son champ `producer` (vérifié par `javap -c` sur
+      `KafkaMessageListenerContainer$ListenerConsumer`), et ce producteur vient du gestionnaire Kafka-aware.
+      Conséquence : un abandon laisse l'offset non commité, donc le record est redistribué, et le record
+      republié en DLT n'est jamais livré à un lecteur `read_committed`.
+
+      **Piège — les deux setters.** `ContainerProperties` expose aussi
+      `setTransactionManager(PlatformTransactionManager)`, qui accepte n'importe quel gestionnaire. Y poser celui
+      de la base compile, démarre et fonctionne, mais donne un **tout autre pattern** : une transaction de base
+      autour du listener, les offsets commités normalement à côté, aucune atomicité entre les deux. Rien ne
+      distingue les deux lignes à la lecture.
+
+      **Câblage conditionnel, et c'est structurel.** `ConsumerReliabilityConfiguration` est importée par les
+      **cinq** services de la saga, et un seul pose `transaction-id-prefix` ; ailleurs le bean
+      `kafkaTransactionManager` n'existe même pas, étant `@ConditionalOnProperty`. L'exiger empêcherait les quatre
+      autres de démarrer. D'où l'`ObjectProvider`, et un test **négatif** sur `payment-service` qui fige la
+      condition — sans lui, la prochaine main qui « simplifie » en injection directe casse quatre services.
+
+      **La limite, écrite noir sur blanc.** L'écriture en base du listener reste dans sa propre transaction JDBC,
+      imbriquée dans celle de Kafka : elle commite **avant** elle. Entre les deux commits, une panne laisse la base
+      écrite et l'offset non commité, donc le record redistribué — et c'est `processed_event`, elle seule, qui
+      empêche l'effet de se reproduire. L'exactly-once de Kafka ne couvre que Kafka ; la couture avec une autre
+      ressource reste un *best effort 1PC*. C'est précisément pourquoi l'outbox ne disparaît pas.
+
+      *Vérif* : `./mvnw clean verify` → **BUILD SUCCESS**, `Total time: 02:39 min`, **339 tests, 0 échec**
+      (common-events 71, common-kafka 121, order 38, payment 28, inventory 32, shipping 11, notification 37,
+      analytics 1). Test écrit avant l'implémentation : il échouait sur `expected ... to be same as` tant que le
+      setter n'était pas posé. Sabotage des deux appels à `applyProducerTransaction` → `inventory-service` en
+      échec sur `theListenerContainersRunInsideAProducerTransaction`, `payment-service` toujours vert — la
+      dissymétrie attendue. Restauration vérifiée (2 sites). **Non vérifié** : le comportement sur un vrai broker.
+      C'est l'objet de **P7-T4** (crash au milieu d'une transaction), et l'infra locale reste indisponible — le
+      moteur Docker répond `500` sur `_ping`, y compris à `docker compose up`.
 - [ ] **P7-T3** `isolation.level=read_committed` côté consumers aval.
 - [ ] **P7-T4** **Expérience** : crash au milieu d'une transaction → vérifier qu'aucun aval ne voit le message abandonné.
 - [ ] **P7-T5** Mesurer le coût : débit avec et sans transactions.

@@ -16,6 +16,7 @@ import org.springframework.context.ApplicationContext;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.core.ProducerFactory;
+import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.jdbc.support.JdbcTransactionManager;
 import org.springframework.kafka.transaction.KafkaTransactionManager;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -70,6 +71,14 @@ class InventoryServiceApplicationTest {
 
     @Autowired
     private ProducerFactory<?, ?> producerFactory;
+
+    @Autowired
+    @Qualifier("mainContainerFactory")
+    private ConcurrentKafkaListenerContainerFactory<String, Object> mainContainerFactory;
+
+    @Autowired
+    @Qualifier("retryContainerFactory")
+    private ConcurrentKafkaListenerContainerFactory<String, Object> retryContainerFactory;
 
     @Autowired
     @Qualifier("eventDltTemplate")
@@ -237,6 +246,30 @@ class InventoryServiceApplicationTest {
         assertThat(byteArrayDltTemplate.getProducerFactory().getTransactionIdPrefix())
                 .isEqualTo("inventory-tx-dlt-")
                 .isNotEqualTo(producerFactory.getTransactionIdPrefix());
+    }
+
+    @Test
+    @DisplayName("les conteneurs executent le listener DANS une transaction de producteur")
+    void theListenerContainersRunInsideAProducerTransaction() {
+        // P7-T2. C'est ce reglage, et lui seul, qui met les OFFSETS dans la transaction : le
+        // conteneur appelle sendOffsetsToTransaction() quand son champ producer est non nul
+        // (javap -c sur KafkaMessageListenerContainer$ListenerConsumer : chaque appel est garde par
+        // un ifnull sur ce champ), et ce producteur vient du gestionnaire Kafka-aware.
+        //
+        // WHY setKafkaAwareTransactionManager et non setTransactionManager : les deux setters
+        // existent sur ContainerProperties, et le second accepte n'importe quel
+        // PlatformTransactionManager. Y poser le gestionnaire JDBC compile, demarre, et donne un
+        // tout AUTRE pattern — une transaction de base autour du listener, offsets commites
+        // normalement a cote. La confusion ne produit aucune erreur.
+        KafkaTransactionManager<?, ?> expected =
+                context.getBean(KafkaTransactionManager.class);
+
+        assertThat(mainContainerFactory.getContainerProperties().getKafkaAwareTransactionManager())
+                .as("le topic principal doit produire sa DLT et commiter son offset ensemble")
+                .isSameAs(expected);
+        assertThat(retryContainerFactory.getContainerProperties().getKafkaAwareTransactionManager())
+                .as("les etages de retry republient, donc ils produisent aussi")
+                .isSameAs(expected);
     }
 
     @Test
