@@ -867,7 +867,7 @@ Objectif : le cœur du fil rouge. Une transaction métier répartie sur 4 servic
 
 Objectif : comprendre ce que l'EOS couvre vraiment, et ce qu'il coûte.
 
-- [x] **P7-T1** `KafkaTransactionManager` + `transactional.id` sur `inventory-service`. — 2026-12-22, commit `__COMMIT__`
+- [x] **P7-T1** `KafkaTransactionManager` + `transactional.id` sur `inventory-service`. — 2026-12-22, commit [`fb5444a`](../../../commit/fb5444aa60e05adb1d211f792ce1861ffe6aae12)
       **Une seule propriété, et quatre pièges.** `spring.kafka.producer.transaction-id-prefix` suffit à tout : Boot
       auto-configure alors un `KafkaTransactionManager`, son bean étant `@ConditionalOnProperty` sur cette clé exacte
       (vérifié par `javap -v` sur `KafkaAutoConfiguration`). Les deux livrables de la tâche sont donc **une ligne** —
