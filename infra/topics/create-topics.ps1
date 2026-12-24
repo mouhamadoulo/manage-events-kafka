@@ -51,6 +51,12 @@ Write-Host 'Event store (phase 8) :'
 # Compacte : la derniere valeur par cle est conservee indefiniment.
 New-KafkaTopic 'shop.order.store.v1'      3 'compact'
 
+# Laboratoire des transactions (phase 7). 1 partition : l'experience P7-T4 observe le dernier
+# offset stable (LSO) d'une partition, donc il faut pouvoir la designer sans ambiguite. On y
+# abandonne des records et on y laisse des transactions pendantes expres.
+Write-Host 'Laboratoire transactions (phase 7) :'
+New-KafkaTopic 'shop.lab.transactions.v1' 1 'delete' $SevenDays
+
 Write-Host 'Retry + DLT (phase 4) :'
 foreach ($base in @('shop.order.events.v1', 'shop.payment.events.v1', 'shop.inventory.events.v1', 'shop.shipping.events.v1')) {
     New-KafkaTopic "$base.retry-1" 3 'delete' $SevenDays

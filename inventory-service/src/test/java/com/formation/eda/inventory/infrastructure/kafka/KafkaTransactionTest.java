@@ -1,5 +1,6 @@
 package com.formation.eda.inventory.infrastructure.kafka;
 
+import com.formation.eda.events.Topics;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
@@ -72,7 +73,7 @@ import static org.awaitility.Awaitility.await;
                 "transaction.state.log.min.isr=1"})
 class KafkaTransactionTest {
 
-    static final String TOPIC = "shop.lab.transactions.v1";
+    static final String TOPIC = Topics.LAB_TRANSACTIONS;
 
     private static final Duration POLL_TIMEOUT = Duration.ofMillis(500);
     private static final Duration READ_BUDGET = Duration.ofSeconds(10);

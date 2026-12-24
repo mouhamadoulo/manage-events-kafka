@@ -16,6 +16,7 @@ import org.springframework.context.ApplicationContext;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.core.ProducerFactory;
+import com.formation.eda.inventory.api.LabTransactionController;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.jdbc.support.JdbcTransactionManager;
 import org.springframework.kafka.transaction.KafkaTransactionManager;
@@ -246,6 +247,17 @@ class InventoryServiceApplicationTest {
         assertThat(byteArrayDltTemplate.getProducerFactory().getTransactionIdPrefix())
                 .isEqualTo("inventory-tx-dlt-")
                 .isNotEqualTo(producerFactory.getTransactionIdPrefix());
+    }
+
+    @Test
+    @DisplayName("l'outillage de l'experience P7-T4 est ABSENT hors profil lab")
+    void theTransactionLabIsAbsentWithoutTheLabProfile() {
+        // WHY ce test : /lab/transactions/{commit,abort,hang} ecrit dans un topic Kafka sans la
+        // moindre authentification — l'infra locale est en PLAINTEXT (CLAUDE.md §1) — et /hang
+        // laisse DELIBEREMENT une transaction ouverte, ce qui fige le dernier offset stable de sa
+        // partition. Un @Profile oublie ne casse rien et ne se voit nulle part : l'endpoint repond,
+        // simplement. C'est exactement le genre de porte qu'il faut fermer par un test.
+        assertThat(context.getBeansOfType(LabTransactionController.class)).isEmpty();
     }
 
     @Test
