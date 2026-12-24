@@ -4,6 +4,7 @@ import com.formation.eda.events.EventTypeRegistry;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
@@ -11,6 +12,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.kafka.core.DefaultKafkaProducerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.core.ProducerFactory;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import tools.jackson.databind.ObjectMapper;
@@ -18,6 +20,8 @@ import tools.jackson.databind.ObjectMapper;
 import jakarta.annotation.PreDestroy;
 import java.util.HashMap;
 import java.util.Map;
+
+import javax.sql.DataSource;
 
 /**
  * L'outbox transactionnel, pour les services qui ecrivent un etat en base.
@@ -242,5 +246,25 @@ public class OutboxConfiguration {
         public void purge() {
             maintenance.purgePublished();
         }
+    }
+
+    /**
+     * Le garde-fou de P7-T1 : un {@code @Transactional} non qualifie doit ouvrir une transaction de
+     * BASE, pas de producteur Kafka.
+     *
+     * <p>Declare ici parce que c'est l'outbox que le defaut detruit : sans transaction de base, le
+     * changement d'etat et sa ligne d'outbox ne sont plus ecrits ensemble, et le pattern ne garantit
+     * plus rien — sans un mot dans les traces.
+     *
+     * <p>WHY des {@link ObjectProvider} convertis en {@code Supplier} : la resolution se fait dans
+     * {@code start()}, donc le garde-fou ne depend d'aucun des deux beans, et ne force pas leur
+     * demarrage avant le sien (cf. le javadoc du validateur).
+     */
+    @Bean
+    DatabaseTransactionManagerValidator databaseTransactionManagerValidator(
+            ObjectProvider<DataSource> dataSource,
+            ObjectProvider<PlatformTransactionManager> transactionManagers) {
+        return new DatabaseTransactionManagerValidator(
+                dataSource::getIfAvailable, transactionManagers::getIfUnique);
     }
 }

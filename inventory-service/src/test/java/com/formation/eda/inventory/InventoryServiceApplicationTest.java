@@ -16,7 +16,9 @@ import org.springframework.context.ApplicationContext;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.core.ProducerFactory;
+import org.springframework.jdbc.support.JdbcTransactionManager;
 import org.springframework.kafka.transaction.KafkaTransactionManager;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.scheduling.config.ScheduledTask;
 import org.springframework.scheduling.config.ScheduledTaskHolder;
 import org.springframework.util.ClassUtils;
@@ -235,6 +237,34 @@ class InventoryServiceApplicationTest {
         assertThat(byteArrayDltTemplate.getProducerFactory().getTransactionIdPrefix())
                 .isEqualTo("inventory-tx-dlt-")
                 .isNotEqualTo(producerFactory.getTransactionIdPrefix());
+    }
+
+    @Test
+    @DisplayName("un @Transactional non qualifie ouvre une transaction de BASE, pas de Kafka")
+    void theDefaultTransactionManagerIsTheDatabaseOne() {
+        // LE defaut le plus grave de P7-T1, et le plus muet. DataSourceTransactionManagerAutoConfiguration
+        // est @ConditionalOnMissingBean(TransactionManager.class) : l'apparition du
+        // KafkaTransactionManager l'a DESACTIVEE, et le contexte n'a plus contenu qu'un seul
+        // gestionnaire, celui de Kafka. Tous les @Transactional de ce depot sont non qualifies —
+        // chaque instruction SQL serait partie en auto-commit a l'interieur d'une transaction de
+        // producteur, donc le mouvement de stock et sa ligne d'outbox n'auraient plus ete ecrits
+        // ensemble. Aucune erreur, aucun log, et les tests unitaires des services ne le voient pas
+        // puisqu'ils appellent les methodes sans proxy Spring.
+        assertThat(context.getBean(PlatformTransactionManager.class))
+                .as("c'est le gestionnaire que Spring choisit pour un @Transactional sans qualifieur")
+                .isInstanceOf(JdbcTransactionManager.class);
+    }
+
+    @Test
+    @DisplayName("le gestionnaire Kafka reste present a cote, pour le conteneur de P7-T2")
+    void theKafkaTransactionManagerIsStillAvailableAlongside() {
+        // Le remede ne doit pas supprimer ce qu'il protege : declarer le gestionnaire JDBC en
+        // @Primary ne doit pas faire disparaitre celui de Kafka, qui sera pose sur le conteneur de
+        // listeners en P7-T2.
+        assertThat(context.getBeansOfType(KafkaTransactionManager.class)).hasSize(1);
+        assertThat(context.getBeansOfType(PlatformTransactionManager.class))
+                .as("les deux coexistent, l'un @Primary et l'autre nomme")
+                .hasSize(2);
     }
 
     @Test
