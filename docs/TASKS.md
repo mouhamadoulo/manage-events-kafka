@@ -1286,7 +1286,7 @@ Objectif : `order-service` ne stocke plus un état, mais son histoire.
       d'`OrderEventStoreIT`). Dont **le test concurrent à 8 threads** : une seule écriture de la même
       séquence passe, les sept autres reçoivent `false` **sans exception** — seul un test concurrent
       sur une vraie base voit ce défaut.
-- [x] **P8-T2** Agrégat `Order` reconstruit par `apply()` sur la suite de ses événements. — 2026-12-25
+- [x] **P8-T2** Agrégat `Order` reconstruit par `apply()` sur la suite de ses événements. — 2026-12-25, commit [`1f45b78`](../../../commit/1f45b7859ea60b5a4869d19137fbba29edf6129c)
       **Ce que cette tâche garde, ce sont les REFUS, et c'est tout l'intérêt.** Le repli lui-même
       tient en dix lignes ; ce qui est difficile, c'est tout ce que l'agrégat doit refuser de
       replier. Le mode de panne propre à l'event sourcing est qu'un repli permissif rend un état
