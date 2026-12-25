@@ -1306,6 +1306,46 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       *Vérif* : un POST qui annonce un autre `customerId` ou un prix arbitraire est rejeté.
       Origine : revue de sécurité du commit `685cefd`, limites assumées en phase 1 (cf.
       javadoc de `PlaceOrderRequest`).
+- [ ] **P12-T9** Fermer le CSRF sur les endpoints qui écrivent dans Kafka sans authentification.
+      *Vérif* : une requête sans l'en-tête convenu est rejetée en 403, et un test le prouve par
+      endpoint — un en-tête ajouté à moitié ne casse rien et ne se voit nulle part.
+
+      **La surface**, telle qu'inventoriée le 2026-12-25 — six endpoints changent un état, aucun
+      n'est authentifié :
+
+      | Endpoint | Profil | Effet |
+      |---|---|---|
+      | `POST /lab/producer/{burst,one}` | `lab` | écrit dans le topic **métier** `shop.order.events.v1` |
+      | `POST /lab/transactions/hang` | `lab` | **fige le LSO** d'une partition jusqu'à expiration |
+      | `POST /lab/eos/{produce,sweep,read}` | `lab` | des centaines de milliers de records par appel |
+      | `POST /admin/dlt/replay` | **toujours actif** | republie des messages de DLT dans les topics métier |
+      | `POST /orders` | **toujours actif** | crée une commande, démarre la saga — couvert par P12-T8 |
+
+      **Ce qui est déjà vrai, et qui limite la portée sans supprimer le défaut** : aucune
+      configuration CORS permissive dans le dépôt, donc les réponses ne sont pas lisibles en
+      cross-origin — l'exposition est en **écriture seule**, pas en exfiltration. Et tout est lié au
+      loopback (`server.address`, CLAUDE.md §1), donc la page malveillante doit être ouverte dans un
+      navigateur **de cette machine** — ce qui est précisément le cas du navigateur du développeur.
+
+      **Pourquoi ce n'est pas urgent, et pourquoi ça ne doit pas être oublié** : un formulaire
+      auto-soumis vers `http://localhost:8093/lab/eos/sweep` suffit à saturer le broker local, et
+      vers `/lab/transactions/hang` à bloquer une partition pour 30 s. C'est une nuisance de poste de
+      développement, pas une fuite de données. Mais `POST /admin/dlt/replay` n'est **pas** derrière
+      le profil `lab` : celui-là republie de vrais messages dans de vrais topics métier.
+
+      **Remède prévu** : un en-tête obligatoire qu'une requête *simple* cross-site ne peut pas poser
+      (`@PostMapping(value = "...", headers = "X-Lab-Request")`), posé par les scripts
+      d'`infra/experiments/`, ou un refus sur `Sec-Fetch-Site`. À faire sur **tous** les endpoints à
+      la fois : le faire sur un seul donnerait une fausse sécurité.
+
+      **Déjà corrigé, à ne pas refaire** : `GET /stats/reset` changeait un état et était donc
+      déclenchable par une simple balise `<img>` — aucune protection CSRF classique ne couvre un GET.
+      Passé en `POST` le 2026-12-25 (commit [`7be3876`](../../../commit/7be3876)), avec un test qui
+      assert les deux moitiés.
+
+      Origine : revue de sécurité automatique du commit [`6f99830`](../../../commit/6f99830) (P7-T5).
+      Le signalement portait sur `/lab/eos` seul ; l'inventaire ci-dessus montre qu'il concerne toute
+      la surface et **pré-existe** à la phase 7.
 
 ---
 
