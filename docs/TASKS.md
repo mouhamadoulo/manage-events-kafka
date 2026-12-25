@@ -1225,7 +1225,67 @@ Objectif : comprendre ce que l'EOS couvre vraiment, et ce qu'il coûte.
 
 Objectif : `order-service` ne stocke plus un état, mais son histoire.
 
-- [ ] **P8-T1** Event store : table `order_events` (`aggregate_id`, `sequence`, `event_type`, `payload`), contrainte d'unicité `(aggregate_id, sequence)`.
+- [x] **P8-T1** Event store : table `order_events` (`aggregate_id`, `sequence`, `event_type`, `payload`), contrainte d'unicité `(aggregate_id, sequence)`. — 2026-12-25
+      **La contrainte d'unicité demandée est la CLÉ PRIMAIRE, et c'est une décision, pas un raccourci.**
+      Le réflexe aurait été un `id bigserial primary key` plus un `unique (aggregate_id, sequence)` à
+      côté — c'est exactement la forme qui a cassé `shipment` en phase 6 : `on conflict (x) do nothing`
+      ne désigne qu'**un** arbitre, et une seconde contrainte unique fait **lever** l'instruction au
+      lieu de ne rien faire. Le défaut n'apparaît que sous **concurrence** — en séquentiel la
+      pré-vérification trouve la ligne et ne fait rien, donc tous les tests restent verts. D'où une
+      seule contrainte, et un test qui compte les index `UNIQUE` de la table (`pg_indexes`) pour que
+      l'invariant soit vérifié et non commenté.
+
+      **Pas de compteur global, et le raisonnement est déjà écrit dans `V2__outbox.sql`.** Un
+      `bigserial` partagé serait un point de contention entre toutes les commandes, et surtout il
+      n'ordonnerait rien : il est attribué à l'**INSERT**, pas au **COMMIT**. Deux transactions
+      concurrentes (T1 prend 1, T2 prend 2, T2 committe d'abord) et un lecteur qui tombe entre les
+      deux commits voit 2 sans 1 — la ligne 1 n'est pas verrouillée, elle est **invisible**. La seule
+      séquence qui ordonne vraiment est celle attribuée dans la transaction métier, **par agrégat**.
+
+      **Le payload reste une chaîne, et le store ignore les types d'événements.** Désérialiser au
+      chargement obligerait l'event store à connaître le catalogue des types, donc à changer à chaque
+      événement ajouté — et rendrait impossible de relire une histoire écrite par une version
+      antérieure du code, qui est précisément ce que P8-T8 (upcasting) devra faire. `jsonb` et non
+      `text` : Postgres valide que c'est du JSON et on peut interroger dedans. Piège déjà payé sur
+      l'outbox, reposé ici : tout `INSERT` porte `?::jsonb`, sinon « column is of type jsonb but
+      expression is of type character varying ».
+
+      **`occurred_at` et `recorded_at` sont deux colonnes, pas une.** Quand le fait a eu lieu n'est
+      pas quand on l'a rangé, et les deux divergent dès qu'un rejeu ou un retard s'en mêle. Les
+      confondre ferait raconter à l'histoire une chronologie qui n'est pas la sienne.
+
+      **`lastSequence` rend `0` et non un `Optional` vide** : « la prochaine séquence à écrire vaut
+      `lastSequence + 1` » reste alors vrai sans cas particulier pour un agrégat neuf. Côté SQL c'est
+      le `coalesce(max(sequence), 0)` qui fait le travail — `max()` sur un ensemble vide rend `null`,
+      et l'oublier donnerait un `NullPointerException` au **premier** événement d'une commande, donc
+      sur le chemin le plus fréquent.
+
+      **`append` rend un booléen, pas une exception.** Au rejeu — le cas **normal** dans ce dépôt —
+      réécrire un événement déjà stocké n'est pas une panne, et une exception annulerait la
+      transaction de l'appelant pour une situation ordinaire. C'est la même distinction que sur
+      `shipment` : « quelqu'un d'autre a gagné » n'est pas un échec à faire remonter aux étages de
+      retry.
+
+      **Le port n'offre ni modification ni suppression**, et c'est l'invariant du pattern : un event
+      store ne se corrige pas, il s'allonge. Une décision erronée se répare par un événement de
+      compensation, jamais par un `UPDATE`. C'est ce qui distingue cette table de `orders` (V100), qui
+      reste en place — la saga de la phase 6 s'appuie dessus, et la remplacer est l'objet de P8-T4
+      (projection) et P8-T5 (lecture).
+
+      **Un test existant a échoué, et il avait raison.** `JdbcOrderSagaStoreIT.allMigrationsCoexist`
+      assert la liste **exacte** des migrations appliquées : V103 l'a fait échouer. L'assertion a été
+      complétée, pas relâchée — une migration apparue sans qu'on la remarque est exactement ce que ce
+      test existe pour empêcher.
+
+      **Ce que cette tâche ne fait PAS** : rien n'alimente encore la table. P8-T1 pose le stockage ;
+      le repli en agrégat est P8-T2, le contrôle de concurrence optimiste par séquence attendue est
+      P8-T3 — la clé primaire en est déjà le mécanisme, il lui manque l'API.
+
+      *Vérif* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS**, `Total time: 03:05 min`,
+      **359 tests unitaires + 99 tests d'intégration, 0 échec** (89 auparavant, plus les 10
+      d'`OrderEventStoreIT`). Dont **le test concurrent à 8 threads** : une seule écriture de la même
+      séquence passe, les sept autres reçoivent `false` **sans exception** — seul un test concurrent
+      sur une vraie base voit ce défaut.
 - [ ] **P8-T2** Agrégat `Order` reconstruit par `apply()` sur la suite de ses événements.
 - [ ] **P8-T3** Contrôle de concurrence optimiste par numéro de séquence attendu.
       *Vérif* : test de deux écritures concurrentes → une seule passe.

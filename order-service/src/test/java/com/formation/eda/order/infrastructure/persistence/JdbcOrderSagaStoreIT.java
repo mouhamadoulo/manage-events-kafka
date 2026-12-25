@@ -118,9 +118,13 @@ class JdbcOrderSagaStoreIT {
                 .sql("select script from flyway_schema_history order by installed_rank")
                 .query(String.class).list();
 
+        // Liste EXACTE, et non `contains` : c'est ce qui fait que l'ajout d'une migration passe par
+        // une decision. V103 (P8-T1) a bien fait echouer ce test, ce qui est son travail — une
+        // migration apparue sans qu'on la remarque est exactement ce qu'on ne veut pas.
         assertThat(applied).containsExactly(
                 "V1__processed_event.sql", "V2__outbox.sql",
-                "V100__orders.sql", "V101__order_saga.sql", "V102__order_correlation.sql");
+                "V100__orders.sql", "V101__order_saga.sql", "V102__order_correlation.sql",
+                "V103__order_events.sql");
     }
 
     @Test

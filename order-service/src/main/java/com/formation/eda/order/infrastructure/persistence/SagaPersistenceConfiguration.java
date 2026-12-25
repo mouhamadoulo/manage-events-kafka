@@ -2,6 +2,7 @@ package com.formation.eda.order.infrastructure.persistence;
 
 import com.formation.eda.kafka.reliability.JdbcProcessedEventStore;
 import com.formation.eda.kafka.reliability.ProcessedEventStore;
+import com.formation.eda.order.domain.OrderEventStore;
 import com.formation.eda.order.domain.OrderSagaStore;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -30,5 +31,17 @@ public class SagaPersistenceConfiguration {
     @Bean
     OrderSagaStore orderSagaStore(JdbcClient jdbcClient) {
         return new JdbcOrderSagaStore(jdbcClient);
+    }
+
+    /**
+     * L'event store de la phase 8 (P8-T1).
+     *
+     * <p>Il vit dans la <b>meme</b> base que les tables ci-dessus, et c'est la condition pour que
+     * P8-T2 puisse ecrire l'histoire de l'agregat et sa ligne d'outbox dans une seule transaction.
+     * Aucun code ne l'alimente encore : P8-T1 pose le stockage, pas son usage.
+     */
+    @Bean
+    OrderEventStore orderEventStore(JdbcClient jdbcClient) {
+        return new JdbcOrderEventStore(jdbcClient);
     }
 }
