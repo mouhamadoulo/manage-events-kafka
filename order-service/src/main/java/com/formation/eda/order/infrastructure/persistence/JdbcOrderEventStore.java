@@ -1,5 +1,7 @@
 package com.formation.eda.order.infrastructure.persistence;
 
+import com.formation.eda.order.domain.AppendOutcome;
+import com.formation.eda.order.domain.OptimisticConcurrencyException;
 import com.formation.eda.order.domain.OrderEventRecord;
 import com.formation.eda.order.domain.OrderEventStore;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -7,6 +9,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import java.sql.ResultSet;
 import java.sql.Timestamp;
 import java.util.List;
+import java.util.UUID;
 
 /**
  * L'event store sur Postgres.
@@ -65,6 +68,20 @@ public class JdbcOrderEventStore implements OrderEventStore {
              where aggregate_id = ?
             """;
 
+    /**
+     * La <b>lecture de controle</b> de P8-T3 : qui occupe cette sequence ?
+     *
+     * <p>Elle n'est faite qu'apres un {@code append} infructueux, et uniquement pour repondre a la
+     * question « le meme evenement, ou un autre ? ». Elle ne verrouille rien et n'a pas a le faire :
+     * la decision est deja prise par la cle primaire, on ne fait que la lire.
+     */
+    private static final String STORED_EVENT_ID = """
+            select event_id
+              from order_events
+             where aggregate_id = ?
+               and sequence = ?
+            """;
+
     private final JdbcClient jdbc;
 
     public JdbcOrderEventStore(JdbcClient jdbc) {
@@ -81,6 +98,63 @@ public class JdbcOrderEventStore implements OrderEventStore {
                 .param(Timestamp.from(event.occurredAt()))
                 .param(event.payload())
                 .update() == 1;
+    }
+
+    @Override
+    public AppendOutcome appendOrConflict(OrderEventRecord event) {
+        // WHY ce controle de trou AVANT l'ecriture, et pourquoi une lecture non atomique suffit.
+        // Il n'attrape pas une course : il attrape un DEFAUT D'APPELANT. Sous concurrence, deux
+        // ecrivains qui visent tous deux v+1 ont lu la meme borne et passent tous deux ce
+        // controle — c'est la cle primaire qui tranche ensuite, et c'est son travail. Un ecrivain
+        // en retard (la borne a grossi depuis sa lecture) vise une sequence PLUS PETITE que la
+        // borne a jour : il passe donc ce controle aussi, et bute sur la cle primaire. Autrement
+        // dit ce controle ne peut jamais refuser a tort — seulement refuser un appelant qui vise
+        // au-dela du prochain rang, ce qu'aucune course ne produit.
+        long last = lastSequence(event.aggregateId());
+        if (event.sequence() > last + 1) {
+            throw new IllegalArgumentException(
+                    "histoire de %s : ecrire en sequence %d laisserait un trou (derniere sequence : %d). La prochaine lecture refuserait de replier cet agregat."
+                            .formatted(event.aggregateId(), event.sequence(), last));
+        }
+
+        if (append(event)) {
+            return AppendOutcome.APPENDED;
+        }
+
+        // L'ecriture n'a rien fait : la sequence etait prise. Par le MEME evenement, ou par un
+        // autre ? C'est toute la question, et seule la relecture de l'event_id y repond.
+        UUID stored = storedEventId(event.aggregateId(), event.sequence());
+        if (event.eventId().equals(stored)) {
+            return AppendOutcome.DUPLICATE;
+        }
+
+        // CE QUI REND LA RELECTURE FIABLE, et ce n'est pas evident : quand une insertion
+        // concurrente NON COMMITEE occupe la cle, `on conflict do nothing` n'echoue pas et ne la
+        // saute pas — il ATTEND que l'autre transaction se termine, pour savoir si le conflit est
+        // reel (mesure dans OptimisticConcurrencyIT : l'appel reste bloque tant que la transaction
+        // tient). Donc au moment ou l'on arrive ici, plus aucune ecriture concurrente sur cette
+        // cle n'est en vol : si l'instruction n'a rien fait, la ligne en place est COMMITEE et
+        // visible. Un `stored` nul est donc, en principe, impossible.
+        //
+        // On conclut quand meme au conflit dans ce cas plutot que de supposer un doublon : la
+        // seule chose qui pourrait l'expliquer serait une suppression — que ce port n'offre pas —
+        // et le cout de l'erreur n'est pas symetrique. Un conflit de trop fait relire et redecider
+        // l'appelant ; un doublon de trop lui fait croire que son travail est fait, et la decision
+        // est perdue sans un mot.
+        //
+        // Contrepartie de cette attente, a avoir en tete : le controle « optimiste » ne l'est pas
+        // au niveau de la ligne. Deux ecrivains du MEME agregat se serialisent dans la base, et le
+        // chemin d'ecriture etant transactionnel, le second attend la transaction du premier.
+        throw new OptimisticConcurrencyException(event.aggregateId(), event.sequence());
+    }
+
+    private UUID storedEventId(String aggregateId, long sequence) {
+        return jdbc.sql(STORED_EVENT_ID)
+                .param(aggregateId)
+                .param(sequence)
+                .query(UUID.class)
+                .optional()
+                .orElse(null);
     }
 
     @Override
@@ -104,7 +178,7 @@ public class JdbcOrderEventStore implements OrderEventStore {
                 rs.getString("aggregate_id"),
                 rs.getLong("sequence"),
                 rs.getString("event_type"),
-                rs.getObject("event_id", java.util.UUID.class),
+                rs.getObject("event_id", UUID.class),
                 rs.getTimestamp("occurred_at").toInstant(),
                 rs.getString("payload"));
     }

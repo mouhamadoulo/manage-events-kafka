@@ -1359,7 +1359,63 @@ Objectif : `order-service` ne stocke plus un état, mais son histoire.
       *Vérif* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS**, `Total time: 02:28 min`,
       **376 tests unitaires + 107 tests d'intégration, 0 échec** (+17 unitaires : 11 de repli,
       6 de décodage ; +8 d'intégration pour la chaîne complète).
-- [ ] **P8-T3** Contrôle de concurrence optimiste par numéro de séquence attendu.
+- [x] **P8-T3** Contrôle de concurrence optimiste par numéro de séquence attendu. — 2026-12-25
+      **Le mécanisme existait déjà : la clé primaire `(aggregate_id, sequence)`. Ce que cette tâche
+      ajoute n'est pas une protection, c'est une réponse exploitable.** `append` rendait `false`
+      pour deux situations que rien ne distinguait, et dont les suites n'ont rien de commun : le
+      **même** événement réécrit (rejeu, redélivrance — il n'y a rien à faire) ou un **autre**
+      événement qui a pris la place (l'état sur lequel on a décidé est périmé — il faut relire et
+      redécider). Les confondre coûte dans les deux sens, et les deux sont des pièges déjà payés
+      ici : traiter un rejeu en conflit envoie en DLT un événement parfaitement valide **en se
+      faisant passer pour une panne** ; traiter un conflit en rejeu **perd une décision en
+      silence**, l'appelant croyant son travail fait.
+
+      D'où `appendOrConflict` : `APPENDED` / `DUPLICATE` en valeur de retour,
+      `OptimisticConcurrencyException` en exception. **Asymétrie voulue** — un doublon laisse
+      l'appelant continuer, un conflit l'interrompt ; les rendre comme deux valeurs du même enum
+      rendrait trop facile de traiter le conflit comme un cas « déjà fait ».
+
+      **La séquence attendue est portée par le record, et n'est pas passée une seconde fois en
+      paramètre.** Un appelant qui a lu l'agrégat en version `v` écrit en `v + 1` — c'est le champ
+      `version` de P8-T2 qui sert ici. Deux façons de dire la même chose finissent toujours par se
+      contredire.
+
+      **Le refus du trou protège la LECTURE, pas l'écriture.** P8-T2 refuse de replier une histoire
+      discontinue : laisser passer une séquence 3 après une séquence 1 rendrait l'agrégat
+      **illisible**. L'écriture réussirait, et c'est la prochaine lecture qui échouerait — loin
+      d'ici, en accusant le repli, qui n'y est pour rien. Point subtil : ce contrôle fait une
+      lecture **non atomique**, et cela suffit, parce qu'il n'attrape pas une course mais un
+      **défaut d'appelant**. Deux écrivains qui visent tous deux `v+1` passent tous deux ce
+      contrôle — c'est la clé primaire qui tranche ensuite, et c'est son travail. Un écrivain en
+      retard vise une séquence **plus petite** que la borne à jour : il passe aussi, et bute sur la
+      clé. Ce contrôle ne peut donc **jamais** refuser à tort.
+
+      **Ce que la mesure a corrigé, et c'est le vrai apport de la tâche.** J'avais écrit, en
+      commentaire de production, que `on conflict do nothing` *saute* une insertion concurrente non
+      commitée. **C'est faux** : le test écrit pour l'éprouver s'est **bloqué** (`EXIT=124` après
+      420 s). Postgres **attend** que l'autre transaction se termine, pour savoir si le conflit est
+      réel. Deux conséquences, et aucune ne se devinait :
+
+      1. La relecture de contrôle est **fiable par construction**. Quand on y arrive, plus aucune
+         écriture concurrente sur cette clé n'est en vol : si l'instruction n'a rien fait, la ligne
+         en place est commitée et visible. Un `event_id` nul y est donc, en principe, impossible —
+         la branche reste, concluant au conflit, parce que le coût de l'erreur n'est pas symétrique.
+      2. **Le contrôle « optimiste » ne l'est pas au niveau de la ligne.** Deux écrivains du *même*
+         agrégat se sérialisent dans la base, et le chemin d'écriture étant transactionnel, le
+         second attend la **transaction** du premier, pas une instruction.
+
+      Les deux tests à 8 threads **n'atteignent jamais** ce chemin : mesuré, en auto-commit le
+      gagnant a committé avant que les perdants ne relisent (`{DUPLICATE=7, APPENDED=1}`, trois fois
+      sur trois). Une transaction ouverte et jamais commitée le reproduit de façon
+      **déterministe** — l'écrivain est encore bloqué après une seconde, puis conclut au doublon si
+      le gagnant committe, et obtient la place s'il annule. Ce qu'aucune course ne saurait montrer.
+
+      **Ce que cette tâche ne fait PAS** : rien n'appelle encore `appendOrConflict`. Le chemin
+      d'écriture — l'événement et sa ligne d'outbox dans une seule transaction — reste à brancher.
+
+      *Vérif* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS**, `Total time: 02:42 min`,
+      **376 tests unitaires + 119 tests d'intégration, 0 échec** (+12 d'intégration, dont les deux
+      tests déterministes de transaction non commitée).
       *Vérif* : test de deux écritures concurrentes → une seule passe.
 - [ ] **P8-T4** Projection read-model `order_summary` alimentée par les événements.
 - [ ] **P8-T5** `GET /orders/{id}` lit la projection, jamais l'event store.

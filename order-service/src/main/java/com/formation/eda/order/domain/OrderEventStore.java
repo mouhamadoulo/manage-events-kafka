@@ -35,6 +35,30 @@ public interface OrderEventStore {
     boolean append(OrderEventRecord event);
 
     /**
+     * Ajoute un evenement a la sequence <b>attendue</b>, en distinguant les deux raisons pour
+     * lesquelles cela peut ne pas marcher (P8-T3).
+     *
+     * <p>La sequence attendue est portee par le record : un appelant qui a lu l'agregat en version
+     * {@code v} ecrit en {@code v + 1}. Elle n'est pas passee une seconde fois en parametre — deux
+     * facons de dire la meme chose finissent toujours par se contredire.
+     *
+     * <p><b>Ce que cette methode ajoute a {@link #append}, ce n'est pas une protection : c'est une
+     * reponse exploitable.</b> La cle primaire protege deja la sequence. Mais {@code append} rend
+     * {@code false} aussi bien quand l'evenement etait deja la (rejeu : rien a faire) que quand un
+     * <b>autre</b> evenement a gagne la place (l'etat lu est perime : il faut redecider), et ces
+     * deux suites n'ont rien de commun. Les confondre coute dans les deux sens — traiter un rejeu
+     * en conflit envoie en DLT un evenement sain, traiter un conflit en rejeu perd une decision
+     * sans un mot.
+     *
+     * @return {@link AppendOutcome#APPENDED} ou {@link AppendOutcome#DUPLICATE}
+     * @throws OptimisticConcurrencyException si un <b>autre</b> evenement occupe cette sequence
+     * @throws IllegalArgumentException si la sequence laisserait un <b>trou</b> dans l'histoire.
+     *         C'est un defaut de l'appelant, pas une course : l'ecriture reussirait, et c'est la
+     *         prochaine <b>lecture</b> qui echouerait — loin d'ici, et en accusant le repli
+     */
+    AppendOutcome appendOrConflict(OrderEventRecord event);
+
+    /**
      * Toute l'histoire d'un agregat, <b>triee par sequence croissante</b>.
      *
      * @return vide si l'agregat n'a pas d'histoire. Ce n'est pas une erreur : c'est la reponse a
