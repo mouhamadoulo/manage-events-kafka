@@ -40,7 +40,9 @@ function Measure-Model {
         }
         $startup = $chrono.Elapsed.TotalSeconds
         Start-Sleep -Seconds 6
-        Invoke-RestMethod "http://localhost:$Port/stats/reset" | Out-Null
+        # POST depuis le 2026-12-25 : /stats/reset change un etat, et un GET qui mute est
+        # declenchable par une simple balise <img> sur une page ouverte sur cette machine.
+        Invoke-RestMethod -Method Post "http://localhost:$Port/stats/reset" | Out-Null
 
         foreach ($i in 1..$Orders) {
             $body = @{
