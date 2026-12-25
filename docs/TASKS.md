@@ -1225,7 +1225,7 @@ Objectif : comprendre ce que l'EOS couvre vraiment, et ce qu'il coûte.
 
 Objectif : `order-service` ne stocke plus un état, mais son histoire.
 
-- [x] **P8-T1** Event store : table `order_events` (`aggregate_id`, `sequence`, `event_type`, `payload`), contrainte d'unicité `(aggregate_id, sequence)`. — 2026-12-25
+- [x] **P8-T1** Event store : table `order_events` (`aggregate_id`, `sequence`, `event_type`, `payload`), contrainte d'unicité `(aggregate_id, sequence)`. — 2026-12-25, commit [`c4c69cb`](../../../commit/c4c69cbe829c17cc4756d10a9214c1da1c2b5c8d)
       **La contrainte d'unicité demandée est la CLÉ PRIMAIRE, et c'est une décision, pas un raccourci.**
       Le réflexe aurait été un `id bigserial primary key` plus un `unique (aggregate_id, sequence)` à
       côté — c'est exactement la forme qui a cassé `shipment` en phase 6 : `on conflict (x) do nothing`
