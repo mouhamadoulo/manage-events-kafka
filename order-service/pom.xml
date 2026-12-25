@@ -76,6 +76,18 @@
             <artifactId>spring-boot-starter-kafka-test</artifactId>
             <scope>test</scope>
         </dependency>
+        <!--
+          MockMvc n'est PAS dans spring-boot-starter-test sous Boot 4 : les auto-configurations de
+          test sont decoupees en modules, comme Flyway (CLAUDE.md §5). @WebMvcTest vit dans
+          org.springframework.boot.webmvc.test.autoconfigure, apporte par ce starter — et non dans
+          org.springframework.boot.test.autoconfigure.web.servlet que donnent tous les exemples
+          Boot 2/3. Deja paye sur notification-service en P7.
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-webmvc-test</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>

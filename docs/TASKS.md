@@ -1496,7 +1496,81 @@ Objectif : `order-service` ne stocke plus un état, mais son histoire.
       *Vérif* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS**, `Total time: 02:45 min`,
       **381 tests unitaires + 139 tests d'intégration, 0 échec** (+5 unitaires d'aplatissement,
       +20 d'intégration : 10 pour la table et sa garde monotone, 10 pour la chaîne complète).
-- [ ] **P8-T5** `GET /orders/{id}` lit la projection, jamais l'event store.
+- [x] **P8-T5** `GET /orders/{id}` lit la projection, jamais l'event store. — 2026-12-25
+      **Il n'existait aucun `GET /orders/{id}` avant cette tâche.** `order-service` n'exposait que
+      le `POST`. La tâche crée donc le endpoint, et elle le crée directement du bon côté — ce qui
+      évite au passage d'avoir à migrer un lecteur qui aurait lu la table `orders` de la saga.
+
+      **Le 404 ne tranche pas, et c'est le point le plus important de la tâche.** Le client vient
+      peut-être de recevoir un `202` sur son `POST` : sa commande existe, elle est durable, et la
+      lecture ne le sait pas encore. « Cette commande n'existe pas » et « la lecture n'a pas encore
+      rattrapé l'écriture » donnent la **même** réponse, et le côté lecture ne peut pas les
+      distinguer — par construction, puisqu'il ne consulte pas l'event store. Le `ProblemDetail`
+      énonce donc les **deux** possibilités au lieu d'en choisir une. Dire « je ne sais pas » est
+      plus utile au client qu'une certitude inventée : lui sait s'il vient de poster.
+
+      **Pourquoi ne pas lever l'ambiguïté en consultant l'event store**, ce qui serait trivial :
+      cela recouplerait les deux côtés que la phase sépare, ferait dépendre le chemin de lecture du
+      chemin d'écriture, et mettrait sur le `GET` le plus fréquent — celui qui ne trouve rien, donc
+      celui qu'on répète — la lecture la plus chère. Pas de `Retry-After` non plus : il promettrait
+      un délai au bout duquel la commande serait là, et une commande qui n'existe pas n'apparaîtra
+      jamais.
+
+      **Un contrôleur séparé de `OrderController`, qui sert pourtant le même chemin.** Les deux
+      côtés n'ont aucune dépendance commune : l'écriture connaît `PlaceOrderService`, la lecture ne
+      connaît que `OrderSummaryStore`. Les fondre réunirait les deux jeux de dépendances, et le
+      garde-fou ci-dessous n'aurait plus rien à garder — il suffirait qu'un champ existe pour qu'il
+      soit à portée de main. La séparation de CQRS se câble, elle n'est pas seulement conceptuelle.
+
+      **« La lecture ne touche jamais l'event store » est vérifié, pas commenté.** C'est l'exigence
+      même de la tâche, et elle a la forme exacte d'un invariant qui se perd : rien dans le
+      compilateur ne relie les deux côtés, donc rien n'empêche une prochaine tâche d'injecter
+      `EventSourcedOrders` « juste pour distinguer un 404 d'un retard ». Le dépôt a déjà payé qu'une
+      constante avec un commentaire « doit rester égale à » est un invariant **non** vérifié qui se
+      présente comme une vérification. Le fait est donc dérivé de la **classe compilée** : le test
+      lit le bytecode de `OrderQueryController` et assert qu'il ne **nomme** aucun type du côté
+      écriture. Cela couvre l'injection par constructeur, par champ, un appel statique ou une
+      variable locale. Ce que cela ne couvre pas, et c'est dit dans le test : un bean intermédiaire
+      qui, lui, lirait l'event store. Ce second point est tenu par un test distinct, qui vérifie
+      qu'un `GET` n'appelle **jamais** `save()` ni `clear()` — le réflexe « la projection manque,
+      projetons-la à la volée » ferait de la lecture un chemin d'écriture et rendrait le temps de
+      réponse proportionnel à la longueur de l'histoire.
+
+      **Un type de réponse distinct de `OrderSummary`**, alors qu'il en est la copie presque exacte :
+      la projection est libre de changer avec le domaine, le contrat HTTP ne l'est pas. Servir le
+      record du domaine ferait de chaque champ ajouté une modification silencieuse de l'API, et d'un
+      champ renommé une rupture pour tous les clients — sans qu'une ligne de la couche API ne change.
+      Même raisonnement que « jamais d'entité JPA dans un topic » (§4), appliqué à HTTP.
+
+      **`version` est exposé, `updated_at` ne l'est pas.** La version dit au client combien
+      d'événements la réponse reflète : c'est un fait du domaine, sur lequel il peut raisonner.
+      L'horodatage de la projection dit quand le projecteur est passé — une information
+      d'exploitation, qui mesure le lag (P8-T9) et a sa place dans les métriques, pas dans la
+      réponse d'un client qui n'en peut rien faire.
+
+      **Deux pièges payés en route.** (1) `@WebMvcTest` **ne tient pas** sur ce service : la tranche
+      web ne configure pas Kafka, et les configurations de `common-kafka` importées exigent un
+      `ProducerFactory` — contexte en échec sur `No qualifying bean of type ProducerFactory`. La
+      forme qui marche est le contexte complet avec les quatre propriétés d'`OrderServiceApplicationTest`,
+      dont les deux `initial-delay=1h` **sans lesquelles ce test publierait les lignes d'outbox en
+      attente de la base de développement et annulerait ses commandes en attente**. (2) Une
+      `ErrorResponseException` levée telle quelle donne bien le statut, mais son **corps** dépend
+      d'un `@ControllerAdvice` que ce service n'a pas : le client recevrait un 404 muet, soit
+      exactement l'ambiguïté que le détail existe pour lever à moitié. Le 404 passe donc par un
+      `@ExceptionHandler` local rendant un `ProblemDetail`, la forme déjà en place dans
+      `OrderController`.
+
+      **Le test d'échelle ne peut pas passer par `jsonPath`.** Un montant sérialisé en `120.0` reste
+      un JSON valide et un nombre juste, et `jsonPath` compare après conversion : il ne verrait pas
+      la différence. L'assertion porte donc sur la **chaîne** du corps (`"totalAmount":120.00`).
+
+      **Ce que cette tâche ne fait PAS** : rien n'alimente encore la projection en production, donc
+      ce endpoint rend 404 pour toutes les commandes existantes. C'est cohérent — et c'est
+      exactement ce que la reconstruction de P8-T6 servira à corriger pour le passé.
+
+      *Vérif* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS**, `Total time: 02:51 min`,
+      **389 tests unitaires + 139 tests d'intégration, 0 échec** (+8 unitaires : 5 pour le endpoint,
+      2 pour l'isolation du côté lecture, 1 pour le câblage des deux côtés).
 - [ ] **P8-T6** Endpoint de reconstruction de projection : purge + rejeu depuis l'offset 0.
       *Vérif* : supprimer la table de projection, rejouer, retrouver le même état.
 - [ ] **P8-T7** Snapshots tous les N événements, pour éviter le rejeu intégral.
