@@ -1090,7 +1090,7 @@ Objectif : comprendre ce que l'EOS couvre vraiment, et ce qu'il coûte.
       moteur Docker était mort depuis P7-T1, d'abord parce que le service WSL répondait
       `RPC_S_CALL_FAILED`, puis parce que les arrêts forcés avaient laissé des sockets AF_UNIX orphelines que
       plus rien ne pouvait supprimer (piège §5).
-- [x] **P7-T5** Mesurer le coût : débit avec et sans transactions. — 2026-12-25
+- [x] **P7-T5** Mesurer le coût : débit avec et sans transactions. — 2026-12-25, commit [`6f99830`](../../../commit/6f9983056d9f02587df5dec89b161e3443d8d521)
       **Une transaction coûte environ 2 ms, et ce coût ne dépend pas du nombre de records qu'elle
       contient.** Tout le reste du tableau découle de cette seule phrase. Le coût est **fixe par
       transaction** — un `AddPartitionsToTxn`, un `EndTxn`, et un marqueur de contrôle écrit par le
