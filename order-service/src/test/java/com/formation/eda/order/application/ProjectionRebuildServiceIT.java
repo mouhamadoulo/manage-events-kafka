@@ -197,19 +197,36 @@ class ProjectionRebuildServiceIT {
     }
 
     @Test
-    @DisplayName("reconstruire sur un event store VIDE vide la projection")
-    void rebuildingOnAnEmptyStoreEmptiesTheProjection() {
-        // Ce n'est pas un defaut : la projection ne contient rien qui ne soit derive. Si l'histoire
-        // est vide, la projection doit l'etre. Mais c'est a savoir avant d'appeler le endpoint sur
-        // une base dont l'event store n'est pas encore alimente — ce qui est le cas aujourd'hui.
+    @DisplayName("un event store VIDE face a une projection peuplee : reconstruction REFUSEE")
+    void anEmptyStoreAgainstAPopulatedProjectionIsRefused() {
+        // Garde-fou ajoute apres revue de securite, et il corrige un vrai defaut que la premiere
+        // version de ce test consacrait comme un comportement voulu.
+        //
+        // La doctrine « la projection ne contient rien qui ne soit derive » rend la purge anodine —
+        // SAUF tant que rien n'alimente l'event store, ce qui est le cas aujourd'hui. Purger la
+        // projection des commandes de la base de developpement la detruirait pour de bon : la
+        // reconstruction n'aurait rien a rejouer. C'est, en l'etat, le seul chemin de perte de
+        // donnees de ce service, et il se presentait comme un succes (« aggregates: 0 »).
         summaries.save(new OrderSummary("order-orpheline", "customer-7", OrderStatus.COMPLETED,
                 new BigDecimal("120.00"), "EUR", 2, "shipment-1", null, 2));
 
+        assertThatThrownBy(() -> rebuilder.rebuildAll())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("n'a pas ete touchee");
+
+        assertThat(summaries.find("order-orpheline")).isPresent();
+    }
+
+    @Test
+    @DisplayName("deux fois vide est un succes, et non un refus")
+    void anEmptyStoreAndAnEmptyProjectionSucceeds() {
+        // Le garde-fou ne doit mordre que sur la destruction. Sans rien a detruire, une
+        // reconstruction sur une base vierge est une operation parfaitement normale — un refus ici
+        // ferait echouer le premier appel de n'importe quelle installation neuve.
         RebuildReport report = rebuilder.rebuildAll();
 
         assertThat(report.aggregates()).isZero();
-        assertThat(report.purged()).isEqualTo(1);
-        assertThat(summaries.find("order-orpheline")).isEmpty();
+        assertThat(report.purged()).isZero();
     }
 
     @Test

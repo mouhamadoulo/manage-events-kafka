@@ -1629,10 +1629,22 @@ Objectif : `order-service` ne stocke plus un état, mais son histoire.
       système qui interdit l'opération. Un 500 dirait « mon service a un bug » et laisserait croire
       à un état indéterminé.
 
-      **À savoir avant d'appeler ce endpoint aujourd'hui** : reconstruire sur un event store **vide**
-      vide la projection. Ce n'est pas un défaut — la projection ne contient rien qui ne soit dérivé
-      — mais rien n'alimente encore `order_events`, donc cet appel ne peut, pour l'instant, que
-      rendre `aggregates: 0`.
+      **Correction après revue (2026-12-25, même journée)** : la première version considérait comme
+      *voulu* que reconstruire sur un event store **vide** vide la projection, au motif que « la
+      projection ne contient rien qui ne soit dérivé ». C'était faux **tant que rien n'alimente
+      l'event store** : les commandes de la base de développement n'ont aucun événement, donc purger
+      leur projection la détruirait pour de bon — la reconstruction n'aurait rien à rejouer. C'était,
+      en l'état, le **seul chemin de perte de données** de ce service, et il se présentait comme un
+      succès (`aggregates: 0`). Un test le consacrait même comme comportement attendu. La
+      reconstruction est désormais **refusée** quand l'event store est vide et la projection non
+      vide ; deux fois vide reste un succès, sans quoi le premier appel de toute installation neuve
+      échouerait. Le garde-fou disparaîtra de lui-même le jour où la saga écrira dans l'event store.
+
+      **Pourquoi la vérification a lieu AVANT la purge, et non par rollback.** Purger puis annuler
+      par exception aurait été plus court, et la transaction unique l'aurait permis — mais les tests
+      construisent le service au `new`, donc **sans proxy Spring et sans transaction du tout**
+      (CLAUDE.md §5). Le garde-fou aurait passé pour un garde-fou en étant un effacement, et le test
+      l'aurait prouvé « vert ». D'où `OrderSummaryStore.count()`, et la vérification en amont.
 
       *Vérif* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS**, `Total time: 02:55 min`,
       **392 tests unitaires + 146 tests d'intégration, 0 échec**. Dont la vérification demandée :

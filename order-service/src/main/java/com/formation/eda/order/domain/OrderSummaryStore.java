@@ -42,4 +42,15 @@ public interface OrderSummaryStore {
      * @return le nombre de lignes effacees
      */
     int clear();
+
+    /**
+     * Le nombre de lignes de projection, sans les lire.
+     *
+     * <p><b>WHY une requete de comptage plutot que de se fier au retour de {@link #clear()}</b> :
+     * un garde-fou qui purge d'abord et annule ensuite par rollback n'est pas testable la ou les
+     * tests construisent le service au {@code new}, donc <b>sans proxy Spring et sans transaction
+     * du tout</b> (CLAUDE.md §5). Il passerait pour un garde-fou en etant un effacement. La
+     * verification doit donc avoir lieu <b>avant</b> la purge.
+     */
+    int count();
 }

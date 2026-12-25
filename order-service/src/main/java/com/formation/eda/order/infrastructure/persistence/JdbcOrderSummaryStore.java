@@ -63,6 +63,8 @@ public class JdbcOrderSummaryStore implements OrderSummaryStore {
 
     private static final String CLEAR = "delete from order_summary";
 
+    private static final String COUNT = "select count(*) from order_summary";
+
     private final JdbcClient jdbc;
 
     public JdbcOrderSummaryStore(JdbcClient jdbc) {
@@ -95,6 +97,11 @@ public class JdbcOrderSummaryStore implements OrderSummaryStore {
     @Override
     public int clear() {
         return jdbc.sql(CLEAR).update();
+    }
+
+    @Override
+    public int count() {
+        return jdbc.sql(COUNT).query(Integer.class).single();
     }
 
     private static OrderSummary toSummary(ResultSet rs, int rowNum) throws java.sql.SQLException {

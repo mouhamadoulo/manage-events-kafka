@@ -109,6 +109,24 @@ public class ProjectionRebuildService {
                             + "la projection n'a pas ete touchee").formatted(MAX_AGGREGATES_PER_REBUILD));
         }
 
+        // GARDE-FOU AJOUTE APRES REVUE : un event store vide face a une projection peuplee.
+        //
+        // La doctrine « la projection ne contient rien qui ne soit derive » rend la purge anodine —
+        // SAUF tant que rien n'alimente l'event store. Aujourd'hui les commandes de la base de
+        // developpement n'ont aucun evenement : purger leur projection la detruirait pour de bon,
+        // puisque la reconstruction n'aurait rien a rejouer. Le cas est donc, en l'etat, le seul
+        // chemin de PERTE DE DONNEES de ce service, et il se presentait comme un succes.
+        //
+        // Il disparaitra de lui-meme le jour ou la saga ecrira dans l'event store : une projection
+        // peuplee aura alors toujours des evenements derriere elle.
+        int existing = summaries.count();
+        if (ids.isEmpty() && existing > 0) {
+            throw new IllegalStateException(
+                    ("l'event store est vide alors que la projection contient %d lignes : "
+                            + "reconstruction refusee, elle les effacerait sans pouvoir les "
+                            + "reconstruire. La projection n'a pas ete touchee.").formatted(existing));
+        }
+
         int purged = summaries.clear();
 
         int projected = 0;
