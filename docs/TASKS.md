@@ -1571,7 +1571,7 @@ Objectif : `order-service` ne stocke plus un état, mais son histoire.
       *Vérif* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS**, `Total time: 02:51 min`,
       **389 tests unitaires + 139 tests d'intégration, 0 échec** (+8 unitaires : 5 pour le endpoint,
       2 pour l'isolation du côté lecture, 1 pour le câblage des deux côtés).
-- [x] **P8-T6** Endpoint de reconstruction de projection : purge + rejeu depuis l'offset 0. — 2026-12-25
+- [x] **P8-T6** Endpoint de reconstruction de projection : purge + rejeu depuis l'offset 0. — 2026-12-25, commit [`b799588`](../../../commit/b799588ca93f0e716e9b802dddde4a26cb3c1a13)
       **POURQUOI PURGER, alors que reprojeter suffirait en apparence — et c'est la découverte de la
       tâche.** La garde monotone de P8-T4 (`where order_summary.version < excluded.version`) est ce
       qui rend la projection idempotente, et c'est **exactement** ce qui rend une réparation sur
