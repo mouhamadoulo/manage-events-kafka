@@ -1175,7 +1175,7 @@ Objectif : comprendre ce que l'EOS couvre vraiment, et ce qu'il coûte.
       gardes de profil du banc).
       Mesures menées sur l'infra réelle, 24 essais de production (6 scénarios × 4) et 4 relectures
       complètes du log ; chiffres ci-dessus repris tels quels de la sortie de `/lab/eos/sweep`.
-- [x] **P7-T6** `docs/patterns/07-transactions-exactly-once.md` : pourquoi l'EOS ne couvre pas les effets de bord externes (mail, appel HTTP). — 2026-12-25
+- [x] **P7-T6** `docs/patterns/07-transactions-exactly-once.md` : pourquoi l'EOS ne couvre pas les effets de bord externes (mail, appel HTTP). — 2026-12-25, commit [`f7d3ce5`](../../../commit/f7d3ce5dead84b8e8293bd969017375262f52f7e)
       **Le mot promet une chose et en livre une autre**, et c'est la fiche entière. Ce qu'« exactly-once »
       fait entendre : *l'effet se produit exactement une fois*. Ce que Kafka garantit : *les records d'une
       transaction sont visibles en tout-ou-rien pour un lecteur qui le demande, et les offsets consommés se
