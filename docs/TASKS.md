@@ -1417,7 +1417,7 @@ Objectif : `order-service` ne stocke plus un état, mais son histoire.
       **376 tests unitaires + 119 tests d'intégration, 0 échec** (+12 d'intégration, dont les deux
       tests déterministes de transaction non commitée).
       *Vérif* : test de deux écritures concurrentes → une seule passe.
-- [x] **P8-T4** Projection read-model `order_summary` alimentée par les événements. — 2026-12-25
+- [x] **P8-T4** Projection read-model `order_summary` alimentée par les événements. — 2026-12-25, commit [`5ecceb2`](../../../commit/5ecceb253e2015526f1fe78ac4d6e4be45243691)
       **La décision structurante de cette tâche est celle qu'on ne voit pas dans la table : il n'y a
       PAS de curseur global.** Le réflexe est de retenir « jusqu'où la projection a lu » dans
       `order_events`, par un `recorded_at` ou un identifiant global. C'est faux ici, et pour la
