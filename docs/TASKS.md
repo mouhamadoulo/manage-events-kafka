@@ -1090,7 +1090,91 @@ Objectif : comprendre ce que l'EOS couvre vraiment, et ce qu'il coûte.
       moteur Docker était mort depuis P7-T1, d'abord parce que le service WSL répondait
       `RPC_S_CALL_FAILED`, puis parce que les arrêts forcés avaient laissé des sockets AF_UNIX orphelines que
       plus rien ne pouvait supprimer (piège §5).
-- [ ] **P7-T5** Mesurer le coût : débit avec et sans transactions.
+- [x] **P7-T5** Mesurer le coût : débit avec et sans transactions. — 2026-12-25
+      **Une transaction coûte environ 2 ms, et ce coût ne dépend pas du nombre de records qu'elle
+      contient.** Tout le reste du tableau découle de cette seule phrase. Le coût est **fixe par
+      transaction** — un `AddPartitionsToTxn`, un `EndTxn`, et un marqueur de contrôle écrit par le
+      coordinateur **pour chaque partition touchée** — donc le coût *par record* est
+      `2 ms / txSize`. Citer « le débit avec transactions » sans dire combien de records il y a dans
+      une transaction, c'est citer un nombre au hasard entre 507 et 256 410.
+
+      **Mesures, infra réelle** (`shop.lab.throughput.v1`, 3 partitions, 20 000 records par essai,
+      valeur de 200 octets, compression désactivée, 1 essai d'échauffement + 3 essais mesurés) :
+
+      | Scénario | `acks` | idempotence | tx / essai | médiane msg/s | dispersion | coût vs témoin |
+      |---|---|---|---|---|---|---|
+      | `PLAIN` | `1` | non | — | **250 000** | 37 % | — |
+      | `IDEMPOTENT` *(témoin)* | `all` | oui | — | **253 164** | 10 % | — |
+      | `TRANSACTIONAL` txSize=1 | `all` | oui | 20 000 | **507** | 14 % | **−99,8 %** |
+      | `TRANSACTIONAL` txSize=10 | `all` | oui | 2 000 | **4 903** | 19 % | **−98 %** |
+      | `TRANSACTIONAL` txSize=100 | `all` | oui | 200 | **46 838** | 2 % | **−81 %** |
+      | `TRANSACTIONAL` txSize=1000 | `all` | oui | 20 | **256 410** | 45 % | **0 %**, dans le bruit |
+
+      Le coût par transaction déduit de la pente est remarquablement plat : **1,85 ms** (txSize=1,
+      20 000 transactions en 36 999 ms), **1,90 ms** (txSize=10), **2,13 ms** (txSize=100). À
+      txSize=1000 il n'est plus mesurable : 20 transactions × 2 ms = 40 ms à comparer aux ~79 ms que
+      coûtent déjà les 20 000 records eux-mêmes.
+
+      **Le point d'équilibre se calcule.** Un record coûte `1 / 253 164 s` = **3,95 µs** ; l'en-tête
+      d'une transaction coûte `2 000 µs / txSize` par record. Les deux s'égalisent à
+      **txSize ≈ 500**. Au-delà, les transactions sont gratuites ; en deçà, elles dominent tout.
+      Ce seuil n'est pas une curiosité : la saga commite **une transaction par lot de poll**, et
+      `max.poll.records` vaut **500** par défaut — personne ne l'a réglé dans ce dépôt. Le pattern
+      consume-process-produce de P7-T2 tombe donc, par accident de configuration, exactement au
+      point où l'EOS cesse de se payer. **Une transaction par événement** — le réflexe naturel quand
+      on veut « être sûr » — plafonnerait le service à **507 msg/s**, soit 500 fois moins.
+
+      **« Sans transactions » ne désigne pas un scénario, mais deux, et c'est la décision de méthode
+      la plus importante de cette tâche.** Un producteur transactionnel **force**
+      `enable.idempotence=true`, donc `acks=all`, `retries>0` et `max.in.flight<=5`. Comparer un
+      producteur transactionnel à un producteur par défaut aurait donc mis sur le dos des
+      transactions le coût de la **durabilité** et de la **déduplication**. D'où un témoin
+      (`IDEMPOTENT`) qui ne diffère de `TRANSACTIONAL` que par les transactions, et un plancher
+      (`PLAIN`) pour voir ce que la durabilité coûte séparément. Réponse : **rien de mesurable ici**
+      — 250 000 contre 253 164 msg/s, soit moins que la dispersion de `PLAIN` lui-même. **C'est un
+      résultat local, pas une vérité** : avec `replication.factor=1` sur un broker unique en
+      loopback, `acks=all` n'attend qu'un seul fsync sans aucun réseau. Sur un cluster à 3
+      réplicas, cet écart serait le premier à réapparaître.
+
+      **Côté consumer, `read_committed` ne coûte rien — tant que rien n'est en cours.** Relecture
+      complète du même log (483 500 records, 3 partitions), deux fois chaque niveau :
+
+      | Niveau d'isolation | Records livrés | Durée | Débit |
+      |---|---|---|---|
+      | `read_uncommitted` | 483 500 | 1 299 / 1 143 ms | 372 209 / 423 009 rec/s |
+      | `read_committed` | 483 500 | 1 108 / 1 110 ms | 436 371 / 435 585 rec/s |
+
+      Comptes **identiques**, débits identiques au bruit près — et l'ordre est même inversé, ce qui
+      dit seulement que l'écart est nul. Les marqueurs de contrôle occupent le log mais ne sont
+      jamais livrés au client. **Le coût de `read_committed` n'est pas un coût de débit, c'est un
+      coût d'attente, et il est conditionnel** : il n'apparaît qu'au moment où une transaction est
+      ouverte — les 23 s mesurées en P7-T4. Un banc de débit ne peut pas le voir ; c'est pour cela
+      que les deux tâches étaient nécessaires.
+
+      **Outillage** : `LabEosBenchmarkController` (`@Profile("lab")`), `/lab/eos/{produce,sweep,read}`,
+      et `ThroughputStats`, qui rend la **dispersion** obligatoire à lire. Le piège de la phase 3 est
+      une erreur de conclusion, pas de calcul — « la dispersion entre essais d'un même scénario
+      dépasse souvent l'écart entre scénarios » — et il s'est vérifié ici : la pire dispersion
+      interne est de **45 %**, donc l'écart `PLAIN` → `IDEMPOTENT` (1 %) ne veut **rien dire**, alors
+      que celui vers txSize=100 (81 %) en veut un. La réponse de `/sweep` porte cet avertissement
+      dans son propre corps. Échauffement obligatoire par défaut (`warmup=1`), médiane et non
+      moyenne, et producteur créé **hors** de la zone chronométrée puisque `createProducer()` appelle
+      déjà `initTransactions()`. Topic de banc **séparé** de celui de P7-T4 : 483 500 records y
+      rendraient illisible le topic où l'on compte des offsets à la main. 3 partitions et non 1,
+      sinon un commit n'écrirait qu'un marqueur au lieu de trois et sous-estimerait ce qu'on mesure.
+      Script : `infra/experiments/p7-t5-eos-debit.ps1`.
+
+      **Infra réparée d'abord**, et le remède de la phase 7 n'a pas suffi : `cmd /c rmdir /s /q` sur
+      les dossiers de sockets AF_UNIX orphelines a échoué à son tour, Docker pourtant arrêté et WSL
+      éteint. Ce qui marche est de **renommer le dossier parent** — le renommage d'un dossier
+      réussit là où la suppression de la socket qu'il contient échoue, et renommer la socket
+      elle-même échoue aussi. Complété dans `CLAUDE.md` §5.
+
+      *Vérif* : `./mvnw clean verify` → **BUILD SUCCESS**, `Total time: 01:28 min`, **356 tests,
+      0 échec** (346 en P7-T4, plus les 10 de cette tâche : 8 sur `ThroughputStats`, et les deux
+      gardes de profil du banc).
+      Mesures menées sur l'infra réelle, 24 essais de production (6 scénarios × 4) et 4 relectures
+      complètes du log ; chiffres ci-dessus repris tels quels de la sortie de `/lab/eos/sweep`.
 - [ ] **P7-T6** `docs/patterns/07-transactions-exactly-once.md` : pourquoi l'EOS ne couvre pas les effets de bord externes (mail, appel HTTP).
 
 ---

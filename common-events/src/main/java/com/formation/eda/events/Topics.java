@@ -77,6 +77,21 @@ public final class Topics {
      */
     public static final String LAB_TRANSACTIONS = "shop.lab.transactions.v1";
 
+    /**
+     * Topic du banc de mesure du cout de l'exactly-once (phase 7, P7-T5).
+     * <b>Aucun evenement metier ne passe par la.</b>
+     *
+     * <p>WHY un topic distinct de {@link #LAB_TRANSACTIONS} : le banc y ecrit des centaines de
+     * milliers de records, et {@code LAB_TRANSACTIONS} est le topic ou l'on compte des offsets a la
+     * main pour observer un LSO fige. Les melanger rendrait P7-T4 inrejouable.
+     *
+     * <p>WHY 3 partitions et non 1 : le commit d'une transaction ecrit un marqueur de controle
+     * <b>par partition touchee</b>, et c'est une part du cout que P7-T5 doit chiffrer. Mesurer sur
+     * une seule partition rendrait un cout artificiellement bas — et comme les topics metier en ont
+     * 3, ce serait un chiffre sans rapport avec celui qu'on paie en production.
+     */
+    public static final String LAB_THROUGHPUT = "shop.lab.throughput.v1";
+
     /** Topic de rejeu etage (phase 4). {@code n} commence a 1. */
     public static String retry(String topic, int n) {
         return topic + ".retry-" + n;

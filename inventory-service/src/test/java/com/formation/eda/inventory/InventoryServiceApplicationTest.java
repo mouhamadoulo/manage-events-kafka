@@ -16,6 +16,7 @@ import org.springframework.context.ApplicationContext;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.core.ProducerFactory;
+import com.formation.eda.inventory.api.LabEosBenchmarkController;
 import com.formation.eda.inventory.api.LabTransactionController;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.jdbc.support.JdbcTransactionManager;
@@ -258,6 +259,16 @@ class InventoryServiceApplicationTest {
         // partition. Un @Profile oublie ne casse rien et ne se voit nulle part : l'endpoint repond,
         // simplement. C'est exactement le genre de porte qu'il faut fermer par un test.
         assertThat(context.getBeansOfType(LabTransactionController.class)).isEmpty();
+    }
+
+    @Test
+    @DisplayName("le banc de mesure P7-T5 est ABSENT hors profil lab")
+    void theEosBenchmarkIsAbsentWithoutTheLabProfile() {
+        // Meme raison que ci-dessus, en pire sur un point : /lab/eos/sweep ecrit par defaut
+        // 20 000 records par essai et par scenario, soit des centaines de milliers de records par
+        // appel. Un @Profile oublie laisserait un service deploye exposer, sans authentification,
+        // de quoi saturer un broker depuis une seule requete HTTP.
+        assertThat(context.getBeansOfType(LabEosBenchmarkController.class)).isEmpty();
     }
 
     @Test

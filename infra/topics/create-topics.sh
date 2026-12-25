@@ -37,6 +37,7 @@ create_topic() {
     "${cfg[@]}" > /dev/null
 }
 
+ONE_DAY=86400000
 SEVEN_DAYS=604800000
 THIRTY_DAYS=2592000000
 
@@ -57,6 +58,15 @@ create_topic "shop.order.store.v1"      3 compact
 # courte : on y abandonne des records et on y laisse des transactions pendantes expres.
 echo "Laboratoire transactions (phase 7) :"
 create_topic "shop.lab.transactions.v1" 1 delete "${SEVEN_DAYS}"
+
+# Banc de mesure du cout de l'exactly-once (phase 7, P7-T5). 3 partitions, comme les topics
+# metier : le commit d'une transaction ecrit un marqueur PAR PARTITION touchee, donc mesurer sur
+# une seule partition sous-estimerait le cout qu'on cherche a chiffrer. Topic SEPARE du
+# laboratoire P7-T4 : le banc y ecrit des centaines de milliers de records, ce qui rendrait
+# illisible un topic ou l'on va compter des offsets a la main. Retention 1 jour : ces records
+# n'ont aucune valeur passe la mesure.
+echo "Banc de mesure EOS (phase 7) :"
+create_topic "shop.lab.throughput.v1" 3 delete "${ONE_DAY}"
 
 echo "Retry + DLT (phase 4) :"
 for base in shop.order.events.v1 shop.payment.events.v1 shop.inventory.events.v1 shop.shipping.events.v1; do

@@ -9,6 +9,7 @@ $Container = if ($env:KAFKA_CONTAINER) { $env:KAFKA_CONTAINER } else { 'kafka' }
 $Bootstrap = if ($env:KAFKA_BOOTSTRAP) { $env:KAFKA_BOOTSTRAP } else { 'localhost:19092' }
 $Kt = '/opt/kafka/bin/kafka-topics.sh'
 
+$OneDay = 86400000
 $SevenDays = 604800000
 $ThirtyDays = 2592000000
 
@@ -56,6 +57,15 @@ New-KafkaTopic 'shop.order.store.v1'      3 'compact'
 # abandonne des records et on y laisse des transactions pendantes expres.
 Write-Host 'Laboratoire transactions (phase 7) :'
 New-KafkaTopic 'shop.lab.transactions.v1' 1 'delete' $SevenDays
+
+# Banc de mesure du cout de l'exactly-once (phase 7, P7-T5). 3 partitions, comme les topics
+# metier : le commit d'une transaction ecrit un marqueur PAR PARTITION touchee, donc mesurer sur
+# une seule partition sous-estimerait le cout qu'on cherche a chiffrer. Topic SEPARE du
+# laboratoire P7-T4 : le banc y ecrit des centaines de milliers de records, ce qui rendrait
+# illisible un topic ou l'on va compter des offsets a la main. Retention 1 jour : ces records
+# n'ont aucune valeur passe la mesure.
+Write-Host 'Banc de mesure EOS (phase 7) :'
+New-KafkaTopic 'shop.lab.throughput.v1' 3 'delete' $OneDay
 
 Write-Host 'Retry + DLT (phase 4) :'
 foreach ($base in @('shop.order.events.v1', 'shop.payment.events.v1', 'shop.inventory.events.v1', 'shop.shipping.events.v1')) {
