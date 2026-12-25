@@ -1359,7 +1359,7 @@ Objectif : `order-service` ne stocke plus un état, mais son histoire.
       *Vérif* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS**, `Total time: 02:28 min`,
       **376 tests unitaires + 107 tests d'intégration, 0 échec** (+17 unitaires : 11 de repli,
       6 de décodage ; +8 d'intégration pour la chaîne complète).
-- [x] **P8-T3** Contrôle de concurrence optimiste par numéro de séquence attendu. — 2026-12-25
+- [x] **P8-T3** Contrôle de concurrence optimiste par numéro de séquence attendu. — 2026-12-25, commit [`8c780f3`](../../../commit/8c780f3ee02b230f80f5609a1a34b10d0ae8cc5b)
       **Le mécanisme existait déjà : la clé primaire `(aggregate_id, sequence)`. Ce que cette tâche
       ajoute n'est pas une protection, c'est une réponse exploitable.** `append` rendait `false`
       pour deux situations que rien ne distinguait, et dont les suites n'ont rien de commun : le
