@@ -82,6 +82,25 @@ public class JdbcOrderEventStore implements OrderEventStore {
                and sequence = ?
             """;
 
+    /**
+     * Le balayage des agregats, pour une reconstruction complete (P8-T6).
+     *
+     * <p>{@code distinct} sur une colonne non indexee a elle seule : c'est un parcours de toute la
+     * table, et il n'y a pas moyen de faire mieux — Postgres ne sait pas parcourir un index en
+     * sautant les doublons (pas de <i>loose index scan</i>). L'index de rejeu
+     * {@code (recorded_at, aggregate_id, sequence)} ne sert donc PAS cette requete. C'est accepte :
+     * une reconstruction est, par nature, une operation qui lit tout.
+     *
+     * <p>L'{@code order by} n'est pas decoratif non plus : il rend deux reconstructions successives
+     * comparables, et un rapport d'echec lisible.
+     */
+    private static final String AGGREGATE_IDS = """
+            select distinct aggregate_id
+              from order_events
+             order by aggregate_id
+             limit ?
+            """;
+
     private final JdbcClient jdbc;
 
     public JdbcOrderEventStore(JdbcClient jdbc) {
@@ -171,6 +190,17 @@ public class JdbcOrderEventStore implements OrderEventStore {
                 .param(aggregateId)
                 .query(Long.class)
                 .single();
+    }
+
+    @Override
+    public List<String> aggregateIds(int limit) {
+        if (limit < 1) {
+            throw new IllegalArgumentException("une borne de balayage vaut au moins 1 : " + limit);
+        }
+        return jdbc.sql(AGGREGATE_IDS)
+                .param(limit)
+                .query(String.class)
+                .list();
     }
 
     private static OrderEventRecord toRecord(ResultSet rs, int rowNum) throws java.sql.SQLException {

@@ -5,7 +5,9 @@ import com.formation.eda.kafka.outbox.EventPublisher;
 import com.formation.eda.kafka.reliability.IdempotentRecordInterceptor;
 import com.formation.eda.kafka.reliability.ProcessedEventStore;
 import com.formation.eda.order.api.OrderQueryController;
+import com.formation.eda.order.api.ProjectionAdminController;
 import com.formation.eda.order.application.AdvanceOrderService;
+import com.formation.eda.order.application.ProjectionRebuildService;
 import com.formation.eda.order.application.EventSourcedOrders;
 import com.formation.eda.order.application.OrderProjector;
 import com.formation.eda.order.application.PlaceOrderService;
@@ -117,6 +119,8 @@ class OrderServiceApplicationTest {
         assertThat(context.getBean(OrderSummaryStore.class)).isNotNull();
         assertThat(context.getBean(OrderProjector.class)).isNotNull();
         assertThat(context.getBean(OrderQueryController.class)).isNotNull();
+        assertThat(context.getBean(ProjectionRebuildService.class)).isNotNull();
+        assertThat(context.getBean(ProjectionAdminController.class)).isNotNull();
     }
 
     @Test

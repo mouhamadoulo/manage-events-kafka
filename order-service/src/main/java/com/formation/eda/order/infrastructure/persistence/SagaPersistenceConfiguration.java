@@ -4,6 +4,7 @@ import com.formation.eda.kafka.reliability.JdbcProcessedEventStore;
 import com.formation.eda.kafka.reliability.ProcessedEventStore;
 import com.formation.eda.order.application.EventSourcedOrders;
 import com.formation.eda.order.application.OrderProjector;
+import com.formation.eda.order.application.ProjectionRebuildService;
 import com.formation.eda.order.domain.OrderEventDecoder;
 import com.formation.eda.order.domain.OrderEventStore;
 import com.formation.eda.order.domain.OrderSagaStore;
@@ -90,5 +91,19 @@ public class SagaPersistenceConfiguration {
     OrderProjector orderProjector(EventSourcedOrders eventSourcedOrders,
                                   OrderSummaryStore orderSummaryStore) {
         return new OrderProjector(eventSourcedOrders, orderSummaryStore);
+    }
+
+    /**
+     * La reconstruction complete de la projection (P8-T6).
+     *
+     * <p>Elle est ici, et non dans une configuration a part, parce qu'elle ne fait que composer les
+     * trois beans ci-dessus. Son {@code @Transactional} suppose un gestionnaire de transactions de
+     * base — celui de JPA dans ce service, verifie par {@code OrderServiceApplicationTest}.
+     */
+    @Bean
+    ProjectionRebuildService projectionRebuildService(OrderEventStore orderEventStore,
+                                                      OrderSummaryStore orderSummaryStore,
+                                                      OrderProjector orderProjector) {
+        return new ProjectionRebuildService(orderEventStore, orderSummaryStore, orderProjector);
     }
 }

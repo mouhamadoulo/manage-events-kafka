@@ -1571,8 +1571,73 @@ Objectif : `order-service` ne stocke plus un état, mais son histoire.
       *Vérif* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS**, `Total time: 02:51 min`,
       **389 tests unitaires + 139 tests d'intégration, 0 échec** (+8 unitaires : 5 pour le endpoint,
       2 pour l'isolation du côté lecture, 1 pour le câblage des deux côtés).
-- [ ] **P8-T6** Endpoint de reconstruction de projection : purge + rejeu depuis l'offset 0.
-      *Vérif* : supprimer la table de projection, rejouer, retrouver le même état.
+- [x] **P8-T6** Endpoint de reconstruction de projection : purge + rejeu depuis l'offset 0. — 2026-12-25
+      **POURQUOI PURGER, alors que reprojeter suffirait en apparence — et c'est la découverte de la
+      tâche.** La garde monotone de P8-T4 (`where order_summary.version < excluded.version`) est ce
+      qui rend la projection idempotente, et c'est **exactement** ce qui rend une réparation sur
+      place impossible : une ligne **fausse à la bonne version** n'est jamais réécrite. Reprojeter
+      ne la corrige pas, et ne signale rien — la lecture continue de mentir. C'est le cas d'un bug
+      de projecteur corrigé depuis, ou d'une colonne ajoutée après coup. La purge n'est donc pas de
+      la paresse : c'est le seul moyen de réparer ce que la garde protège. Un test le montre dans
+      les deux sens — la reprojection d'une ligne corrompue rend `false` et ne change rien, la
+      reconstruction la répare.
+
+      **Bénéfice secondaire, gratuit** : une projection **orpheline** — une ligne dont plus aucun
+      événement ne rend compte — disparaît à la purge, sans qu'aucun `delete` ciblé n'ait à être
+      écrit. Elle aurait survécu indéfiniment à une reprojection.
+
+      **Une seule transaction, et le revers est dit.** Purge et reconstruction sont atomiques : les
+      lecteurs voient l'ancienne projection jusqu'au commit, donc la reconstruction ne crée
+      **aucune fenêtre de 404**. Le revers est réel — transaction longue, verrous sur toutes les
+      lignes reconstruites, tout-ou-rien. Découper par agrégat donnerait l'inverse : progression
+      visible, et une fenêtre pendant laquelle le modèle de lecture est vide. Pour une table dont
+      chaque ligne se reconstruit en quelques millisecondes, l'absence de fenêtre vaut mieux que la
+      progression.
+
+      **La borne ne doit pas devenir le défaut.** Un appel reconstruit au plus 10 000 agrégats, même
+      discipline que `MAX_OFFSETS_PER_CALL` sur le replay de DLT. Mais une reconstruction bornée qui
+      **purge puis s'arrête à la borne** détruirait des projections qu'elle ne sait pas restaurer :
+      le garde-fou se transformerait en mécanisme de perte de données. Au-delà de la borne,
+      l'opération est donc **refusée sans rien purger**. Et c'est en demandant `limit + 1` qu'on
+      peut le savoir : une liste de 10 000 identifiants est autrement indiscernable d'un event store
+      qui en contient exactement 10 000, et la reconstruction serait silencieusement partielle.
+
+      **Une histoire illisible n'interrompt pas la reconstruction des autres.** L'agrégat fautif est
+      compté, listé dans le rapport et journalisé en **ERROR** — et non WARN : personne ne reviendra
+      le reconstruire tout seul. Tout annuler sur un seul agrégat abîmé ferait qu'une commande
+      illisible empêcherait à jamais de réparer les autres. Conséquence assumée : cette commande n'a
+      plus **aucune** projection, et c'est le rapport qui le dit. Un échec silencieux serait pire.
+
+      **`select distinct aggregate_id` est un parcours de toute la table, et il n'y a pas mieux** :
+      Postgres ne sait pas parcourir un index en sautant les doublons (pas de *loose index scan*),
+      donc l'index de rejeu `(recorded_at, aggregate_id, sequence)` **ne sert pas** cette requête.
+      C'est accepté — une reconstruction est par nature une opération qui lit tout.
+
+      **La borne est passée en paramètre du port, et non codée dans l'implémentation.** Un event
+      store ne se vide jamais : cette liste ne fait que grandir, pour toujours. Une signature sans
+      borne invite à tout charger en mémoire, et le défaut n'apparaîtrait qu'une fois l'histoire
+      assez longue — c'est-à-dire en production, et jamais en test.
+
+      **Le endpoint est en `POST`, et un test vérifie que le `GET` est refusé AVANT tout effet.**
+      Cet appel purge une table : un `GET` qui mute se déclenche par une balise `<img src="...">`,
+      sans formulaire et sans script, et aucune protection CSRF classique ne couvre le GET. Déjà
+      corrigé sur `/stats/reset` en P7 ; ici le test assert aussi que `rebuildAll()` n'a **pas** été
+      appelé — un 405 rendu après l'effet ne servirait à rien. Le endpoint a été inscrit à
+      l'inventaire de **P12-T9** dans le même commit (septième endpoint d'écriture non authentifié).
+
+      **409 et non 500 sur un refus** : le service va bien, rien n'a été purgé, c'est l'état du
+      système qui interdit l'opération. Un 500 dirait « mon service a un bug » et laisserait croire
+      à un état indéterminé.
+
+      **À savoir avant d'appeler ce endpoint aujourd'hui** : reconstruire sur un event store **vide**
+      vide la projection. Ce n'est pas un défaut — la projection ne contient rien qui ne soit dérivé
+      — mais rien n'alimente encore `order_events`, donc cet appel ne peut, pour l'instant, que
+      rendre `aggregates: 0`.
+
+      *Vérif* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS**, `Total time: 02:55 min`,
+      **392 tests unitaires + 146 tests d'intégration, 0 échec**. Dont la vérification demandée :
+      purger la projection, rejouer, et retrouver des lignes **égales** aux précédentes (+3
+      unitaires pour le endpoint, +7 d'intégration pour la reconstruction).
 - [ ] **P8-T7** Snapshots tous les N événements, pour éviter le rejeu intégral.
 - [ ] **P8-T8** Versionnement d'événements : `OrderPlaced` v1 → v2 avec upcasting au chargement.
 - [ ] **P8-T9** `docs/patterns/08-event-sourcing-cqrs.md` : cohérence à terme, lag de projection, quand ne PAS faire d'event sourcing.
@@ -1675,7 +1740,7 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       *Vérif* : une requête sans l'en-tête convenu est rejetée en 403, et un test le prouve par
       endpoint — un en-tête ajouté à moitié ne casse rien et ne se voit nulle part.
 
-      **La surface**, telle qu'inventoriée le 2026-12-25 — six endpoints changent un état, aucun
+      **La surface**, telle qu'inventoriée le 2026-12-25 — sept endpoints changent un état, aucun
       n'est authentifié :
 
       | Endpoint | Profil | Effet |
@@ -1685,6 +1750,13 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       | `POST /lab/eos/{produce,sweep,read}` | `lab` | des centaines de milliers de records par appel |
       | `POST /admin/dlt/replay` | **toujours actif** | republie des messages de DLT dans les topics métier |
       | `POST /orders` | **toujours actif** | crée une commande, démarre la saga — couvert par P12-T8 |
+      | `POST /admin/projections/order-summary/rebuild` | **toujours actif** | purge et reconstruit la projection de lecture (ajouté en P8-T6) |
+
+      **Sur le septième, ajouté le 2026-12-25** : il purge une table, donc il est en `POST` et un
+      test vérifie que le `GET` est refusé **avant** tout effet. Purge et reconstruction tiennent
+      dans une seule transaction : un appel abusif ne laisse jamais la projection vide, au pire il
+      la réécrit à l'identique. Et la projection ne contient rien qui ne soit dérivé de
+      `order_events` — c'est une nuisance de charge, pas une perte de données.
 
       **Ce qui est déjà vrai, et qui limite la portée sans supprimer le défaut** : aucune
       configuration CORS permissive dans le dépôt, donc les réponses ne sont pas lisibles en

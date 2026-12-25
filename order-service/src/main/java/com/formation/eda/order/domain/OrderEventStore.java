@@ -74,4 +74,22 @@ public interface OrderEventStore {
      *         agregat neuf cesse d'etre un cas particulier pour l'appelant
      */
     long lastSequence(String aggregateId);
+
+    /**
+     * Les identifiants des agregats ayant une histoire, pour un balayage complet (P8-T6).
+     *
+     * <p><b>WHY une borne obligatoire en parametre</b> plutot qu'une methode qui rend tout : un
+     * event store ne se vide jamais, donc cette liste ne fait que grandir, pour toujours. Une
+     * signature sans borne invite a tout charger en memoire, et le defaut n'apparaitrait qu'une
+     * fois l'histoire assez longue — c'est-a-dire en production, et jamais en test.
+     *
+     * <p><b>Corollaire que l'appelant doit traiter</b> : si la liste rendue atteint exactement la
+     * borne, il y a peut-etre davantage d'agregats. Demander {@code limit + 1} est la facon de le
+     * savoir, et la seule reponse sure est alors de ne <b>rien purger</b> — une reconstruction
+     * bornee qui purge sans pouvoir tout restaurer transforme son garde-fou en mecanisme de perte
+     * de donnees.
+     *
+     * @param limit nombre maximal d'identifiants rendus, strictement positif
+     */
+    List<String> aggregateIds(int limit);
 }
