@@ -1646,6 +1646,31 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       *Vérif* : un POST qui annonce un autre `customerId` ou un prix arbitraire est rejeté.
       Origine : revue de sécurité du commit `685cefd`, limites assumées en phase 1 (cf.
       javadoc de `PlaceOrderRequest`).
+
+      **Ajout du 2026-12-25 — `GET /orders/{id}` entre dans le périmètre de cette tâche.** Revue de
+      sécurité du commit `54805fd` (P8-T5), signalée MEDIUM puis HIGH : *Missing authorization
+      (IDOR / BOLA, CWE-639)*. Le endpoint lit la projection par identifiant **sans vérifier à qui
+      la commande appartient**, et rend `customerId` dans sa réponse.
+
+      *Ce qui limite la portée, sans supprimer le défaut* : le service est lié au **loopback**
+      (CLAUDE.md §1), donc seul un processus de cette machine atteint le port ; `orderId` vaut
+      `"order-" + UUID.randomUUID()`, donc l'énumération est impraticable — mais un identifiant
+      **fuit** par mille chemins (une URL, un log, Kafka UI, un message de DLT), et c'est
+      exactement le mode d'exploitation d'un IDOR ; et aucune configuration CORS n'existe dans le
+      dépôt, donc une page malveillante peut déclencher la requête sans pouvoir **lire** la réponse.
+
+      *Pourquoi la correction n'est pas faite ici* : il n'y a aucune identité d'appelant à comparer.
+      Filtrer sur un `customerId` lu dans un en-tête ou un paramètre serait **pire que rien** — une
+      autorisation que le client choisit lui-même n'est pas une autorisation, et elle donnerait
+      l'apparence d'un contrôle là où il n'y en a aucun. Le correctif suppose un
+      `SecurityFilterChain` et un jeton, soit précisément cette tâche.
+
+      *Forme attendue du correctif* : exiger l'authentification sur `/orders/**`, puis filtrer la
+      projection sur le `customerId` **du jeton**, en rendant le **même 404** pour une commande
+      absente et pour une commande d'autrui — sans quoi la réponse révélerait l'existence de la
+      commande. La bonne nouvelle est que le 404 de P8-T5 est déjà ambigu **par conception** : le
+      filtre d'appartenance s'y glisse sans changer un mot du contrat.
+      *Vérif à ajouter* : un `GET` authentifié sur la commande d'un autre client rend 404, pas 403.
 - [ ] **P12-T9** Fermer le CSRF sur les endpoints qui écrivent dans Kafka sans authentification.
       *Vérif* : une requête sans l'en-tête convenu est rejetée en 403, et un test le prouve par
       endpoint — un en-tête ajouté à moitié ne casse rien et ne se voit nulle part.
@@ -1663,7 +1688,12 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
 
       **Ce qui est déjà vrai, et qui limite la portée sans supprimer le défaut** : aucune
       configuration CORS permissive dans le dépôt, donc les réponses ne sont pas lisibles en
-      cross-origin — l'exposition est en **écriture seule**, pas en exfiltration. Et tout est lié au
+      cross-origin — l'exposition est en **écriture seule**, pas en exfiltration. **Précision du
+      2026-12-25** : cette phrase vaut pour le CSRF, c'est-à-dire pour ce qu'un **navigateur** peut
+      faire. Elle ne vaut pas pour l'API dans son ensemble depuis que `GET /orders/{id}` existe —
+      tout processus de cette machine y lit une commande, `customerId` compris, sans
+      authentification. Cette lecture-là relève de **P12-T8**, pas d'un en-tête anti-CSRF, qui ne
+      protégerait rien ici. Et tout est lié au
       loopback (`server.address`, CLAUDE.md §1), donc la page malveillante doit être ouverte dans un
       navigateur **de cette machine** — ce qui est précisément le cas du navigateur du développeur.
 

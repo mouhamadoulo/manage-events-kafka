@@ -20,6 +20,20 @@ import org.springframework.web.bind.annotation.RestController;
  * l'event store » n'aurait plus rien a garder : il suffirait qu'un champ existe pour qu'il soit a
  * portee de main. La separation de CQRS n'est pas seulement conceptuelle, elle se cable.
  *
+ * <p><b>AUCUNE AUTORISATION ICI, ET C'EST UNE DETTE CONNUE.</b> Ce endpoint rend n'importe quelle
+ * commande a quiconque en connait l'identifiant, {@code customerId} compris : un IDOR
+ * (CWE-639), signale par la revue de securite du commit de P8-T5 et inscrit au perimetre de
+ * <b>P12-T8</b>. Il n'est pas corrige ici parce qu'il n'y a <b>aucune identite d'appelant</b> a
+ * comparer : filtrer sur un {@code customerId} lu dans un en-tete ou un parametre serait pire que
+ * rien — une autorisation que le client choisit lui-meme n'en est pas une, et elle donnerait
+ * l'apparence d'un controle. Ce qui limite la portee en attendant : le service est lie au
+ * <b>loopback</b> (CLAUDE.md §1), les identifiants sont des UUID, et aucune configuration CORS
+ * n'existe, donc une page ne peut pas lire la reponse. Ce qui ne la limite pas : un identifiant
+ * fuit par une URL, un log ou un message de DLT, et c'est le mode d'exploitation normal d'un IDOR.
+ *
+ * <p>Le correctif se glissera sans changer le contrat : le 404 ci-dessous est deja ambigu <b>par
+ * conception</b>, donc rendre le meme 404 pour la commande d'autrui ne revelera pas son existence.
+ *
  * <p><b>Ce controleur ne lit JAMAIS l'event store</b>, et pas seulement parce qu'il n'en a pas
  * besoin : rejouer une histoire a chaque {@code GET} rendrait le temps de reponse proportionnel a
  * la longueur de cette histoire — c'est-a-dire croissant pour toujours, et sur le chemin le plus
