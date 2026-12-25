@@ -1286,7 +1286,79 @@ Objectif : `order-service` ne stocke plus un état, mais son histoire.
       d'`OrderEventStoreIT`). Dont **le test concurrent à 8 threads** : une seule écriture de la même
       séquence passe, les sept autres reçoivent `false` **sans exception** — seul un test concurrent
       sur une vraie base voit ce défaut.
-- [ ] **P8-T2** Agrégat `Order` reconstruit par `apply()` sur la suite de ses événements.
+- [x] **P8-T2** Agrégat `Order` reconstruit par `apply()` sur la suite de ses événements. — 2026-12-25
+      **Ce que cette tâche garde, ce sont les REFUS, et c'est tout l'intérêt.** Le repli lui-même
+      tient en dix lignes ; ce qui est difficile, c'est tout ce que l'agrégat doit refuser de
+      replier. Le mode de panne propre à l'event sourcing est qu'un repli permissif rend un état
+      **plausible et faux** — une commande livrée depuis une heure s'affiche « en attente de
+      paiement » — **sans une erreur et sans un log**. Un modèle qui stocke un état n'a pas ce
+      problème, parce qu'il n'a rien à reconstruire. D'où quatre refus, chacun avec son test :
+      séquences non contiguës à partir de 1, histoire ne commençant pas par un `OrderPlaced`,
+      événement suivant un état terminal, type inconnu.
+
+      **Le refus du type inconnu est le plus important, et c'est le plus tentant à ne pas écrire.**
+      Un `default -> this` dans le `switch`, ou un décodeur qui rend `null` sur un type qu'il ne
+      connaît pas, se lit comme de la tolérance. C'est en réalité le scénario du **déploiement en
+      retard** : une version plus récente écrit un type que l'ancienne ignore, et l'ancienne répond
+      alors des états calculés **sans** cet événement. Mieux vaut ne pas répondre que répondre faux.
+      Le décodeur lève donc, et l'agrégat lève aussi — les deux, parce qu'ils peuvent diverger.
+
+      **Un trou de séquence ne se voit pas, et c'est pour cela qu'il est vérifié ici.** Le store
+      rend ce qu'il a ; rien, à l'étage du dessous, ne sait qu'il manque quelque chose. La
+      contiguïté est une propriété de l'**histoire**, pas d'une ligne : seul le repli est en
+      position de la constater.
+
+      **`version` est la séquence du dernier événement appliqué, pas la taille de l'histoire.** Les
+      deux coïncident tant que l'histoire est contiguë — donc toujours, puisque le contraire est
+      refusé — mais les confondre casserait au premier snapshot (P8-T7), qui fera commencer une
+      histoire ailleurs qu'à 1. C'est ce champ que P8-T3 comparera.
+
+      **Un décodeur derrière un port, et non un appel direct à Jackson depuis l'agrégat.** C'est ce
+      qui permet à `OrderTest` de n'éprouver que les règles de transition, sans sérialisation ni
+      Spring. C'est aussi là que vivra l'upcasting de P8-T8 : relire une histoire écrite par une
+      version antérieure est une affaire de **décodage**, et l'agrégat n'a pas à le savoir.
+
+      **Le catalogue associe un nom LOGIQUE à une classe, jamais un nom de classe.** Stocker
+      `com.formation.eda.events.order.OrderPlaced` dans `event_type` ferait de chaque renommage et
+      de chaque déplacement de paquet une migration de données — et d'un refactoring anodin une
+      histoire illisible. `common-events` a déjà découplé `TYPE` du nom de classe pour la même
+      raison.
+
+      **Le décodeur reçoit le mapper de l'application, pas un mapper à lui.** Un second mapper réglé
+      autrement relirait autrement, et ce dépôt a déjà payé deux fois qu'un détail de mapper change
+      silencieusement la valeur d'un champ (l'échelle d'un `BigDecimal`, le format d'un `Instant`).
+      Les tests comparent donc les montants avec `isEqualTo` et **non** `isEqualByComparingTo` :
+      pour de la monnaie, l'échelle fait partie de l'information, et comparer à l'arrondi près
+      laisserait repasser exactement la perte de P6.
+
+      **Pourquoi un test d'intégration EN PLUS des tests unitaires.** `OrderTest` éprouve les règles
+      avec un décodeur de test, `JacksonOrderEventDecoderTest` l'aller-retour Jackson en mémoire.
+      Ni l'un ni l'autre ne vérifie ce qui **relie** les deux couches : que le format écrit dans la
+      colonne `jsonb` est celui que le décodeur sait relire. Deux couches justes séparément peuvent
+      ne pas se parler, et la panne apparaîtrait au premier rejeu d'une vraie commande, pas au build.
+
+      **Limite assumée, et elle est structurelle.** Les états `PENDING_STOCK` et `PENDING_SHIPMENT`
+      sont **inatteignables** par ce repli : `order-service` ne publie que trois faits sur la
+      commande (`OrderPlaced`, `OrderCompleted`, `OrderCancelled`). Les transitions intermédiaires
+      sont aujourd'hui des réactions à des événements d'**autres** services (`PaymentAuthorized`,
+      `StockReserved`) écrites directement dans la table `orders` sans jamais devenir des faits de
+      la commande. Les rendre visibles suppose d'en faire des événements à part entière — ce qui
+      touche ce que la saga **publie**, pas la façon de replier. La table `orders` reste donc la
+      vérité de la saga jusqu'à P8-T4. Le dire ici plutôt que de bricoler un état intermédiaire
+      déduit : un agrégat qui devine n'est plus une source de vérité.
+
+      **Un test existant a échoué, et il avait raison** — `JdbcOrderSagaStoreIT.allMigrationsCoexist`
+      assert la liste **exacte** des migrations, et V103 (P8-T1) l'a fait tomber. L'assertion a été
+      complétée, pas relâchée.
+
+      **Ce que cette tâche ne fait PAS** : rien n'écrit encore dans l'event store, et
+      `EventSourcedOrders` n'a aucun appelant. Rejouer toute l'histoire à chaque `GET` est d'ailleurs
+      exactement ce que P8-T4 (projection) et P8-T7 (snapshots) existent pour éviter : ce service
+      sert au chemin d'**écriture** (P8-T3 en aura besoin pour décider) et au diagnostic.
+
+      *Vérif* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS**, `Total time: 02:28 min`,
+      **376 tests unitaires + 107 tests d'intégration, 0 échec** (+17 unitaires : 11 de repli,
+      6 de décodage ; +8 d'intégration pour la chaîne complète).
 - [ ] **P8-T3** Contrôle de concurrence optimiste par numéro de séquence attendu.
       *Vérif* : test de deux écritures concurrentes → une seule passe.
 - [ ] **P8-T4** Projection read-model `order_summary` alimentée par les événements.

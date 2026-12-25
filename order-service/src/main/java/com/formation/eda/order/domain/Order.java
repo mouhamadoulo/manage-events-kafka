@@ -1,0 +1,148 @@
+package com.formation.eda.order.domain;
+
+import com.formation.eda.events.DomainEvent;
+import com.formation.eda.events.order.OrderCancelled;
+import com.formation.eda.events.order.OrderCompleted;
+import com.formation.eda.events.order.OrderLine;
+import com.formation.eda.events.order.OrderPlaced;
+
+import java.math.BigDecimal;
+import java.util.List;
+import java.util.Optional;
+
+/**
+ * L'agregat {@code Order}, obtenu en <b>repliant</b> son histoire (P8-T2).
+ *
+ * <p>Ce n'est pas une entite : rien ne le charge, rien ne le sauvegarde. Il n'existe que comme
+ * resultat de {@link #rebuild}, et chaque {@code apply} rend une <b>nouvelle</b> instance. L'etat
+ * n'est plus la verite — il n'en est qu'un resume, recalculable a tout moment depuis
+ * {@code order_events}.
+ *
+ * <p><b>Ce que cet agregat ne sait PAS encore, et pourquoi.</b> Les etats intermediaires
+ * {@code PENDING_STOCK} et {@code PENDING_SHIPMENT} sont <b>inatteignables</b> par ce repli, et
+ * c'est exact : {@code order-service} ne publie que trois faits sur la commande
+ * ({@code OrderPlaced}, {@code OrderCompleted}, {@code OrderCancelled}). Les transitions
+ * intermediaires sont aujourd'hui des reactions a des evenements d'<b>autres</b> services
+ * ({@code PaymentAuthorized}, {@code StockReserved}), ecrites directement dans la table
+ * {@code orders} de la saga sans jamais devenir des faits de la commande. Les rendre visibles ici
+ * suppose d'en faire des evenements a part entiere — ce qui touche ce que la saga publie, pas la
+ * facon de replier. La table {@code orders} reste donc la verite de la saga jusqu'a P8-T4.
+ *
+ * @param version la sequence du <b>dernier</b> evenement applique. C'est elle que P8-T3 comparera
+ *                pour le controle de concurrence optimiste : « j'ai lu la version n, j'ecris en
+ *                n+1 ». La deduire de la taille de l'histoire serait faux des qu'une sequence
+ *                manque — et une sequence qui manque est justement refusee ici.
+ */
+public record Order(
+        String orderId,
+        String customerId,
+        OrderStatus status,
+        List<OrderLine> lines,
+        BigDecimal totalAmount,
+        String currency,
+        String shipmentId,
+        String cancellationReason,
+        long version) {
+
+    public Order {
+        lines = lines == null ? List.of() : List.copyOf(lines);
+    }
+
+    /**
+     * Reconstruit l'agregat a partir de son histoire, telle que l'event store la rend.
+     *
+     * <p>Les refus ci-dessous ne sont pas de la defiance envers l'appelant : ils sont la seule
+     * facon de distinguer « cet etat est le bon » de « cet etat est ce que j'ai pu bricoler avec
+     * ce que j'ai lu ». Un repli permissif ne leve jamais, et c'est precisement le probleme.
+     *
+     * @param history les lignes d'histoire, <b>triees par sequence croissante</b> — ce que
+     *                {@code OrderEventStore.load} garantit
+     * @return vide si l'histoire est vide : « cette commande n'existe pas » n'est pas « cette
+     *         commande est vide »
+     * @throws CorruptedHistoryException si les sequences ne sont pas contigues a partir de 1, si
+     *         l'histoire ne commence pas par un {@code OrderPlaced}, si un type est inconnu, ou si
+     *         un evenement suit un etat terminal
+     */
+    public static Optional<Order> rebuild(List<OrderEventRecord> history, OrderEventDecoder decoder) {
+        if (history == null || history.isEmpty()) {
+            return Optional.empty();
+        }
+
+        Order order = null;
+        long expected = 1;
+        for (OrderEventRecord record : history) {
+            // WHY verifier la contiguite ICI, et pas faire confiance au store : un evenement
+            // manquant ne se voit pas. Le repli produirait un etat parfaitement coherent, et faux
+            // — une commande annulee affichee « en attente de paiement ». Rien ne leverait.
+            if (record.sequence() != expected) {
+                throw new CorruptedHistoryException(
+                        "histoire de %s discontinue : sequence %d attendue, %d lue"
+                                .formatted(record.aggregateId(), expected, record.sequence()));
+            }
+            expected++;
+
+            DomainEvent event = decoder.decode(record);
+            order = order == null ? create(record, event) : order.apply(record, event);
+        }
+        return Optional.of(order);
+    }
+
+    private static Order create(OrderEventRecord record, DomainEvent event) {
+        if (!(event instanceof OrderPlaced placed)) {
+            // Une histoire qui commence ailleurs qu'a sa creation n'est pas une histoire partielle
+            // qu'on pourrait completer : c'est une histoire dont on a perdu le debut, donc les
+            // lignes, le montant et le client.
+            throw new CorruptedHistoryException(
+                    "histoire de %s : le premier evenement est %s, un OrderPlaced etait attendu"
+                            .formatted(record.aggregateId(), record.eventType()));
+        }
+        return new Order(
+                placed.orderId(),
+                placed.customerId(),
+                OrderStatus.PENDING_PAYMENT,
+                placed.lines(),
+                placed.totalAmount(),
+                placed.currency(),
+                null,
+                null,
+                record.sequence());
+    }
+
+    /**
+     * Applique un evenement et rend le nouvel etat.
+     *
+     * <p>Le {@code switch} est <b>exhaustif par refus</b> et non par defaut : un type inconnu leve.
+     * Un {@code default -> this} serait le piege central du pattern — un deploiement plus ancien
+     * lisant une histoire ecrite par un plus recent afficherait des commandes livrees comme etant
+     * en attente, sans une erreur et sans un log.
+     */
+    private Order apply(OrderEventRecord record, DomainEvent event) {
+        if (status.isTerminal()) {
+            // Un etat terminal ne se rouvre jamais (docs/saga-commande.md §6.4). Si l'histoire en
+            // contient un quand meme, c'est l'ECRITURE qui a eu tort, et replier en silence
+            // reviendrait a cacher la corruption plutot qu'a la signaler.
+            throw new CorruptedHistoryException(
+                    "histoire de %s : %s en sequence %d suit l'etat terminal %s"
+                            .formatted(record.aggregateId(), record.eventType(),
+                                    record.sequence(), status));
+        }
+
+        return switch (event) {
+            case OrderCompleted completed -> new Order(
+                    orderId, customerId, OrderStatus.COMPLETED, lines, totalAmount, currency,
+                    completed.shipmentId(), null, record.sequence());
+
+            case OrderCancelled cancelled -> new Order(
+                    orderId, customerId, OrderStatus.CANCELLED, lines, totalAmount, currency,
+                    shipmentId, cancelled.reason(), record.sequence());
+
+            case OrderPlaced ignored -> throw new CorruptedHistoryException(
+                    "histoire de %s : un second OrderPlaced en sequence %d"
+                            .formatted(record.aggregateId(), record.sequence()));
+
+            default -> throw new CorruptedHistoryException(
+                    "histoire de %s : type d'evenement inconnu %s en sequence %d"
+                            .formatted(record.aggregateId(), record.eventType(), record.sequence()));
+        };
+    }
+}

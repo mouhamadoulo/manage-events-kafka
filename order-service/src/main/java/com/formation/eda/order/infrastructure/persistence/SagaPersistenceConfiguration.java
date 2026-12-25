@@ -2,11 +2,14 @@ package com.formation.eda.order.infrastructure.persistence;
 
 import com.formation.eda.kafka.reliability.JdbcProcessedEventStore;
 import com.formation.eda.kafka.reliability.ProcessedEventStore;
+import com.formation.eda.order.application.EventSourcedOrders;
+import com.formation.eda.order.domain.OrderEventDecoder;
 import com.formation.eda.order.domain.OrderEventStore;
 import com.formation.eda.order.domain.OrderSagaStore;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import tools.jackson.databind.ObjectMapper;
 
 /**
  * Les registres que la saga ajoute a ce service, branches sur la base {@code orders}.
@@ -43,5 +46,29 @@ public class SagaPersistenceConfiguration {
     @Bean
     OrderEventStore orderEventStore(JdbcClient jdbcClient) {
         return new JdbcOrderEventStore(jdbcClient);
+    }
+
+    /**
+     * Le decodage de l'histoire (P8-T2).
+     *
+     * <p>Il recoit le mapper de l'<b>application</b>, celui-la meme qui serialise le payload de
+     * l'outbox : un second mapper regle autrement relirait autrement, et ce depot a deja paye deux
+     * fois qu'un detail de mapper change silencieusement la valeur d'un champ.
+     */
+    @Bean
+    OrderEventDecoder orderEventDecoder(ObjectMapper objectMapper) {
+        return new JacksonOrderEventDecoder(objectMapper);
+    }
+
+    /**
+     * La lecture d'une commande par rejeu de son histoire (P8-T2).
+     *
+     * <p>Aucun appelant pour l'instant : P8-T3 s'en servira pour decider avant d'ecrire, P8-T5
+     * lira la projection et non ceci.
+     */
+    @Bean
+    EventSourcedOrders eventSourcedOrders(OrderEventStore orderEventStore,
+                                          OrderEventDecoder orderEventDecoder) {
+        return new EventSourcedOrders(orderEventStore, orderEventDecoder);
     }
 }
