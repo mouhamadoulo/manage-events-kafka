@@ -1496,7 +1496,7 @@ Objectif : `order-service` ne stocke plus un état, mais son histoire.
       *Vérif* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS**, `Total time: 02:45 min`,
       **381 tests unitaires + 139 tests d'intégration, 0 échec** (+5 unitaires d'aplatissement,
       +20 d'intégration : 10 pour la table et sa garde monotone, 10 pour la chaîne complète).
-- [x] **P8-T5** `GET /orders/{id}` lit la projection, jamais l'event store. — 2026-12-25
+- [x] **P8-T5** `GET /orders/{id}` lit la projection, jamais l'event store. — 2026-12-25, commit [`54805fd`](../../../commit/54805fd05f426459fc8a048af96ce49355791cda)
       **Il n'existait aucun `GET /orders/{id}` avant cette tâche.** `order-service` n'exposait que
       le `POST`. La tâche crée donc le endpoint, et elle le crée directement du bon côté — ce qui
       évite au passage d'avoir à migrer un lecteur qui aurait lu la table `orders` de la saga.
