@@ -1175,7 +1175,49 @@ Objectif : comprendre ce que l'EOS couvre vraiment, et ce qu'il coûte.
       gardes de profil du banc).
       Mesures menées sur l'infra réelle, 24 essais de production (6 scénarios × 4) et 4 relectures
       complètes du log ; chiffres ci-dessus repris tels quels de la sortie de `/lab/eos/sweep`.
-- [ ] **P7-T6** `docs/patterns/07-transactions-exactly-once.md` : pourquoi l'EOS ne couvre pas les effets de bord externes (mail, appel HTTP).
+- [x] **P7-T6** `docs/patterns/07-transactions-exactly-once.md` : pourquoi l'EOS ne couvre pas les effets de bord externes (mail, appel HTTP). — 2026-12-25
+      **Le mot promet une chose et en livre une autre**, et c'est la fiche entière. Ce qu'« exactly-once »
+      fait entendre : *l'effet se produit exactement une fois*. Ce que Kafka garantit : *les records d'une
+      transaction sont visibles en tout-ou-rien pour un lecteur qui le demande, et les offsets consommés se
+      déplacent avec eux*. La première est une propriété du **monde**, la seconde une propriété de **records
+      dans un cluster** — et Kafka n'a aucune prise sur la première.
+
+      **Trois frontières**, structurées par ce que la transaction ne franchit pas :
+
+      1. **La base de données.** Deux gestionnaires, deux commits successifs, une fenêtre entre les deux, et
+         pas de 2PC possible. La seule sortie reste l'outbox. C'est aussi là que vit la panne la plus
+         silencieuse de la phase : poser `transaction-id-prefix` **supprime** le gestionnaire de transaction
+         de la base, et tout part en auto-commit sans une erreur.
+      2. **Les effets de bord externes** — la frontière que la tâche nomme. `abortTransaction()` ne rappelle
+         pas un mail. Un record est annulable, rejouable sans effet et atomique avec le reste ; un mail n'est
+         aucun des trois. La seule parade est **à l'autre bout** (clé d'idempotence reconnue par le
+         destinataire), ou une table d'effets relue par un processus séparé — soit une outbox appliquée à
+         autre chose que Kafka.
+      3. **La chaîne de lecture.** L'atomicité est une propriété de *lecture* : un seul consumer resté en
+         `read_uncommitted` et la garantie tombe. Elle se configure donc chez des services qui ne produisent
+         rien de transactionnel, et que rien dans leur code ne désigne.
+
+      **Ce qu'il reste à l'EOS dans cette architecture : presque rien, et c'est le résultat.** Les quatre
+      services qui publient le font par l'outbox, qui règle déjà l'atomicité base ↔ Kafka ; il reste la jambe
+      *consommer → republier* (étages de retry, DLT) et les offsets qui vont avec. La fiche l'écrit tel quel,
+      avec le tableau qui montre que outbox, transactions Kafka et idempotence consumer couvrent **trois
+      périmètres adjacents, jamais le même** — aucun ne remplace l'autre, aucun ne peut être retiré. Arriver
+      en phase 7 avec peu à gagner est le signe que le choix de la phase 5 était le bon, et cette phase est ce
+      qui permet de le dire **avec un chiffre** plutôt qu'avec une intuition.
+
+      **Le dénominateur commun des huit pièges de la phase**, mis en tableau : une transaction mal câblée **ne
+      lève pas, elle dégrade**. Le système continue de fonctionner, simplement sans la propriété pour laquelle
+      on a payé — `setTransactionManager` au lieu de `setKafkaAwareTransactionManager` compile, démarre et
+      fonctionne ; le gestionnaire de base évincé laisse les écritures réussir une par une. D'où trois
+      garde-fous qui lèvent au démarrage (`DatabaseTransactionManagerValidator`,
+      `ConsumerIsolationLevelValidator`, `RetryStageWiringValidator`) plutôt que trois paragraphes de
+      documentation — et la fiche rappelle qu'un garde-fou qu'on n'a jamais vu lever est une hypothèse, pas
+      une vérification.
+
+      *Vérif* : `./mvnw clean verify` → **BUILD SUCCESS**, **359 tests, 0 échec**. Affirmations de la fiche
+      vérifiées contre le code et non contre la mémoire : `inventory-service` est bien le **seul** service à
+      poser `transaction-id-prefix`, et les **quatre** services producteurs importent bien
+      `OutboxConfiguration`.
 
 ---
 
