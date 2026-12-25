@@ -3,9 +3,11 @@ package com.formation.eda.order.infrastructure.persistence;
 import com.formation.eda.kafka.reliability.JdbcProcessedEventStore;
 import com.formation.eda.kafka.reliability.ProcessedEventStore;
 import com.formation.eda.order.application.EventSourcedOrders;
+import com.formation.eda.order.application.OrderProjector;
 import com.formation.eda.order.domain.OrderEventDecoder;
 import com.formation.eda.order.domain.OrderEventStore;
 import com.formation.eda.order.domain.OrderSagaStore;
+import com.formation.eda.order.domain.OrderSummaryStore;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -70,5 +72,23 @@ public class SagaPersistenceConfiguration {
     EventSourcedOrders eventSourcedOrders(OrderEventStore orderEventStore,
                                           OrderEventDecoder orderEventDecoder) {
         return new EventSourcedOrders(orderEventStore, orderEventDecoder);
+    }
+
+    /**
+     * Le cote LECTURE (P8-T4) : la projection, et ce qui l'alimente.
+     *
+     * <p>Deux beans et non un, parce que les deux cotes se separent jusque dans le cablage — P8-T5
+     * lira {@code orderSummaryStore} sans jamais toucher a l'event store, et P8-T6 appellera
+     * {@code orderProjector} sans savoir lire.
+     */
+    @Bean
+    OrderSummaryStore orderSummaryStore(JdbcClient jdbcClient) {
+        return new JdbcOrderSummaryStore(jdbcClient);
+    }
+
+    @Bean
+    OrderProjector orderProjector(EventSourcedOrders eventSourcedOrders,
+                                  OrderSummaryStore orderSummaryStore) {
+        return new OrderProjector(eventSourcedOrders, orderSummaryStore);
     }
 }

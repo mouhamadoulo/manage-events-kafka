@@ -124,7 +124,7 @@ class JdbcOrderSagaStoreIT {
         assertThat(applied).containsExactly(
                 "V1__processed_event.sql", "V2__outbox.sql",
                 "V100__orders.sql", "V101__order_saga.sql", "V102__order_correlation.sql",
-                "V103__order_events.sql");
+                "V103__order_events.sql", "V104__order_summary.sql");
     }
 
     @Test

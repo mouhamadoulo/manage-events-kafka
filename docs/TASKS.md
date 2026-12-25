@@ -1417,7 +1417,85 @@ Objectif : `order-service` ne stocke plus un état, mais son histoire.
       **376 tests unitaires + 119 tests d'intégration, 0 échec** (+12 d'intégration, dont les deux
       tests déterministes de transaction non commitée).
       *Vérif* : test de deux écritures concurrentes → une seule passe.
-- [ ] **P8-T4** Projection read-model `order_summary` alimentée par les événements.
+- [x] **P8-T4** Projection read-model `order_summary` alimentée par les événements. — 2026-12-25
+      **La décision structurante de cette tâche est celle qu'on ne voit pas dans la table : il n'y a
+      PAS de curseur global.** Le réflexe est de retenir « jusqu'où la projection a lu » dans
+      `order_events`, par un `recorded_at` ou un identifiant global. C'est faux ici, et pour la
+      raison déjà écrite dans `V103` à propos du `bigserial` : `recorded_at` vaut `now()`, soit
+      l'heure de **début de transaction** — pas celle de l'insert, pas celle du commit. Une
+      transaction longue écrit donc une ligne dont l'horodatage est **antérieur** à des lignes déjà
+      commitées, et un projecteur qui retient « dernière `recorded_at` vue » la saute pour toujours :
+      trou silencieux dans le modèle de lecture. Ce read-model étant **par commande**, il n'a besoin
+      d'aucun ordre global — celui des séquences d'un agrégat suffit, et la clé primaire de
+      `order_events` le garantit déjà. Une projection qui agrégerait *plusieurs* agrégats (totaux,
+      comptages) poserait la question autrement, et exigerait soit une séquence sans trou, soit une
+      borne reculée d'une marge de sécurité.
+
+      **L'idempotence vient d'une garde monotone, pas d'une table de déduplication.** La colonne
+      `version` porte la version d'agrégat que la ligne reflète, et l'écriture est un
+      `on conflict (order_id) do update ... where order_summary.version < excluded.version`. Sans
+      cette clause, un `do update` laisse gagner le **dernier arrivé** et non le plus récent : un
+      événement rejoué hors d'ordre — ce qui arrive dès qu'un étage de retry s'en mêle — remettrait
+      la commande « en attente de paiement » alors qu'elle est livrée, **sans une erreur et sans un
+      log**, jusqu'au prochain événement. Une table `processed_event` aurait été la réponse
+      habituelle ; elle serait ici une seconde source de vérité à tenir à jour, là où une
+      comparaison d'entiers suffit. Piège de syntaxe au passage : `version` nu dans ce `where`
+      désigne la ligne **existante** et `excluded.version` la ligne proposée — assez proches pour
+      qu'on les inverse, et une garde inversée ne fait rien d'autre que… toujours écraser.
+
+      **Le projecteur replie l'histoire ENTIÈRE à chaque passage, et c'est un choix.** Appliquer un
+      événement « en incrémental » sur la ligne en place supposerait que cette ligne soit exacte et
+      que l'événement arrive dans l'ordre — deux hypothèses qu'un système à redélivrance ne donne
+      pas. Replier depuis la source rend le résultat indépendant de l'ordre d'arrivée et du nombre
+      de livraisons. Le coût est réel et assumé : c'est exactement ce que P8-T7 (snapshots) viendra
+      réduire.
+
+      **Peu de contraintes dans la table, et c'est délibéré.** Une projection ne doit **jamais**
+      refuser ce que la source de vérité a accepté. Pas de `check` qui redirait les invariants de
+      l'agrégat (« COMPLETED implique un `shipment_id` ») : s'il les garantit, les répéter n'ajoute
+      rien ; s'il cesse de les garantir, la projection échouerait sur une histoire valide et le côté
+      lecture deviendrait une seconde autorité, divergente. C'est l'exact **inverse** du
+      raisonnement de la phase 6 sur `payment`, où il fallait re-exprimer les invariants dans la
+      contrainte — parce que cette table-là **portait** la décision.
+
+      **`OrderSummary` est un type distinct de `Order`, alors qu'il en dérive directement.** Les
+      deux répondent à des questions différentes : l'agrégat porte ce qu'il faut pour **décider**
+      (ses lignes, pour vérifier ce qui est servi), la projection ce qu'il faut pour **afficher** —
+      d'où `line_count` et non les lignes. Les fondre ferait porter au chemin d'écriture le poids de
+      l'affichage, et réciproquement : ce que CQRS existe pour séparer. Dupliquer les lignes ici
+      donnerait en plus deux représentations du même fait, et deux représentations du même fait
+      divergent toujours.
+
+      **Trois valeurs de retour et non un booléen**, comme pour `AppendOutcome` en P8-T3 :
+      `PROJECTED`, `UNCHANGED`, `NO_HISTORY`. « Rien n'a changé » recouvrait deux situations sans
+      rapport — la projection était déjà à jour (normal), ou l'agrégat n'a aucune histoire (suspect
+      à la suite d'un événement). Les confondre ferait passer le second pour le premier, et une
+      commande absente du modèle de lecture n'aurait alors aucune trace.
+
+      **Une histoire corrompue fait lever et laisse la projection en place INTACTE.** Une projection
+      périmée est moins trompeuse qu'une projection effacée — un écran vide se remarque, un écran
+      en retard se corrige au prochain passage — et bien moins qu'une projection à moitié écrite.
+
+      **`updated_at` n'avance que sur une écriture réelle.** Il sert à mesurer le lag de lecture
+      (P8-T9) : le faire avancer sur une écriture ignorée ferait croire que la projection a suivi un
+      événement qu'elle n'a pas appliqué, et le lag mesuré serait faux — toujours dans le sens
+      optimiste. Un test l'assert dans les deux sens.
+
+      **Le test qui compte le plus ne vérifie rien de positif** : `untilTheProjectorRunsTheReadSideSeesNothing`.
+      L'écriture est faite, l'histoire est complète, et la lecture ne le sait pas encore. C'est la
+      cohérence à terme en action, et ce n'est pas un défaut à corriger — c'est le prix de la
+      séparation. Le test existe pour que la supposition inverse ne s'installe pas dans le code.
+
+      **`JdbcOrderSagaStoreIT.allMigrationsCoexist` a de nouveau échoué** sur l'arrivée de V104, et
+      c'est la deuxième fois en trois tâches. Assertion complétée, pas relâchée : c'est précisément
+      ce qu'on lui demande.
+
+      **Ce que cette tâche ne fait PAS** : rien n'appelle encore `OrderProjector`, et `GET /orders/{id}`
+      lit toujours la table `orders` de la saga — c'est P8-T5. La reconstruction en masse est P8-T6.
+
+      *Vérif* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS**, `Total time: 02:45 min`,
+      **381 tests unitaires + 139 tests d'intégration, 0 échec** (+5 unitaires d'aplatissement,
+      +20 d'intégration : 10 pour la table et sa garde monotone, 10 pour la chaîne complète).
 - [ ] **P8-T5** `GET /orders/{id}` lit la projection, jamais l'event store.
 - [ ] **P8-T6** Endpoint de reconstruction de projection : purge + rejeu depuis l'offset 0.
       *Vérif* : supprimer la table de projection, rejouer, retrouver le même état.
