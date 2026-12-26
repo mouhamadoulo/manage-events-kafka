@@ -1816,7 +1816,52 @@ Objectif : `order-service` ne stocke plus un état, mais son histoire.
       travers le sérialiseur Confluent contre le registre réel**. Le schéma est enregistré et jugé
       compatible, et le producteur lit exactement le fichier que le script a publié — mais le
       chemin bout en bout (`POST /orders` → outbox → topic) reste à exercer à la main.
-- [ ] **P8-T9** `docs/patterns/08-event-sourcing-cqrs.md` : cohérence à terme, lag de projection, quand ne PAS faire d'event sourcing.
+- [x] **P8-T9** `docs/patterns/08-event-sourcing-cqrs.md` : cohérence à terme, lag de projection, quand ne PAS faire d'event sourcing. — 2026-12-26, commit [`c7e981a`](../../../commit/c7e981a17fe0db92b76c59f4a70793d168e12535)
+      **Le fil de la fiche : chaque mécanisme de cette phase protège contre un état PLAUSIBLE ET
+      FAUX, jamais contre un crash.** C'est ce qui les rend tous contre-intuitifs de la même façon.
+      Un crash est bruyant — la pile s'affiche, la transaction est annulée, quelqu'un vient s'en
+      plaindre. Un état plausible et faux traverse les tests, s'affiche dans l'interface, est recopié
+      dans des rapports, et n'est découvert que par un client qui ne reconnaît pas sa commande. Les
+      sept refus de la phase sont donc présentés avec, en face de chacun, l'état faux qu'il empêche.
+
+      **Le lag de projection, et pourquoi `updated_at` est délicat.** La colonne n'est posée que dans
+      le `do update`, jamais par une écriture **ignorée** par la garde monotone. L'inverse paraît plus
+      simple et il est faux dans un seul sens, le pire : le lag se mesurerait sur un événement jamais
+      appliqué, donc il serait **toujours optimiste** — un indicateur de retard qui se trompe en
+      annonçant moins de retard qu'il n'y en a est pire qu'absent, puisqu'il sert à décider qu'il n'y
+      a rien à faire. La fiche distingue les trois grandeurs qui se ressemblent (`occurred_at` →
+      `updated_at`, `recorded_at` → `updated_at`, versions comparées), dont **une seule** sépare « en
+      retard » de « à jour sur un agrégat inactif » : les deux autres confondent le retard avec l'âge,
+      ce qui rend un tableau de bord de lag trompeur sur un domaine à trafic irrégulier.
+
+      **« Quand ne PAS faire d'event sourcing » commence par un aveu** : `order-service` n'en avait
+      pas besoin. Deux événements par commande, aucun besoin de rejeu, et une table `orders` avec un
+      `status` répondait déjà à la seule question posée. Le pattern est ici pour être appris, et le
+      dire est plus instructif que de fabriquer après coup une justification métier. Le critère de
+      décision tient en une question — **sait-on nommer une question à laquelle l'état ne répond pas,
+      et que quelqu'un va réellement poser ?** — suivie des six signes qu'il ne faut pas y aller, dont
+      le moins visible : **ne pas avoir de chemin de versionnement**. L'event sourcing est confortable
+      jusqu'au *premier* changement de forme d'un événement, et à ce moment-là une base qu'on ne sait
+      pas faire évoluer se referme comme un piège — on ne peut ni réécrire les faits ni les lire.
+      P8-T8 n'était donc pas un raffinement tardif. Trois demi-mesures sont proposées, dont l'outbox
+      **déjà en place depuis la phase 5**, qui publie une histoire complète sans rien changer au
+      modèle de stockage : de l'event *streaming* sans event *sourcing*.
+
+      *Vérif* : toutes les citations contrôlées contre le code — DDL de `V103__order_events.sql`
+      exacte, constantes (`MAX_UPCAST_STEPS` 50, `MAX_AGGREGATES_PER_REBUILD` 10 000,
+      `DEFAULT_SNAPSHOT_EVERY` 50) exactes, garde `where order_summary.version < excluded.version`
+      exacte, et **chacun des treize tests nommés existe** (`readingNeverTriggersAProjection`,
+      `emptyingTheCacheChangesNoAnswer`, `rebuildingAfterAPurgeGivesTheSameState`,
+      `theRebuildRepairsAWrongRowAtTheRightVersion`, `anOrphanSummaryDisappears`,
+      `untilTheProjectorRunsTheReadSideSeesNothing`, …). Les dix-sept chemins de fichiers cités ont
+      été vérifiés un par un, et l'invariant « un seul index UNIQUE » est bien testé sur les **trois**
+      tables (`OrderEventStoreIT`, `OrderSummaryIT`, `OrderSnapshotIT`).
+
+      **Phase 8 terminée.** Les neuf tâches sont faites, mais la machinerie n'est branchée sur rien :
+      la saga écrit toujours dans la table `orders`, aucun événement réel n'est entré dans
+      `order_events`, et `GET /orders/{orderId}` rend donc 404 pour toutes les commandes existantes.
+      C'est cohérent plutôt que cassé, et le pas qui reste est petit — les deux côtés sont câblés et
+      testés.
 
 ---
 
