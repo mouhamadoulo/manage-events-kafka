@@ -1857,11 +1857,79 @@ Objectif : `order-service` ne stocke plus un état, mais son histoire.
       été vérifiés un par un, et l'invariant « un seul index UNIQUE » est bien testé sur les **trois**
       tables (`OrderEventStoreIT`, `OrderSummaryIT`, `OrderSnapshotIT`).
 
-      **Phase 8 terminée.** Les neuf tâches sont faites, mais la machinerie n'est branchée sur rien :
-      la saga écrit toujours dans la table `orders`, aucun événement réel n'est entré dans
-      `order_events`, et `GET /orders/{orderId}` rend donc 404 pour toutes les commandes existantes.
-      C'est cohérent plutôt que cassé, et le pas qui reste est petit — les deux côtés sont câblés et
-      testés.
+      **Les neuf tâches sont faites.** La machinerie était encore branchée sur rien à la clôture de
+      cette tâche — c'est P8-T10 qui l'a greffée.
+
+- [x] **P8-T10** Brancher l'écriture : la saga alimente `order_events`, et la lecture devient vraie. — 2026-12-26, commit [`c66f597`](../../../commit/c66f597c2d58bcea599b3a3db2a3fef0ce3ef662)
+      **Toute la phase 8 existait sans qu'un seul événement n'y entre.** Append, repli, concurrence
+      optimiste, projection, reconstruction, photographies, upcasting : neuf tâches, trois tables,
+      et `order_events` restait vide, la saga écrivant dans la table d'état. `GET /orders/{orderId}`
+      rendait 404 pour **toutes** les commandes. Cette tâche est la greffe.
+
+      **Un point d'entrée unique**, `OrderEventAppender` : il calcule la séquence, écrit, puis
+      reprojette. Ses quatre appelants sont `PlaceOrderService`, les deux chemins d'annulation et
+      d'achèvement d'`AdvanceOrderService`, et `SagaTimeoutService`. **Le quatrième est celui qu'on
+      oublie** — il ne ressemble pas aux autres (pas de cause, pas de `lock()`, un lot plutôt qu'un
+      événement) et rien dans son code ne désigne l'event store. C'est un `grep
+      "outbox.write(Topics.ORDER_EVENTS"` qui l'a trouvé, pas une relecture.
+
+      **Ce qui n'a PAS changé, et c'est délibéré** : la table `orders` reste l'état de travail de la
+      saga (c'est elle que `lock()` verrouille, elle qui porte lignes et réservations), et l'outbox
+      reste le seul chemin de publication. L'histoire s'ajoute à côté et alimente le modèle de
+      lecture. Conséquence **visible** : les états intermédiaires de la saga (`PENDING_STOCK`,
+      `PENDING_SHIPMENT`) ne sont portés par aucun événement de la commande, donc la projection ne
+      les voit pas — une commande en cours de saga s'y lit `PENDING_PAYMENT` jusqu'à son événement
+      terminal. Ce n'est pas un retard de projection : ces états ne sont pas des faits de l'agrégat.
+
+      **LE défaut de conception, et ce sont les tests qui l'ont trouvé.** Calculer la séquence par
+      « dernière + 1 » paraît évident et comporte deux trous. (1) **Ce n'est pas idempotent** : un
+      rejeu ne repropose jamais la même séquence — l'histoire ayant grandi, il en vise une libre —
+      donc l'append **réussit** et ajoute une seconde copie du même événement plus loin. Rien
+      n'échoue à l'écriture ; c'est le **repli** qui refuse ensuite, pour toujours, sur « un second
+      OrderPlaced ». La commande devient illisible *après* avoir été écrite sans erreur. D'où
+      `OrderEventStore.contains(aggregateId, eventId)` : la déduplication à l'écriture doit porter
+      sur l'**identité** de l'événement, pas sur la place qu'on lui propose. (2) **Une commande sans
+      histoire** verrait son événement terminal écrit en séquence 1, et l'histoire dirait qu'elle a
+      commencé par s'achever. Les cinq tests de `AdvanceOrderServiceTest` ont échoué exactement
+      là-dessus — *« le premier evenement est OrderCompleted, un OrderPlaced etait attendu »* — et ce
+      n'était **pas** un artefact de test : la base de développement porte **26 commandes sans
+      histoire**, antérieures à ce branchement. Sans le refus, le premier `OrderCompleted` de l'une
+      d'elles serait parti en DLT **en se faisant passer pour une panne**. D'où
+      `HistoryOutcome.SKIPPED_WITHOUT_HISTORY` : on n'écrit rien, on journalise en WARN, la saga
+      continue. Reconstituer l'`OrderPlaced` manquant serait pire — une histoire fabriquée après
+      coup est précisément ce qu'un event store existe pour rendre impossible.
+
+      **Deux garde-fous.** `OrderEventAppender` refuse d'écrire **hors transaction**, en
+      interrogeant `TransactionSynchronizationManager` et non par
+      `@Transactional(propagation = MANDATORY)` : les tests unitaires de ce dépôt construisent les
+      services au `new`, donc sans proxy Spring, et cette annotation-là ne serait jamais évaluée —
+      elle se présenterait comme vérifiée sans l'être. Et `OrderServiceApplicationTest` assert la
+      présence du bean : une configuration ne se compile pas, donc retirer son `@Bean` laisserait le
+      contexte démarrer et l'event store se vider de tout événement à venir sans qu'un test ne
+      change de couleur.
+
+      *Vérif 1* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**,
+      `Total time: 02:49 min`, 9 modules, **421 tests unitaires + 161 tests d'intégration, 0 échec**
+      (+11 unitaires, +2 d'intégration). `SingleTransactionIT` couvre désormais **quatre** tables :
+      l'histoire et la projection sont commitées avec l'état et l'outbox, et annulées avec eux.
+
+      *Vérif 2, bout en bout sur l'infra réelle* : `POST /orders` →
+      `{"orderId":"order-1e4dc5ff-…","status":"ACCEPTED","outboxSequence":1}`, puis en base
+
+      ```
+      order_events  : 1 | OrderPlaced | e8d73199-… | v2 | 60.00 | MOBILE
+      order_summary : PENDING_PAYMENT | version 1 | 120.00 | 1 ligne
+      ```
+
+      et `GET /orders/{orderId}` rend **200** avec la projection, là où il rendait 404 pour toute
+      commande. Le `channel` et la version **2** d'enveloppe sont ceux de P8-T8, traversés par le
+      vrai chemin HTTP ; `60.00` prouve que l'échelle monétaire survit à l'encodage du payload. La
+      ligne d'outbox est publiée (`published_at` non nul) : l'histoire ne l'a pas remplacée.
+
+      **Ce que cette vérification ne couvre pas** : le chemin de la saga n'a pas été exercé en vrai,
+      les autres services n'étant pas lancés. `OrderCompleted` et `OrderCancelled` en séquence 2 sont
+      prouvés par `AdvanceOrderServiceTest.thehistoryGrowsWhenTheAggregateHasOne`, pas par une saga
+      réelle de bout en bout.
 
 ---
 
