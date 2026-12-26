@@ -1650,7 +1650,7 @@ Objectif : `order-service` ne stocke plus un état, mais son histoire.
       **392 tests unitaires + 146 tests d'intégration, 0 échec**. Dont la vérification demandée :
       purger la projection, rejouer, et retrouver des lignes **égales** aux précédentes (+3
       unitaires pour le endpoint, +7 d'intégration pour la reconstruction).
-- [x] **P8-T7** Snapshots tous les N événements, pour éviter le rejeu intégral. — 2026-12-26
+- [x] **P8-T7** Snapshots tous les N événements, pour éviter le rejeu intégral. — 2026-12-26, commit [`6599ffd`](../../../commit/6599ffdf90c04e861e98716cdcd5972fad7a16e4)
       **UNE PHOTOGRAPHIE EST UN CACHE, JAMAIS UNE VÉRITÉ**, et c'est la seule chose à retenir de
       cette tâche. `order_snapshot` se vide à tout instant sans perdre un octet : chaque ligne est
       recalculable depuis `order_events`. Le test central n'est donc pas « la photo accélère » mais
