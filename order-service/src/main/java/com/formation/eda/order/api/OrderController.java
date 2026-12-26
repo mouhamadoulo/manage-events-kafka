@@ -38,7 +38,8 @@ public class OrderController {
         PlacedOrder placed = placeOrderService.placeOrder(
                 request.customerId(),
                 request.toOrderLines(),
-                request.currencyOrDefault());
+                request.currencyOrDefault(),
+                request.channelOrUnknown());
         return PlaceOrderResponse.from(placed);
     }
 

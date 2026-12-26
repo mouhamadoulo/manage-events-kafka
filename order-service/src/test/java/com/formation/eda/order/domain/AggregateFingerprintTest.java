@@ -1,5 +1,6 @@
 package com.formation.eda.order.domain;
 
+import com.formation.eda.events.order.OrderChannel;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -111,7 +112,7 @@ class AggregateFingerprintTest {
     @DisplayName("une photo prise sur la forme courante est utilisable, une autre ne l'est pas")
     void onlyACurrentFormatSnapshotIsUsable() {
         Order order = new Order("order-a", "customer-7", OrderStatus.PENDING_PAYMENT,
-                List.of(), new BigDecimal("10.00"), "EUR", null, null, 1);
+                List.of(), new BigDecimal("10.00"), "EUR", null, null, OrderChannel.WEB, 1);
 
         assertThat(OrderSnapshot.of(order).isUsable()).isTrue();
         assertThat(new OrderSnapshot(order, "forme-d-avant").isUsable()).isFalse();

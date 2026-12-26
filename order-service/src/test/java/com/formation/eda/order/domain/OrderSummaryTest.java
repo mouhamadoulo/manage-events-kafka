@@ -1,5 +1,6 @@
 package com.formation.eda.order.domain;
 
+import com.formation.eda.events.order.OrderChannel;
 import com.formation.eda.events.order.OrderLine;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -23,7 +24,7 @@ class OrderSummaryTest {
         return new Order("order-1", "customer-7", status,
                 List.of(new OrderLine("SKU-1", 2, new BigDecimal("10.00")),
                         new OrderLine("SKU-2", 1, new BigDecimal("100.00"))),
-                new BigDecimal("120.00"), "EUR", shipmentId, reason, version);
+                new BigDecimal("120.00"), "EUR", shipmentId, reason, OrderChannel.WEB, version);
     }
 
     @Test

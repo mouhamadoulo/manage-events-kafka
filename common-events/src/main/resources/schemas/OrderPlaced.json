@@ -33,6 +33,11 @@
     "currency": {
       "type": "string",
       "pattern": "^[A-Z]{3}$"
+    },
+    "channel": {
+      "description": "Canal d'arrivee de la commande. Ajoute par la v2 du contrat (P8-T8). ABSENT DU TABLEAU required, et ce n'est pas un oubli : les messages v1 deja publies n'ont pas ce champ, et un lecteur utilisant ce schema doit pouvoir les relire. Le rendre obligatoire ferait echouer le controle de compatibilite BACKWARD du registre, et casserait la relecture de tout le passe. La contrainte d'existence vit dans le DOMAINE, apres upcasting, pas dans le contrat de transport.",
+      "type": ["string", "null"],
+      "enum": ["WEB", "MOBILE", "STORE", "UNKNOWN", null]
     }
   },
   "definitions": {

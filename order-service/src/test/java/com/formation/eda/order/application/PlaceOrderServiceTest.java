@@ -1,5 +1,6 @@
 package com.formation.eda.order.application;
 
+import com.formation.eda.events.order.OrderChannel;
 import com.formation.eda.events.order.OrderLine;
 import com.formation.eda.kafka.outbox.OutboxRecord;
 import com.formation.eda.kafka.outbox.OutboxRepository;
@@ -41,7 +42,8 @@ class PlaceOrderServiceTest {
         var placed = service.placeOrder(
                 "customer-7",
                 List.of(new OrderLine("SKU-1", 2, new BigDecimal("10.00"))),
-                "EUR");
+                "EUR",
+                OrderChannel.WEB);
 
         assertThat(orders.saved).hasSize(1);
         assertThat(orders.saved.get(0).getOrderId()).isEqualTo(placed.orderId());
@@ -62,8 +64,8 @@ class PlaceOrderServiceTest {
     void eachOrderGetsItsOwnIdentity() {
         List<OrderLine> lines = List.of(new OrderLine("SKU-1", 1, BigDecimal.ONE));
 
-        var first = service.placeOrder("customer-7", lines, "EUR");
-        var second = service.placeOrder("customer-7", lines, "EUR");
+        var first = service.placeOrder("customer-7", lines, "EUR", OrderChannel.WEB);
+        var second = service.placeOrder("customer-7", lines, "EUR", OrderChannel.WEB);
 
         assertThat(first.orderId()).isNotEqualTo(second.orderId());
         // Consequence : deux commandes du meme client sont deux agregats, donc chacune demarre

@@ -107,9 +107,18 @@ class JacksonOrderEventDecoderTest {
     void anUnreadablePayloadThrowsAPermanentFailure() {
         // Le distinguer d'une panne transitoire compte : relire le meme payload donnera le meme
         // resultat, donc un reessai ne ferait que traverser les etages de retry pour rien.
+        // L'enveloppe est VALIDE et a jour : sans cela, l'upcasting refuse le payload plus tot,
+        // sur l'absence de version (cf. OrderEventUpcastingTest), et ce test ne dirait plus rien de
+        // la deserialisation elle-meme.
         OrderEventRecord broken = new OrderEventRecord(
                 "order-1", 1, OrderPlaced.TYPE, UUID.randomUUID(), Instant.now(),
-                "{\"orderId\":\"order-1\"}");
+                """
+                {"envelope": {"eventId": "11111111-1111-1111-1111-111111111111",
+                 "eventType": "OrderPlaced", "occurredAt": "2026-12-01T10:00:00Z",
+                 "correlationId": "corr-1", "causationId": null, "aggregateId": "order-1",
+                 "version": 2},
+                 "orderId": "order-1"}
+                """);
 
         assertThatThrownBy(() -> decoder.decode(broken))
                 .isInstanceOf(CorruptedHistoryException.class)
@@ -127,10 +136,14 @@ class JacksonOrderEventDecoderTest {
         for (String type : List.of(OrderPlaced.TYPE, OrderCompleted.TYPE, OrderCancelled.TYPE)) {
             OrderEventRecord probe = new OrderEventRecord(
                     "order-1", 1, type, UUID.randomUUID(), Instant.now(), "{}");
+            // La sonde prouve que le type est CONNU : un type inconnu echoue avec un autre message,
+            // et c'est celui-la qu'on exclut. Asserter le message d'aval serait fragile — depuis
+            // P8-T8, un payload vide d'un type qui a des upcasters echoue plus tot, sur l'absence
+            // de version d'enveloppe, ce qui prouve tout aussi bien que le type est connu.
             assertThatThrownBy(() -> decoder.decode(probe))
                     .as("le type %s doit etre CONNU du catalogue (il echoue ici sur le payload vide)", type)
                     .isInstanceOf(CorruptedHistoryException.class)
-                    .hasMessageContaining("illisible");
+                    .hasMessageNotContaining("type d'evenement inconnu");
         }
     }
 }

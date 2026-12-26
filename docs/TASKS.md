@@ -1720,6 +1720,85 @@ Objectif : `order-service` ne stocke plus un état, mais son histoire.
       Le `Total time: 09:20 h` affiché par Maven n'est **pas** une durée de calcul : la machine a
       veillé pendant le build, qui a repris où il en était. Chiffre à ignorer.
 - [ ] **P8-T8** Versionnement d'événements : `OrderPlaced` v1 → v2 avec upcasting au chargement.
+      **Code écrit, tests unitaires verts (40 ciblés, puis les 9 modules), mais la tâche reste
+      ouverte** : `./mvnw clean verify -Pintegration` n'a **pas** été exécuté, le service Windows
+      `com.docker.service` étant arrêté (son démarrage demande une élévation). Et le schéma v2
+      n'est **pas enregistré** dans le Schema Registry, qui est hors service avec Docker. Tant que
+      ces deux points ne sont pas faits, la tâche n'est pas « faite » au sens de CLAUDE.md §6.6.
+
+      **POURQUOI UPCASTER AU CHARGEMENT, ET NON MIGRER LA TABLE.** Le réflexe est d'écrire un
+      `update order_events set payload = …`. C'est exactement ce qu'un event store interdit : un
+      événement est un **fait passé**, et réécrire un fait détruit la seule propriété pour laquelle
+      on paie cette table. Trois conséquences concrètes au-delà du principe : le même payload est
+      déjà parti sur un topic où il restera tel quel pendant toute la rétention (la base et le topic
+      divergeraient) ; une migration doit s'exécuter **une seule fois** et rien ne garantit qu'elle
+      n'a pas déjà tourné à moitié, là où un upcaster est idempotent par construction puisqu'il est
+      choisi d'après la version **portée par le payload** ; une migration ratée est irréversible,
+      alors qu'un upcaster faux se corrige en redéployant.
+
+      **Le payload est transformé en JSON, pas en objet.** Désérialiser un payload v1 vers la classe
+      v2 pour le corriger ensuite suppose que la classe v2 sache représenter la forme v1 — vrai pour
+      un ajout de champ, faux dès le premier renommage ou retypage. Agir sur l'arbre JSON est la
+      seule forme qui tienne pour toutes les évolutions.
+
+      **LE DÉFAUT PAYÉ PENDANT CETTE TÂCHE : le passage par l'arbre JSON n'est PAS neutre.**
+      `readTree` puis `toString` transforme `20.00` en `20.0` — le JSON reste valide, le nombre reste
+      juste, et **l'échelle monétaire est perdue**. C'est le piège déjà payé deux fois dans ce dépôt
+      (`valueToTree` d'un `BigDecimal`), réapparu sur un chemin neuf, et il n'a été vu que parce
+      qu'un test assertait `20.00` et non `isEqualByComparingTo`. Remède : un mapper **dérivé** de
+      celui de l'application (`rebuild()`, pour garder tout le reste de la configuration) avec
+      `USE_BIG_DECIMAL_FOR_FLOATS` activé et `STRIP_TRAILING_BIGDECIMAL_ZEROES` désactivé.
+
+      **LE DÉFAUT EST UN MENSONGE QU'IL FAUT CHOISIR EN CONSCIENCE.** Une commande écrite avant la
+      v2 n'a pas « le canal web » : elle n'a **aucune information** de canal. Poser `WEB` serait
+      confortable — c'est le canal majoritaire, les tableaux de bord resteraient jolis — et
+      fabriquerait une donnée que personne n'a observée : tout le passé gonflerait le web sans
+      qu'aucune ligne de code ne mente visiblement. `UNKNOWN` dit la vérité, et un rapport qui
+      l'affiche pose la bonne question à celui qui le lit. La question à se poser pour chaque champ
+      ajouté est donc : *le défaut est-il ce qui était vrai, ou ce qui est commode ?* Quand les deux
+      diffèrent, il faut une valeur qui signale l'absence — et il faut que le modèle en ait une, ce
+      qui se décide **au moment d'ajouter le champ**, pas après.
+
+      **LA RÉPARTITION DE LA RIGUEUR, et c'est le point structurant.** `OrderPlaced` **tolère** un
+      `channel` null ; le domaine le **refuse**. Ce n'est pas une incohérence, c'est la conséquence
+      d'un fait : ce record est désérialisé depuis **deux** sources, et l'une des deux contient déjà
+      des messages sans ce champ. Les topics portent des `OrderPlaced` v1 pour toute la durée de
+      rétention, et les **quatre** consumers de la saga les relisent avec cette classe. Exiger le
+      champ dans le record casserait quatre services **sans qu'une ligne de leur code ne change** —
+      le piège exact de P6-T5 avec l'ajout d'un type sur un topic. La rigueur est donc déplacée là où
+      elle ne casse rien : `Order.create` refuse `null` avec le message « un upcaster manque pour la
+      version N », de sorte qu'oublier un upcaster est **bruyant** au lieu de produire un état
+      plausible et faux.
+
+      **La version vit dans l'enveloppe, et l'upcaster doit la mettre à jour.** Deviner la forme
+      d'après les champs présents marche jusqu'à la première version qui en **retire** un, et échoue
+      alors en silence en choisissant le mauvais upcaster. Un payload sans version d'enveloppe est
+      donc refusé. Et un upcaster qui transforme le payload en oubliant l'enveloppe ferait **boucler
+      le décodeur à l'infini** — ce qui, dans un décodeur, bloque la partition du consumer qui
+      l'appelle. Une borne (`MAX_UPCAST_STEPS`) transforme ce blocage en erreur lisible qui **nomme
+      la cause probable** ; un test l'éprouve avec un upcaster volontairement immobile.
+
+      **Les upcasters se chaînent, et deux upcasters pour la même marche sont refusés au câblage.**
+      Un v1 relu par du code v3 traverse v1→v2 puis v2→v3 ; écrire un saut direct v1→v3 double la
+      logique à chaque version et fait diverger les deux chemins. Et deux upcasters pour la même
+      marche rendraient le résultat dépendant de l'ordre de déclaration d'une configuration — une
+      histoire qui se relit différemment selon un détail de câblage. Le refus est au **démarrage**,
+      pas au premier événement.
+
+      **Le champ est optionnel SUR LE FIL, obligatoire dans le domaine.** `channel` n'est pas dans le
+      tableau `required` du schéma, et ce n'est pas un oubli : le rendre obligatoire ferait échouer
+      le contrôle de compatibilité **BACKWARD** du registre — un lecteur utilisant le nouveau schéma
+      doit pouvoir relire les messages déjà publiés. Le contrat de transport et le contrat du domaine
+      n'ont pas à être les mêmes, et l'upcasting est précisément l'adaptateur entre les deux.
+
+      **Effet de bord vérifié, et c'est le dividende de P8-T7** : `Order` gagnant un composant,
+      l'empreinte de forme dérivée **change toute seule**, donc toutes les photographies prises avant
+      cette tâche sont automatiquement inutilisables. Aucune intervention, aucun numéro à
+      incrémenter — exactement ce pour quoi l'empreinte est dérivée et non saisie.
+
+      **Reste à faire pour clore la tâche** : démarrer Docker, enregistrer le schéma v2 dans le
+      Schema Registry (`auto.register.schemas=false` : sans cet enregistrement, **toute publication
+      d'`OrderPlaced` échouera**), puis `./mvnw clean verify -Pintegration`.
 - [ ] **P8-T9** `docs/patterns/08-event-sourcing-cqrs.md` : cohérence à terme, lag de projection, quand ne PAS faire d'event sourcing.
 
 ---

@@ -2,12 +2,14 @@ package com.formation.eda.order.domain;
 
 import com.formation.eda.events.DomainEvent;
 import com.formation.eda.events.order.OrderCancelled;
+import com.formation.eda.events.order.OrderChannel;
 import com.formation.eda.events.order.OrderCompleted;
 import com.formation.eda.events.order.OrderLine;
 import com.formation.eda.events.order.OrderPlaced;
 
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -42,10 +44,19 @@ public record Order(
         String currency,
         String shipmentId,
         String cancellationReason,
+        OrderChannel channel,
         long version) {
 
     public Order {
         lines = lines == null ? List.of() : List.copyOf(lines);
+        // LE DOMAINE EXIGE le canal, la ou le contrat de transport le tolere absent (P8-T8).
+        //
+        // C'est la repartition voulue : OrderPlaced accepte un channel null parce que les topics
+        // portent des messages v1 que quatre services relisent avec cette classe. Ici, en aval de
+        // l'upcasting, un null ne peut plus vouloir dire « pas encore upcaste » — il voudrait dire
+        // qu'un upcaster manque, et le silence ferait un etat plausible et faux. UNKNOWN est une
+        // valeur ; null est une erreur de cablage.
+        Objects.requireNonNull(channel, "channel : un agregat replie sans canal signale un upcaster manquant");
     }
 
     /**
@@ -131,6 +142,17 @@ public record Order(
                     "histoire de %s : le premier evenement est %s, un OrderPlaced etait attendu"
                             .formatted(record.aggregateId(), record.eventType()));
         }
+        if (placed.channel() == null) {
+            // Un OrderPlaced arrive ici sans canal : l'upcasting ne l'a pas traite. Refuser est la
+            // seule reponse juste — un UNKNOWN pose ici ferait croire que l'upcasting a tourne, et
+            // le jour ou un upcaster v2 -> v3 manquera, c'est un champ de plus qui disparaitra en
+            // silence.
+            throw new CorruptedHistoryException(
+                    ("histoire de %s : OrderPlaced sans canal en sequence %d. "
+                            + "Un upcaster manque pour la version %d du contrat.")
+                            .formatted(record.aggregateId(), record.sequence(),
+                                    placed.envelope().version()));
+        }
         return new Order(
                 placed.orderId(),
                 placed.customerId(),
@@ -140,6 +162,7 @@ public record Order(
                 placed.currency(),
                 null,
                 null,
+                placed.channel(),
                 record.sequence());
     }
 
@@ -165,11 +188,11 @@ public record Order(
         return switch (event) {
             case OrderCompleted completed -> new Order(
                     orderId, customerId, OrderStatus.COMPLETED, lines, totalAmount, currency,
-                    completed.shipmentId(), null, record.sequence());
+                    completed.shipmentId(), null, channel, record.sequence());
 
             case OrderCancelled cancelled -> new Order(
                     orderId, customerId, OrderStatus.CANCELLED, lines, totalAmount, currency,
-                    shipmentId, cancelled.reason(), record.sequence());
+                    shipmentId, cancelled.reason(), channel, record.sequence());
 
             case OrderPlaced ignored -> throw new CorruptedHistoryException(
                     "histoire de %s : un second OrderPlaced en sequence %d"

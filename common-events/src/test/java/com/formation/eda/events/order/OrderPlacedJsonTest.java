@@ -50,7 +50,8 @@ class OrderPlacedJsonTest {
         Map<String, Object> envelope = (Map<String, Object>) asMap.get("envelope");
 
         assertThat(asMap).containsOnlyKeys(
-                "envelope", "orderId", "customerId", "lines", "totalAmount", "currency");
+                "envelope", "orderId", "customerId", "lines", "totalAmount", "currency",
+                "channel");
         // "root" apparaitrait ici si isRoot() n'etait pas @JsonIgnore : un champ non declare
         // dans le contrat, qui finirait publie dans le Schema Registry en phase 2.
         assertThat(envelope).containsOnlyKeys(

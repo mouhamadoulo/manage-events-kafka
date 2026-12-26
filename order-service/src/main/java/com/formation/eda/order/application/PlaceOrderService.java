@@ -1,6 +1,7 @@
 package com.formation.eda.order.application;
 
 import com.formation.eda.events.Topics;
+import com.formation.eda.events.order.OrderChannel;
 import com.formation.eda.events.order.OrderLine;
 import com.formation.eda.events.order.OrderPlaced;
 import com.formation.eda.kafka.outbox.OutboxWriter;
@@ -57,12 +58,13 @@ public class PlaceOrderService {
     }
 
     @Transactional
-    public PlacedOrder placeOrder(String customerId, List<OrderLine> lines, String currency) {
+    public PlacedOrder placeOrder(String customerId, List<OrderLine> lines, String currency,
+                                  OrderChannel channel) {
         // L'identite est generee cote serveur : elle devient la cle de partition, donc elle
         // doit exister AVANT l'ecriture. Un identifiant attribue par la base obligerait a
         // publier sans cle — donc a perdre l'ordre — ou a attendre l'insert.
         String orderId = "order-" + UUID.randomUUID();
-        OrderPlaced event = OrderPlaced.of(orderId, customerId, lines, currency);
+        OrderPlaced event = OrderPlaced.of(orderId, customerId, lines, currency, channel);
 
         orders.save(new OrderEntity(
                 orderId,

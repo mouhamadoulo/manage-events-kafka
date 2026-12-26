@@ -25,7 +25,10 @@ class OrderPlacedTest {
         assertThat(event.totalAmount()).isEqualByComparingTo("44.98");
         assertThat(event.envelope().eventType()).isEqualTo("OrderPlaced");
         assertThat(event.envelope().aggregateId()).isEqualTo("order-1");
-        assertThat(event.envelope().version()).isEqualTo(1);
+        // 2 depuis P8-T8 : la fabrique produit toujours la version COURANTE du contrat. Un
+        // evenement neuf en version 1 serait un evenement que l'upcasting devrait rattraper des sa
+        // naissance.
+        assertThat(event.envelope().version()).isEqualTo(OrderPlaced.VERSION).isEqualTo(2);
         assertThat(event.envelope().isRoot()).isTrue();
     }
 
@@ -55,16 +58,49 @@ class OrderPlacedTest {
     void invalidEventsAreRejected() {
         EventEnvelope envelope = EventEnvelope.root(OrderPlaced.TYPE, "order-1", 1);
 
-        assertThatThrownBy(() -> new OrderPlaced(envelope, "order-1", "c-1", List.of(), BigDecimal.TEN, "EUR"))
+        assertThatThrownBy(() -> new OrderPlaced(envelope, "order-1", "c-1", List.of(), BigDecimal.TEN, "EUR",
+                OrderChannel.WEB))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("sans ligne");
 
-        assertThatThrownBy(() -> new OrderPlaced(envelope, "order-1", "c-1", TWO_LINES, BigDecimal.ZERO, "EUR"))
+        assertThatThrownBy(() -> new OrderPlaced(envelope, "order-1", "c-1", TWO_LINES, BigDecimal.ZERO, "EUR",
+                OrderChannel.WEB))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("totalAmount");
 
         assertThatThrownBy(() -> new OrderLine("SKU-1", 0, BigDecimal.ONE))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("quantity");
+    }
+
+    @Test
+    @DisplayName("channel NULL est accepte par le record, et c'est delibere")
+    void anullChannelIsAcceptedByTheRecord() {
+        // Seul composant de ce record a ne pas etre exige, et la raison n'est pas de la mollesse :
+        // les topics portent des OrderPlaced v1 pour toute la duree de retention, et les quatre
+        // consumers de la saga les relisent avec CETTE classe. Exiger le champ casserait quatre
+        // services sans qu'une ligne de leur code ne change.
+        //
+        // Ici, null se lit « payload v1, canal pas encore upcaste » — jamais « pas de canal ».
+        // La rigueur vit dans le domaine : Order.create refuse null, et c'est l'upcasting qui
+        // garantit qu'une histoire v1 y arrive en UNKNOWN.
+        EventEnvelope v1 = EventEnvelope.root(OrderPlaced.TYPE, "order-1", 1);
+
+        OrderPlaced relu = new OrderPlaced(v1, "order-1", "c-1", TWO_LINES,
+                BigDecimal.TEN, "EUR", null);
+
+        assertThat(relu.channel()).isNull();
+        assertThat(relu.envelope().version()).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("la fabrique sans canal rend UNKNOWN, en version 2")
+    void thefactoryWithoutAChannelYieldsUnknown() {
+        // UNKNOWN y est un constat exact — le laboratoire et la demonstration n'ont vraiment pas
+        // l'information — et non une commodite : le chemin de production passe le canal recu.
+        OrderPlaced sansCanal = OrderPlaced.of("order-1", "c-1", TWO_LINES, "EUR");
+
+        assertThat(sansCanal.channel()).isEqualTo(OrderChannel.UNKNOWN);
+        assertThat(sansCanal.envelope().version()).isEqualTo(2);
     }
 }

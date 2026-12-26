@@ -1,5 +1,6 @@
 package com.formation.eda.order.api;
 
+import com.formation.eda.events.order.OrderChannel;
 import com.formation.eda.events.order.OrderLine;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.DecimalMax;
@@ -44,7 +45,21 @@ import java.util.List;
 public record PlaceOrderRequest(
         @NotBlank @Size(max = 64) String customerId,
         @NotEmpty @Size(max = 100) @Valid List<Line> lines,
-        @Size(min = 3, max = 3) String currency) {
+        @Size(min = 3, max = 3) String currency,
+
+        /**
+         * Canal d'arrivee, ajoute par la v2 du contrat {@code OrderPlaced} (P8-T8).
+         *
+         * <p><b>Facultatif, et absent se lit « inconnu », pas « web ».</b> Un client qui ne le
+         * renseigne pas ne dit pas d'ou vient la commande ; lui attribuer un canal plausible
+         * fabriquerait une donnee que personne n'a observee. La conversion vers
+         * {@link OrderChannel#UNKNOWN} est donc explicite, dans {@link #channelOrUnknown()}.
+         *
+         * <p>Type enumere et non chaine libre : un canal hors du contrat doit etre refuse en 400 a
+         * l'entree, et non voyage jusqu'au topic pour y devenir une valeur que personne ne sait
+         * agreger.
+         */
+        OrderChannel channel) {
 
     public record Line(
             @NotBlank @Size(max = 64) String sku,
@@ -61,5 +76,10 @@ public record PlaceOrderRequest(
 
     public String currencyOrDefault() {
         return currency == null || currency.isBlank() ? "EUR" : currency;
+    }
+
+    /** Un canal absent est un canal <b>inconnu</b>, et c'est ce que l'evenement dira. */
+    public OrderChannel channelOrUnknown() {
+        return channel == null ? OrderChannel.UNKNOWN : channel;
     }
 }

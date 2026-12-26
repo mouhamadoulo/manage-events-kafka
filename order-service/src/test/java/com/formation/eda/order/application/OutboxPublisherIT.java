@@ -224,7 +224,8 @@ class OutboxPublisherIT {
                 EventEnvelope.root("OrderPlaced", orderId, 1),
                 orderId, "customer-1",
                 List.of(new OrderLine("SKU-1", 1, new BigDecimal("9.90"))),
-                new BigDecimal("9.90"), "EUR");
+                new BigDecimal("9.90"), "EUR",
+                com.formation.eda.events.order.OrderChannel.WEB);
     }
 
     private List<Long> publishedSequencesInKafkaOrder(long fromOffset) {

@@ -1,5 +1,6 @@
 package com.formation.eda.order.application;
 
+import com.formation.eda.events.order.OrderChannel;
 import com.formation.eda.events.order.OrderLine;
 import com.formation.eda.order.infrastructure.persistence.OrderEntity;
 import com.formation.eda.order.infrastructure.persistence.OrderLineEmbeddable;
@@ -97,7 +98,7 @@ class SingleTransactionIT {
     @Test
     @DisplayName("la commande et son evenement sont committes ensemble")
     void theOrderAndItsEventAreCommittedTogether() {
-        placeOrderService.placeOrder("customer-1", lines(), "EUR");
+        placeOrderService.placeOrder("customer-1", lines(), "EUR", OrderChannel.WEB);
 
         // Depuis une autre connexion : les deux ecritures ont bien ete commitees.
         assertThat(countFromAnotherConnection("orders")).isEqualTo(1);
@@ -135,8 +136,8 @@ class SingleTransactionIT {
     @Test
     @DisplayName("la sequence demarre a 1 et s'incremente par agregat")
     void theSequenceStartsAtOneAndIncrementsPerAggregate() {
-        String first = placeOrderService.placeOrder("customer-1", lines(), "EUR").orderId();
-        placeOrderService.placeOrder("customer-1", lines(), "EUR");
+        String first = placeOrderService.placeOrder("customer-1", lines(), "EUR", OrderChannel.WEB).orderId();
+        placeOrderService.placeOrder("customer-1", lines(), "EUR", OrderChannel.WEB);
 
         // Deux commandes distinctes, donc deux agregats : chacun demarre a 1.
         assertThat(sequencesOf(first)).containsExactly(1L);

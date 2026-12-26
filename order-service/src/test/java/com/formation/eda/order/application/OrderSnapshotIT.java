@@ -1,5 +1,6 @@
 package com.formation.eda.order.application;
 
+import com.formation.eda.events.order.OrderChannel;
 import com.formation.eda.events.DomainEvent;
 import com.formation.eda.events.order.OrderCompleted;
 import com.formation.eda.events.order.OrderLine;
@@ -170,7 +171,7 @@ class OrderSnapshotIT {
                 placed.envelope(), "order-a", "customer-7", "shipment-a"), 2);
 
         Order menteur = new Order("order-a", "customer-MENTEUR", OrderStatus.CANCELLED,
-                List.of(), new BigDecimal("0.00"), "XXX", null, "photo perimee", 2);
+                List.of(), new BigDecimal("0.00"), "XXX", null, "photo perimee", OrderChannel.WEB, 2);
         snapshots.save("order-a", new OrderSnapshot(menteur, "forme-d-avant"));
 
         Order loaded = ordersSnapshottingEvery(100).find("order-a").orElseThrow();
@@ -188,7 +189,7 @@ class OrderSnapshotIT {
         // serait servi pour un agregat dont les evenements n'existent plus.
         OrderPlaced placed = placeOrder("order-a");
         Order avance = new Order("order-a", "customer-7", OrderStatus.COMPLETED,
-                List.of(), new BigDecimal("999.00"), "EUR", "shipment-fantome", null, 7);
+                List.of(), new BigDecimal("999.00"), "EUR", "shipment-fantome", null, OrderChannel.WEB, 7);
         snapshots.save("order-a", OrderSnapshot.of(avance));
 
         Order loaded = ordersSnapshottingEvery(100).find("order-a").orElseThrow();
@@ -219,7 +220,7 @@ class OrderSnapshotIT {
         // repli : reprendre quand meme produirait un etat coherent et faux.
         placeOrder("order-a");
         Order etat = new Order("order-a", "customer-7", OrderStatus.PENDING_PAYMENT,
-                List.of(), new BigDecimal("10.00"), "EUR", null, null, 1);
+                List.of(), new BigDecimal("10.00"), "EUR", null, null, OrderChannel.WEB, 1);
         jdbc.sql("insert into order_snapshot (aggregate_id, version, format, state) "
                         + "values ('order-a', 4, ?, ?::jsonb)")
                 .param(OrderSnapshot.currentFormat())
@@ -274,7 +275,7 @@ class OrderSnapshotIT {
         // coherent et faux, exactement comme un trou dans une histoire complete.
         OrderPlaced placed = placeOrder("order-a");
         Order base = new Order("order-a", "customer-7", OrderStatus.PENDING_PAYMENT,
-                placed.lines(), placed.totalAmount(), "EUR", null, null, 1);
+                placed.lines(), placed.totalAmount(), "EUR", null, null, OrderChannel.WEB, 1);
 
         List<OrderEventRecord> tail = List.of(new OrderEventRecord("order-a", 3,
                 OrderCompleted.TYPE, java.util.UUID.randomUUID(), java.time.Instant.now(),
@@ -290,7 +291,7 @@ class OrderSnapshotIT {
     @DisplayName("une commande sans histoire reste vide, photo ou pas")
     void anOrderWithoutHistoryStaysEmpty() {
         Order fantome = new Order("order-fantome", "customer-7", OrderStatus.COMPLETED,
-                List.of(), new BigDecimal("1.00"), "EUR", null, null, 1);
+                List.of(), new BigDecimal("1.00"), "EUR", null, null, OrderChannel.WEB, 1);
         snapshots.save("order-fantome", OrderSnapshot.of(fantome));
 
         Optional<Order> loaded = ordersSnapshottingEvery(1).find("order-fantome");
