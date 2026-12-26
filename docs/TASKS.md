@@ -2025,6 +2025,26 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       commande. La bonne nouvelle est que le 404 de P8-T5 est déjà ambigu **par conception** : le
       filtre d'appartenance s'y glisse sans changer un mot du contrat.
       *Vérif à ajouter* : un `GET` authentifié sur la commande d'un autre client rend 404, pas 403.
+
+      **Ajout du 2026-12-26 — l'exposition est devenue RÉELLE, et la note ci-dessus ne le disait
+      pas.** Tout ce qui précède a été écrit alors que `order_events` était **vide** : la projection
+      n'avait aucune ligne, et `GET /orders/{orderId}` rendait 404 pour **toutes** les commandes.
+      L'IDOR était donc décrit correctement et **inerte**. Depuis P8-T10 (commit
+      [`c66f597`](../../../commit/c66f597)), chaque `POST /orders` alimente la projection, et le
+      endpoint rend 200 avec `customerId`, le montant et le statut. Vérifié en vrai :
+      `{"orderId":"order-1e4dc5ff-…","customerId":"customer-live","status":"PENDING_PAYMENT",…}`.
+
+      Rien du raisonnement n'est invalidé — le correctif reste l'authentification, donc cette tâche —
+      mais la **priorité** change : ce n'est plus un défaut décrit sur un endpoint qui ne répond
+      jamais. Signalé à nouveau par la revue de sécurité du commit `c66f597`, à juste titre.
+
+      *Ce qui a été écarté, et pourquoi* : la revue propose de retirer `customerId` de la réponse, ou
+      de mettre le endpoint derrière le profil `lab`. Les deux défont du travail livré — le contrat
+      de `OrderSummaryResponse` et ses tests pour le premier, tout l'objet de P8-T5 pour le second —
+      et aucun des deux n'est une autorisation. S'y ajoute la raison déjà retenue en **P12-T9** :
+      fermer **un** des sept endpoints non authentifiés autrement que les six autres donne une
+      fausse sécurité. La mitigation qui tient reste le **loopback** (`address:
+      ${SERVER_ADDRESS:127.0.0.1}`, vérifié en place le 2026-12-26).
 - [ ] **P12-T9** Fermer le CSRF sur les endpoints qui écrivent dans Kafka sans authentification.
       *Vérif* : une requête sans l'en-tête convenu est rejetée en 403, et un test le prouve par
       endpoint — un en-tête ajouté à moitié ne casse rien et ne se voit nulle part.
