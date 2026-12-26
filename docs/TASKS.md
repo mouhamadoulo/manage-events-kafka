@@ -1940,7 +1940,7 @@ Objectif : traiter les flux, pas les messages un par un.
 - [x] **P9-T1** `analytics-service` : binder Kafka Streams Spring Cloud Stream 5.1.0, topologie minimale. *(2026-12-26)*
       *Vérif* : `./mvnw -pl analytics-service test` → **8 tests, 0 échec**. Service lancé pour de
       vrai contre le broker : `State transition from REBALANCING to RUNNING`, les 3 partitions
-      assignées, **LAG 0**, `SerializationException : 0`, `ERROR : 0`.
+      assignées, **LAG 0**, `SerializationException : 0`, `ERROR : 0`. Commit [`5c61c61`](../../../commit/5c61c61).
       **57 événements ont traversé la topologie, de 3 types distincts** — 31 `OrderPlaced`,
       24 `OrderCancelled`, 2 `OrderCompleted`. C'est la vérification qui compte : avec
       `json.value.type` épinglé sur une classe, les 26 derniers seraient partis en erreur en se
