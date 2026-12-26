@@ -8,6 +8,7 @@ import com.formation.eda.order.application.ProjectionRebuildService;
 import com.formation.eda.order.domain.OrderEventDecoder;
 import com.formation.eda.order.domain.OrderEventStore;
 import com.formation.eda.order.domain.OrderSagaStore;
+import com.formation.eda.order.domain.OrderSnapshotStore;
 import com.formation.eda.order.domain.OrderSummaryStore;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -69,10 +70,21 @@ public class SagaPersistenceConfiguration {
      * <p>Aucun appelant pour l'instant : P8-T3 s'en servira pour decider avant d'ecrire, P8-T5
      * lira la projection et non ceci.
      */
+    /**
+     * Le cache de photographies (P8-T7). Il prend le mapper Jackson 3 de l'application : l'etat
+     * replie n'est jamais publie sur un topic, donc il n'a pas a passer par le mapper Jackson 2 du
+     * serialiseur Confluent.
+     */
+    @Bean
+    OrderSnapshotStore orderSnapshotStore(JdbcClient jdbcClient, ObjectMapper objectMapper) {
+        return new JdbcOrderSnapshotStore(jdbcClient, objectMapper);
+    }
+
     @Bean
     EventSourcedOrders eventSourcedOrders(OrderEventStore orderEventStore,
-                                          OrderEventDecoder orderEventDecoder) {
-        return new EventSourcedOrders(orderEventStore, orderEventDecoder);
+                                          OrderEventDecoder orderEventDecoder,
+                                          OrderSnapshotStore orderSnapshotStore) {
+        return new EventSourcedOrders(orderEventStore, orderEventDecoder, orderSnapshotStore);
     }
 
     /**

@@ -14,6 +14,7 @@ import com.formation.eda.order.domain.OrderSummaryStore;
 import com.formation.eda.order.domain.ProjectionOutcome;
 import com.formation.eda.order.infrastructure.persistence.JacksonOrderEventDecoder;
 import com.formation.eda.order.infrastructure.persistence.JdbcOrderEventStore;
+import com.formation.eda.order.infrastructure.persistence.JdbcOrderSnapshotStore;
 import com.formation.eda.order.infrastructure.persistence.JdbcOrderSummaryStore;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterAll;
@@ -75,7 +76,8 @@ class OrderProjectorIT {
         events = new JdbcOrderEventStore(jdbc);
         summaries = new JdbcOrderSummaryStore(jdbc);
         projector = new OrderProjector(
-                new EventSourcedOrders(events, new JacksonOrderEventDecoder(MAPPER)), summaries);
+                new EventSourcedOrders(events, new JacksonOrderEventDecoder(MAPPER),
+                        new JdbcOrderSnapshotStore(jdbc, MAPPER)), summaries);
     }
 
     private static DataSource dataSource() {
@@ -93,7 +95,7 @@ class OrderProjectorIT {
 
     @BeforeEach
     void clean() {
-        jdbc.sql("truncate table order_events, order_summary").update();
+        jdbc.sql("truncate table order_events, order_summary, order_snapshot").update();
     }
 
     private static void append(DomainEvent event, long sequence) {

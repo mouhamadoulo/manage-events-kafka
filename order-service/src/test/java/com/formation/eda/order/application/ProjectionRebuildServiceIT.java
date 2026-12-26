@@ -12,6 +12,7 @@ import com.formation.eda.order.domain.OrderSummary;
 import com.formation.eda.order.domain.OrderSummaryStore;
 import com.formation.eda.order.infrastructure.persistence.JacksonOrderEventDecoder;
 import com.formation.eda.order.infrastructure.persistence.JdbcOrderEventStore;
+import com.formation.eda.order.infrastructure.persistence.JdbcOrderSnapshotStore;
 import com.formation.eda.order.infrastructure.persistence.JdbcOrderSummaryStore;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterAll;
@@ -71,7 +72,8 @@ class ProjectionRebuildServiceIT {
         events = new JdbcOrderEventStore(jdbc);
         summaries = new JdbcOrderSummaryStore(jdbc);
         OrderProjector projector = new OrderProjector(
-                new EventSourcedOrders(events, new JacksonOrderEventDecoder(MAPPER)), summaries);
+                new EventSourcedOrders(events, new JacksonOrderEventDecoder(MAPPER),
+                        new JdbcOrderSnapshotStore(jdbc, MAPPER)), summaries);
         rebuilder = new ProjectionRebuildService(events, summaries, projector);
     }
 
@@ -90,7 +92,7 @@ class ProjectionRebuildServiceIT {
 
     @BeforeEach
     void clean() {
-        jdbc.sql("truncate table order_events, order_summary").update();
+        jdbc.sql("truncate table order_events, order_summary, order_snapshot").update();
     }
 
     private static void append(String orderId, DomainEvent event, long sequence) {
@@ -260,7 +262,8 @@ class ProjectionRebuildServiceIT {
         ProjectionRebuildService bounded = new ProjectionRebuildService(
                 new BoundedStore(events, 0), summaries,
                 new OrderProjector(
-                        new EventSourcedOrders(events, new JacksonOrderEventDecoder(MAPPER)),
+                        new EventSourcedOrders(events, new JacksonOrderEventDecoder(MAPPER),
+                                new JdbcOrderSnapshotStore(jdbc, MAPPER)),
                         summaries));
 
         assertThatThrownBy(bounded::rebuildAll)
@@ -292,6 +295,11 @@ class ProjectionRebuildServiceIT {
         @Override
         public List<OrderEventRecord> load(String aggregateId) {
             return delegate.load(aggregateId);
+        }
+
+        @Override
+        public List<OrderEventRecord> loadFrom(String aggregateId, long afterSequence) {
+            return delegate.loadFrom(aggregateId, afterSequence);
         }
 
         @Override

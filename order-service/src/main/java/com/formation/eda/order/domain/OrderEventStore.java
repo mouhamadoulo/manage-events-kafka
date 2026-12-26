@@ -76,6 +76,18 @@ public interface OrderEventStore {
     long lastSequence(String aggregateId);
 
     /**
+     * Les evenements d'un agregat <b>strictement posterieurs</b> a une sequence (P8-T7).
+     *
+     * <p>WHY une requete a part plutot que filtrer le resultat de {@link #load} : filtrer en
+     * memoire chargerait d'abord toute l'histoire, donc paierait exactement le cout que la
+     * photographie existe pour eviter. Le gain d'un snapshot est dans le {@code where}, pas dans le
+     * repli — replier dix evenements ou mille coute peu a cote de les lire.
+     *
+     * @return les evenements de sequence &gt; {@code afterSequence}, tries par sequence croissante
+     */
+    List<OrderEventRecord> loadFrom(String aggregateId, long afterSequence);
+
+    /**
      * Les identifiants des agregats ayant une histoire, pour un balayage complet (P8-T6).
      *
      * <p><b>WHY une borne obligatoire en parametre</b> plutot qu'une methode qui rend tout : un

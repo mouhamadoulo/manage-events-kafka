@@ -87,6 +87,41 @@ public record Order(
         return Optional.of(order);
     }
 
+    /**
+     * Reprend le repli a partir d'une photographie (P8-T7).
+     *
+     * <p><b>Ce que cette methode NE verifie PAS, et c'est delibere.</b> {@link #rebuild} exige que
+     * l'histoire commence a la sequence 1 par un {@code OrderPlaced} — les deux seules facons de
+     * savoir que l'etat obtenu est complet. Ici, la photo <b>est</b> ce debut : exiger un
+     * {@code OrderPlaced} rendrait la reprise impossible. La contrepartie est que la photo doit
+     * etre digne de confiance, d'ou la verification de son empreinte de forme <b>avant</b> d'entrer
+     * ici.
+     *
+     * <p>Ce qui reste verifie, en revanche, est la <b>contiguite</b> : la suite doit commencer
+     * exactement a {@code base.version() + 1}. Un trou entre la photo et la suite produirait un etat
+     * coherent et faux, exactement comme un trou dans une histoire complete.
+     *
+     * @param base la photo, dont le {@code version} est la sequence du dernier evenement contenu
+     * @param tail les evenements <b>strictement posterieurs</b>, tries par sequence croissante
+     * @throws CorruptedHistoryException si la suite n'enchaine pas sur la photo, si un type est
+     *         inconnu, ou si un evenement suit un etat terminal
+     */
+    public static Order resume(Order base, List<OrderEventRecord> tail, OrderEventDecoder decoder) {
+        Order order = base;
+        long expected = base.version() + 1;
+        for (OrderEventRecord record : tail) {
+            if (record.sequence() != expected) {
+                throw new CorruptedHistoryException(
+                        "histoire de %s : la photo s'arrete en %d, sequence %d attendue, %d lue"
+                                .formatted(record.aggregateId(), base.version(), expected,
+                                        record.sequence()));
+            }
+            expected++;
+            order = order.apply(record, decoder.decode(record));
+        }
+        return order;
+    }
+
     private static Order create(OrderEventRecord record, DomainEvent event) {
         if (!(event instanceof OrderPlaced placed)) {
             // Une histoire qui commence ailleurs qu'a sa creation n'est pas une histoire partielle

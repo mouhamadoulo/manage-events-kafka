@@ -12,6 +12,7 @@ import com.formation.eda.order.domain.OrderEventStore;
 import com.formation.eda.order.domain.OrderStatus;
 import com.formation.eda.order.infrastructure.persistence.JacksonOrderEventDecoder;
 import com.formation.eda.order.infrastructure.persistence.JdbcOrderEventStore;
+import com.formation.eda.order.infrastructure.persistence.JdbcOrderSnapshotStore;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -73,7 +74,8 @@ class EventSourcedOrdersIT {
                 .migrate();
         jdbc = JdbcClient.create(dataSource);
         store = new JdbcOrderEventStore(jdbc);
-        orders = new EventSourcedOrders(store, new JacksonOrderEventDecoder(MAPPER));
+        orders = new EventSourcedOrders(store, new JacksonOrderEventDecoder(MAPPER),
+                new JdbcOrderSnapshotStore(jdbc, MAPPER));
     }
 
     private static DataSource dataSource() {
@@ -91,7 +93,7 @@ class EventSourcedOrdersIT {
 
     @BeforeEach
     void clean() {
-        jdbc.sql("truncate table order_events").update();
+        jdbc.sql("truncate table order_events, order_snapshot").update();
     }
 
     /** Ecrit un evenement du contrat dans l'event store, comme le fera le chemin d'ecriture. */

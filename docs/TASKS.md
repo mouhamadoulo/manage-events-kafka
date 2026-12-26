@@ -1650,7 +1650,75 @@ Objectif : `order-service` ne stocke plus un état, mais son histoire.
       **392 tests unitaires + 146 tests d'intégration, 0 échec**. Dont la vérification demandée :
       purger la projection, rejouer, et retrouver des lignes **égales** aux précédentes (+3
       unitaires pour le endpoint, +7 d'intégration pour la reconstruction).
-- [ ] **P8-T7** Snapshots tous les N événements, pour éviter le rejeu intégral.
+- [x] **P8-T7** Snapshots tous les N événements, pour éviter le rejeu intégral. — 2026-12-26
+      **UNE PHOTOGRAPHIE EST UN CACHE, JAMAIS UNE VÉRITÉ**, et c'est la seule chose à retenir de
+      cette tâche. `order_snapshot` se vide à tout instant sans perdre un octet : chaque ligne est
+      recalculable depuis `order_events`. Le test central n'est donc pas « la photo accélère » mais
+      **« vider le cache ne change aucune réponse »** — si celui-là tombe, tout le reste du pattern
+      est sans valeur, parce qu'une photo serait devenue une donnée à sauvegarder.
+
+      **LE DÉFAUT CENTRAL : une photo fige la FORME de l'agrégat, pas seulement ses valeurs.**
+      Ajouter un champ à `Order` rend toutes les photos antérieures silencieusement fausses — le
+      champ arrive à `null`, et les événements qui l'auraient renseigné sont *précisément* ceux que
+      la photo fait sauter. **Une photo périmée est donc pire que pas de photo** : sans cache, le
+      repli intégral donne la bonne réponse ; avec un cache périmé, il donne une mauvaise réponse
+      sans une erreur et sans un log.
+
+      **Pourquoi une empreinte DÉRIVÉE, et non un numéro de version de snapshot.** La forme évidente
+      — `static final int SNAPSHOT_VERSION = 1` avec un commentaire « à incrémenter quand `Order`
+      change » — est exactement le piège `LISTENED_STAGES` déjà payé en phase 7 (CLAUDE.md §5) : une
+      constante accompagnée d'un commentaire « doit rester égale à » est un invariant **non vérifié**
+      qui se présente comme une vérification. Le jour où quelqu'un ajoute un champ sans incrémenter,
+      le contrôle passe au vert **et** les photos périmées sont servies — le pire des deux mondes.
+      `AggregateFingerprint` dérive donc l'empreinte **de la source de vérité** : les composants du
+      record, par réflexion. Ajouter, retirer, renommer ou retyper un champ la change tout seul, et
+      toutes les photos d'avant deviennent inutilisables sans que personne n'ait eu à y penser.
+
+      **La descente est récursive, et il le fallait.** Une empreinte de surface ne verrait pas
+      `OrderLine` gagner un champ : le texte `java.util.List<…OrderLine>` ne bouge pas. Elle entre
+      donc dans les arguments génériques et dans les records imbriqués, et inclut les **constantes
+      d'enum** — une constante renommée casse une photo aussi sûrement qu'un champ disparu. Limite
+      connue et écrite : un changement de *sens* à forme constante (décider que `totalAmount`
+      devient hors taxes) ne se voit pas, et se traite en vidant la table — sans risque, c'est un
+      cache.
+
+      **Trois dégradations, trois refus silencieux plutôt qu'une panne.** Une photo dont l'empreinte
+      ne correspond plus, une photo **en avance** sur l'histoire (l'event store purgé sous elle), une
+      photo illisible : toutes sont ignorées, et le repli intégral prend la main. Un cache n'a pas le
+      droit de faire échouer une lecture qu'il suffisait de ne pas utiliser. C'est la différence de
+      nature avec `JacksonOrderEventDecoder`, qui **lève** sur un payload illisible : là, le payload
+      est la vérité.
+
+      **Pourquoi `lastSequence` est interrogé en premier, soit une requête de plus.** C'est la seule
+      façon de distinguer « aucun événement après la photo » de « l'histoire a été purgée sous la
+      photo » : dans les deux cas `loadFrom` rend une liste vide. Sans cette borne, une photo en
+      avance serait servie comme un état valide pour un agrégat dont les événements n'existent plus.
+      La requête est un `max()` sur la clé primaire : elle se paie sur l'index.
+
+      **Le seuil porte sur les événements REPLIÉS pendant cette lecture, pas sur la version
+      absolue.** Une règle `version % N == 0` raterait toute version qui n'est pas un multiple
+      exact : un agrégat chargé en version 51 avec un seuil de 50 ne serait **jamais** photographié,
+      et replierait 51 événements à chaque lecture, pour toujours.
+
+      **L'échec d'écriture d'une photo est avalé** (WARN, pas ERROR) : la lecture a déjà réussi, et
+      la faire échouer maintenant transformerait une optimisation en panne.
+
+      **`EventSourcedOrders.find()` écrit désormais** — il remplit un cache. Ce serait inacceptable
+      sur le chemin de lecture HTTP ; ça ne l'est pas ici, parce que `GET /orders/{id}` passe par la
+      projection (P8-T5) et ne touche jamais cette classe. La distinction entre les deux chemins de
+      lecture, posée en P8-T4, est ce qui rend ce choix possible.
+
+      **Limite du domaine, assumée** : une commande de ce domaine a au plus deux événements
+      (`OrderPlaced` puis un état terminal), donc le seuil de production (50) n'est jamais atteint
+      en pratique. Les tests emploient des seuils de 1 à 5 : c'est le **mécanisme** qui est éprouvé,
+      pas la valeur. Le pattern prend son sens sur un agrégat à longue histoire — et il est en place
+      le jour où ce sera le cas.
+
+      *Vérif* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**, 9 modules,
+      **400 tests unitaires + 159 tests d'intégration, 0 échec** (+8 unitaires pour l'empreinte,
+      +12 d'intégration pour les photographies, +1 migration attendue dans `allMigrationsCoexist`).
+      Le `Total time: 09:20 h` affiché par Maven n'est **pas** une durée de calcul : la machine a
+      veillé pendant le build, qui a repris où il en était. Chiffre à ignorer.
 - [ ] **P8-T8** Versionnement d'événements : `OrderPlaced` v1 → v2 avec upcasting au chargement.
 - [ ] **P8-T9** `docs/patterns/08-event-sourcing-cqrs.md` : cohérence à terme, lag de projection, quand ne PAS faire d'event sourcing.
 

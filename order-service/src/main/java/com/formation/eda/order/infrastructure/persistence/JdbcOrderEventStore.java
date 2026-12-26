@@ -48,6 +48,14 @@ public class JdbcOrderEventStore implements OrderEventStore {
      * dans l'ordre, et Postgres ne promet aucun ordre sans lui — pas meme celui de la cle primaire,
      * quoi qu'en laisse croire le plan d'execution du moment.
      */
+    private static final String LOAD_FROM = """
+            select aggregate_id, sequence, event_type, event_id, occurred_at, payload
+              from order_events
+             where aggregate_id = ?
+               and sequence > ?
+             order by sequence
+            """;
+
     private static final String LOAD = """
             select aggregate_id, sequence, event_type, event_id, occurred_at, payload
               from order_events
@@ -190,6 +198,15 @@ public class JdbcOrderEventStore implements OrderEventStore {
                 .param(aggregateId)
                 .query(Long.class)
                 .single();
+    }
+
+    @Override
+    public List<OrderEventRecord> loadFrom(String aggregateId, long afterSequence) {
+        return jdbc.sql(LOAD_FROM)
+                .param(aggregateId)
+                .param(afterSequence)
+                .query(JdbcOrderEventStore::toRecord)
+                .list();
     }
 
     @Override
