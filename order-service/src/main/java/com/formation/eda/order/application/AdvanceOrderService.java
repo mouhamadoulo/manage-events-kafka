@@ -82,10 +82,13 @@ public class AdvanceOrderService {
 
     private final OrderSagaStore orders;
     private final OutboxWriter outbox;
+    private final OrderEventAppender history;
 
-    public AdvanceOrderService(OrderSagaStore orders, OutboxWriter outbox) {
+    public AdvanceOrderService(OrderSagaStore orders, OutboxWriter outbox,
+                               OrderEventAppender history) {
         this.orders = orders;
         this.outbox = outbox;
+        this.history = history;
     }
 
     @Transactional
@@ -165,11 +168,18 @@ public class AdvanceOrderService {
         // Meme transaction que le changement d'etat : une commande achevee dont l'evenement
         // manquerait serait une saga qui aboutit sans que personne ne l'apprenne, et il n'y a
         // aucun orchestrateur pour s'en apercevoir.
-        outbox.write(Topics.ORDER_EVENTS, OrderCompleted.causedBy(
+        OrderCompleted completed = OrderCompleted.causedBy(
                 shipment.envelope(),
                 saga.orderId(),
                 saga.customerId(),
-                shipment.shipmentId()));
+                shipment.shipmentId());
+
+        // L'histoire de l'agregat, dans cette meme transaction. L'ordre des deux ecritures est
+        // indifferent a l'atomicite — elles partagent la transaction — mais l'histoire vient
+        // d'abord parce que l'outbox publie ce que l'histoire enregistre, et non l'inverse.
+        history.record(saga.orderId(), completed);
+
+        outbox.write(Topics.ORDER_EVENTS, completed);
 
         log.info("commande {} achevee par l'expedition {} : {} -> {}, OrderCompleted ecrit",
                 saga.orderId(), shipment.shipmentId(),
@@ -262,8 +272,12 @@ public class AdvanceOrderService {
         // Meme transaction que le changement d'etat : une commande annulee dont l'evenement
         // manquerait serait un client debite que plus rien ne rembourserait, et il n'y a aucun
         // orchestrateur pour s'en apercevoir.
-        outbox.write(Topics.ORDER_EVENTS, OrderCancelled.causedBy(
-                cause, saga.orderId(), saga.customerId(), reason, detail));
+        OrderCancelled cancelled = OrderCancelled.causedBy(
+                cause, saga.orderId(), saga.customerId(), reason, detail);
+
+        history.record(saga.orderId(), cancelled);
+
+        outbox.write(Topics.ORDER_EVENTS, cancelled);
 
         // WARN et non ERROR : une commande annulee est un resultat metier, pas une panne. Mais pas
         // INFO non plus — c'est la ligne qu'on cherchera pour comprendre pourquoi un client n'a

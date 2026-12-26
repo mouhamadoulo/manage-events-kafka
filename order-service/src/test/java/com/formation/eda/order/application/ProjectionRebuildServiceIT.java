@@ -293,6 +293,11 @@ class ProjectionRebuildServiceIT {
         }
 
         @Override
+        public boolean contains(String aggregateId, java.util.UUID eventId) {
+            return delegate.contains(aggregateId, eventId);
+        }
+
+        @Override
         public List<OrderEventRecord> load(String aggregateId) {
             return delegate.load(aggregateId);
         }

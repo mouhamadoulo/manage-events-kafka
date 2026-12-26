@@ -59,6 +59,20 @@ public interface OrderEventStore {
     AppendOutcome appendOrConflict(OrderEventRecord event);
 
     /**
+     * Cet evenement est-il deja dans l'histoire de cet agregat, a n'importe quelle sequence ?
+     *
+     * <p>WHY cette question existe, alors que {@code appendOrConflict} detecte deja un doublon :
+     * elle le detecte <b>a sequence egale</b>, parce que c'est la cle primaire qui tranche. Or un
+     * appelant qui calcule la sequence par « derniere + 1 » ne repropose jamais la meme sequence
+     * pour un rejeu — l'histoire ayant grandi entre-temps, il en vise une libre. L'append
+     * reussirait donc, et ajouterait une <b>seconde copie</b> du meme evenement plus loin dans
+     * l'histoire. Rien n'echouerait a l'ecriture ; c'est le repli qui refuserait ensuite, pour
+     * toujours, sur « un second OrderPlaced ». La deduplication a l'ecriture a donc besoin de
+     * porter sur l'identite de l'evenement, pas sur la place qu'on lui propose.
+     */
+    boolean contains(String aggregateId, java.util.UUID eventId);
+
+    /**
      * Toute l'histoire d'un agregat, <b>triee par sequence croissante</b>.
      *
      * @return vide si l'agregat n'a pas d'histoire. Ce n'est pas une erreur : c'est la reponse a

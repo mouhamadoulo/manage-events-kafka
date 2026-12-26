@@ -83,6 +83,25 @@ public class JdbcOrderEventStore implements OrderEventStore {
      * question « le meme evenement, ou un autre ? ». Elle ne verrouille rien et n'a pas a le faire :
      * la decision est deja prise par la cle primaire, on ne fait que la lire.
      */
+    /**
+     * L'evenement est-il deja dans l'histoire, A N'IMPORTE QUELLE SEQUENCE ?
+     *
+     * <p>Pas d'index dedie sur {@code event_id}, et c'est une decision : une contrainte unique
+     * serait un SECOND arbitre sur cette table, ce qui ferait LEVER le {@code on conflict do
+     * nothing} de l'append sous concurrence au lieu de le resoudre — le piege paye en phase 6 sur
+     * {@code shipment}. La clause porte donc sur {@code aggregate_id}, qui est la premiere colonne
+     * de la cle primaire : Postgres parcourt les quelques lignes de cet agregat, et il y en a trois
+     * au plus dans ce domaine.
+     */
+    private static final String CONTAINS = """
+            select exists (
+                select 1
+                  from order_events
+                 where aggregate_id = ?
+                   and event_id = ?
+            )
+            """;
+
     private static final String STORED_EVENT_ID = """
             select event_id
               from order_events
@@ -173,6 +192,15 @@ public class JdbcOrderEventStore implements OrderEventStore {
         // au niveau de la ligne. Deux ecrivains du MEME agregat se serialisent dans la base, et le
         // chemin d'ecriture etant transactionnel, le second attend la transaction du premier.
         throw new OptimisticConcurrencyException(event.aggregateId(), event.sequence());
+    }
+
+    @Override
+    public boolean contains(String aggregateId, UUID eventId) {
+        return Boolean.TRUE.equals(jdbc.sql(CONTAINS)
+                .param(aggregateId)
+                .param(eventId)
+                .query(Boolean.class)
+                .single());
     }
 
     private UUID storedEventId(String aggregateId, long sequence) {

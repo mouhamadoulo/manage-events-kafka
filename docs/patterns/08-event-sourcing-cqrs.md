@@ -434,12 +434,19 @@ l'uniformité serait étendre un coût élevé à des endroits où la question n
 
 ## Ce que cette phase ne couvre pas
 
-- **Rien n'écrit encore dans l'event store, et c'est la limite principale.** Les huit tâches ont bâti
-  la machinerie complète — append, repli, concurrence, projection, lecture, reconstruction, photos,
-  upcasting — mais aucun événement réel n'est entré dans `order_events` : la saga écrit toujours dans
-  la table `orders`. `GET /orders/{id}` rend donc 404 pour **toutes** les commandes existantes, et
-  c'est cohérent plutôt que cassé. Brancher l'écriture est le pas suivant, et il est petit : les deux
-  côtés sont câblés et testés.
+- **Le chemin de la saga n'a pas été exercé en vrai.** L'écriture est branchée (P8-T10) et prouvée
+  bout en bout pour `POST /orders` sur l'infra réelle ; `OrderCompleted` et `OrderCancelled` en
+  séquence 2 ne le sont que par des tests, les autres services de la saga n'ayant pas été lancés.
+- **Les 26 commandes antérieures au branchement restent sans histoire**, et le resteront : leur
+  `OrderPlaced` n'a jamais été écrit, et personne ne peut l'inventer. Leur événement terminal est
+  donc ignoré par l'appender (`SKIPPED_WITHOUT_HISTORY`, journalisé en WARN) et `GET /orders/{id}`
+  rend 404 pour elles. Une reprise serait possible — fabriquer un `OrderPlaced` depuis la table
+  d'état — et elle a été écartée : une histoire reconstituée après coup est exactement ce qu'un
+  event store existe pour rendre impossible.
+- **Les états intermédiaires de la saga ne sont portés par aucun événement.** `PENDING_STOCK` et
+  `PENDING_SHIPMENT` vivent dans la table d'état, donc la projection ne les voit pas : une commande
+  en cours de saga s'y lit `PENDING_PAYMENT` jusqu'à son événement terminal. Ce n'est pas un retard
+  de projection, c'est que ces états ne sont pas des faits de l'agrégat.
 - **Le chemin bout en bout contre le registre réel.** Les tests d'intégration montent leur propre
   Kafka par Testcontainers : aucun n'a publié un `OrderPlaced` v2 à travers le sérialiseur Confluent
   contre le Schema Registry. Le schéma est enregistré (`versions=1,2`) et jugé compatible, mais
@@ -448,10 +455,6 @@ l'uniformité serait étendre un coût élevé à des endroits où la question n
   événements, le seuil de production vaut 50. Les tests emploient des seuils de 1 à 5 : c'est le
   mécanisme qui est éprouvé, pas la valeur. Le pattern prend son sens sur un agrégat à longue
   histoire, et il est en place le jour où ce sera le cas.
-- **Deux états de l'agrégat sont inatteignables par le repli.** `PENDING_STOCK` et
-  `PENDING_SHIPMENT` sont des réactions à des événements d'**autres** services, écrites dans la table
-  `orders` sans jamais devenir des faits de la commande. Les rendre visibles suppose d'en faire des
-  événements à part entière — cela touche ce que la saga publie, pas la façon de replier.
 - **Un changement de *sens* à forme constante** échappe à l'empreinte : décider que `totalAmount`
   devient hors taxes ne se voit pas. Cela se traite en vidant la table, ce qui est sans risque —
   c'est un cache.

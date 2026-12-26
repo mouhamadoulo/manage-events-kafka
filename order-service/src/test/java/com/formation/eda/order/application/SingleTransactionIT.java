@@ -90,7 +90,11 @@ class SingleTransactionIT {
 
     @BeforeEach
     void clean() {
+        // Les tables de l'event sourcing sont effacees NOMMEMENT plutot que par cascade : la liste
+        // des tables videes doit rester lisible dans le test, et une cle etrangere ajoutee plus
+        // tard doit faire echouer ce truncate plutot que d'emporter des lignes en silence.
         jdbc().sql("truncate table order_reservation, order_line, orders").update();
+        jdbc().sql("truncate table order_events, order_summary, order_snapshot").update();
         jdbc().sql("truncate table outbox").update();
         jdbc().sql("truncate table outbox_progress").update();
     }
@@ -103,6 +107,55 @@ class SingleTransactionIT {
         // Depuis une autre connexion : les deux ecritures ont bien ete commitees.
         assertThat(countFromAnotherConnection("orders")).isEqualTo(1);
         assertThat(countFromAnotherConnection("outbox")).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("l'histoire et la projection sont commitees avec l'etat et l'outbox")
+    void thehistoryAndTheProjectionAreCommittedWithTheRest() {
+        String orderId = placeOrderService
+                .placeOrder("customer-1", lines(), "EUR", OrderChannel.WEB).orderId();
+
+        // QUATRE ecritures, une seule transaction. Lues depuis une AUTRE connexion, donc apres
+        // commit : c'est la seule lecture qui prouve quelque chose ici.
+        assertThat(countFromAnotherConnection("orders")).isEqualTo(1);
+        assertThat(countFromAnotherConnection("outbox")).isEqualTo(1);
+        assertThat(countFromAnotherConnection("order_events")).isEqualTo(1);
+        assertThat(countFromAnotherConnection("order_summary")).isEqualTo(1);
+
+        // L'histoire commence bien a 1, et porte le type attendu.
+        assertThat(jdbcFromAnotherConnection()
+                .sql("select sequence, event_type from order_events where aggregate_id = ?")
+                .param(orderId)
+                .query((rs, n) -> rs.getLong("sequence") + ":" + rs.getString("event_type"))
+                .list())
+                .containsExactly("1:OrderPlaced");
+
+        // Et la projection est deja lisible, a la version 1, avec son echelle monetaire intacte.
+        assertThat(jdbcFromAnotherConnection()
+                .sql("select status, version, total_amount from order_summary where order_id = ?")
+                .param(orderId)
+                .query((rs, n) -> rs.getString("status") + ":" + rs.getLong("version")
+                        + ":" + rs.getBigDecimal("total_amount").toPlainString())
+                .single())
+                .isEqualTo("PENDING_PAYMENT:1:9.90");
+    }
+
+    @Test
+    @DisplayName("un echec annule AUSSI l'histoire et la projection")
+    void afailureRollsBackTheHistoryAndTheProjectionToo() {
+        assertThatThrownBy(() -> transactions.executeWithoutResult(status -> {
+            placeOrderService.placeOrder("customer-1", lines(), "EUR", OrderChannel.WEB);
+            entityManager.flush();
+            throw new IllegalStateException("echec apres les quatre ecritures");
+        })).isInstanceOf(IllegalStateException.class);
+
+        // Le point du test : l'event store et la projection ne sont pas des ecritures « a cote »
+        // qui survivraient au rollback. S'ils passaient par une autre connexion — le defaut que
+        // ce fichier existe pour attraper — ils resteraient ici a 1.
+        assertThat(countFromAnotherConnection("orders")).isZero();
+        assertThat(countFromAnotherConnection("outbox")).isZero();
+        assertThat(countFromAnotherConnection("order_events")).isZero();
+        assertThat(countFromAnotherConnection("order_summary")).isZero();
     }
 
     @Test

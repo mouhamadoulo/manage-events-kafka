@@ -51,10 +51,13 @@ public class PlaceOrderService {
 
     private final OrderRepository orders;
     private final OutboxWriter outbox;
+    private final OrderEventAppender history;
 
-    public PlaceOrderService(OrderRepository orders, OutboxWriter outbox) {
+    public PlaceOrderService(OrderRepository orders, OutboxWriter outbox,
+                             OrderEventAppender history) {
         this.orders = orders;
         this.outbox = outbox;
+        this.history = history;
     }
 
     @Transactional
@@ -84,6 +87,11 @@ public class PlaceOrderService {
                         .map(line -> new OrderLineEmbeddable(
                                 line.sku(), line.quantity(), line.unitPrice()))
                         .toList()));
+
+        // L'histoire de l'agregat, et la projection qu'elle alimente. C'est ici que order_events
+        // recoit son premier evenement : la sequence 1 d'une commande, et donc le seul endroit du
+        // depot ou un agregat nait.
+        history.record(orderId, event);
 
         long sequence = outbox.write(Topics.ORDER_EVENTS, event);
 

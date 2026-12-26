@@ -8,6 +8,7 @@ import com.formation.eda.kafka.outbox.OutboxWriter;
 import com.formation.eda.order.infrastructure.persistence.OrderEntity;
 import com.formation.eda.order.infrastructure.persistence.OrderRepository;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -29,12 +30,14 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Cela demande un vrai gestionnaire de transactions et une vraie base — c'est
  * {@code SingleTransactionIT}.
  */
+@ExtendWith(InTransaction.class)
 class PlaceOrderServiceTest {
 
     private final CapturingOutbox outbox = new CapturingOutbox();
     private final CapturingOrders orders = new CapturingOrders();
+    private final InMemoryOrderHistory history = new InMemoryOrderHistory();
     private final PlaceOrderService service = new PlaceOrderService(
-            orders, new OutboxWriter(outbox, JsonMapper.builder().build()));
+            orders, new OutboxWriter(outbox, JsonMapper.builder().build()), history.appender());
 
     @Test
     @DisplayName("ecrit la commande et son evenement, cle = orderId")

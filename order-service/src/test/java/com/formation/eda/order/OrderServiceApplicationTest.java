@@ -7,6 +7,7 @@ import com.formation.eda.kafka.reliability.ProcessedEventStore;
 import com.formation.eda.order.api.OrderQueryController;
 import com.formation.eda.order.api.ProjectionAdminController;
 import com.formation.eda.order.application.AdvanceOrderService;
+import com.formation.eda.order.application.OrderEventAppender;
 import com.formation.eda.order.application.ProjectionRebuildService;
 import com.formation.eda.order.application.EventSourcedOrders;
 import com.formation.eda.order.application.OrderProjector;
@@ -121,6 +122,10 @@ class OrderServiceApplicationTest {
         assertThat(context.getBean(OrderQueryController.class)).isNotNull();
         assertThat(context.getBean(ProjectionRebuildService.class)).isNotNull();
         assertThat(context.getBean(ProjectionAdminController.class)).isNotNull();
+        // Le point unique par lequel l'histoire se remplit. Une configuration ne se compile pas :
+        // sans cette assertion, retirer son @Bean laisserait le contexte demarrer, et l'event
+        // store se vider de tout evenement a venir sans qu'un seul test ne change de couleur.
+        assertThat(context.getBean(OrderEventAppender.class)).isNotNull();
     }
 
     @Test

@@ -3,6 +3,7 @@ package com.formation.eda.order.infrastructure.persistence;
 import com.formation.eda.kafka.reliability.JdbcProcessedEventStore;
 import com.formation.eda.kafka.reliability.ProcessedEventStore;
 import com.formation.eda.order.application.EventSourcedOrders;
+import com.formation.eda.order.application.OrderEventAppender;
 import com.formation.eda.order.application.OrderProjector;
 import com.formation.eda.order.application.ProjectionRebuildService;
 import com.formation.eda.order.domain.OrderEventDecoder;
@@ -112,6 +113,22 @@ public class SagaPersistenceConfiguration {
      * trois beans ci-dessus. Son {@code @Transactional} suppose un gestionnaire de transactions de
      * base — celui de JPA dans ce service, verifie par {@code OrderServiceApplicationTest}.
      */
+    /**
+     * Le point unique par lequel l'histoire se remplit.
+     *
+     * <p>Il est dans cette configuration, et non dans celle de la saga, parce qu'il compose
+     * exactement les beans ci-dessus : l'event store d'un cote, la projection de l'autre. Ses
+     * quatre appelants — {@code PlaceOrderService}, les deux chemins d'{@code AdvanceOrderService}
+     * et {@code SagaTimeoutService} — sont tous deja {@code @Transactional}, ce dont son garde-fou
+     * de transaction depend.
+     */
+    @Bean
+    OrderEventAppender orderEventAppender(OrderEventStore orderEventStore,
+                                          OrderProjector orderProjector,
+                                          ObjectMapper objectMapper) {
+        return new OrderEventAppender(orderEventStore, orderProjector, objectMapper);
+    }
+
     @Bean
     ProjectionRebuildService projectionRebuildService(OrderEventStore orderEventStore,
                                                       OrderSummaryStore orderSummaryStore,
