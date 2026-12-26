@@ -1719,12 +1719,7 @@ Objectif : `order-service` ne stocke plus un état, mais son histoire.
       +12 d'intégration pour les photographies, +1 migration attendue dans `allMigrationsCoexist`).
       Le `Total time: 09:20 h` affiché par Maven n'est **pas** une durée de calcul : la machine a
       veillé pendant le build, qui a repris où il en était. Chiffre à ignorer.
-- [ ] **P8-T8** Versionnement d'événements : `OrderPlaced` v1 → v2 avec upcasting au chargement.
-      **Code écrit, tests unitaires verts (40 ciblés, puis les 9 modules), mais la tâche reste
-      ouverte** : `./mvnw clean verify -Pintegration` n'a **pas** été exécuté, le service Windows
-      `com.docker.service` étant arrêté (son démarrage demande une élévation). Et le schéma v2
-      n'est **pas enregistré** dans le Schema Registry, qui est hors service avec Docker. Tant que
-      ces deux points ne sont pas faits, la tâche n'est pas « faite » au sens de CLAUDE.md §6.6.
+- [x] **P8-T8** Versionnement d'événements : `OrderPlaced` v1 → v2 avec upcasting au chargement. — 2026-12-26, commit [`0c89f09`](../../../commit/0c89f09)
 
       **POURQUOI UPCASTER AU CHARGEMENT, ET NON MIGRER LA TABLE.** Le réflexe est d'écrire un
       `update order_events set payload = …`. C'est exactement ce qu'un event store interdit : un
@@ -1796,9 +1791,31 @@ Objectif : `order-service` ne stocke plus un état, mais son histoire.
       cette tâche sont automatiquement inutilisables. Aucune intervention, aucun numéro à
       incrémenter — exactement ce pour quoi l'empreinte est dérivée et non saisie.
 
-      **Reste à faire pour clore la tâche** : démarrer Docker, enregistrer le schéma v2 dans le
-      Schema Registry (`auto.register.schemas=false` : sans cet enregistrement, **toute publication
-      d'`OrderPlaced` échouera**), puis `./mvnw clean verify -Pintegration`.
+      **Le registre a validé la décision, et c'est la vérification qui comptait le plus.** Avant tout
+      enregistrement, `POST /compatibility/subjects/shop.order.events.v1-OrderPlaced/versions/latest`
+      rend `is_compatible: true` : ajouter `channel` **hors de `required`** passe le contrôle
+      **BACKWARD**. L'avoir rendu obligatoire l'aurait fait échouer — un lecteur du nouveau schéma
+      n'aurait pas pu relire les messages déjà publiés. Le sujet est ensuite passé en
+      `versions=1,2` (id 14), ainsi que ses trois topics dérivés (`.retry-1`, `.retry-2`, `.dlt`),
+      dont le nom fait partie du sujet par `TopicRecordNameStrategy`.
+
+      **Piège d'outillage payé au passage** : `Invoke-RestMethod -Body <chaîne>` sérialise le corps
+      en **page ANSI** quand le `Content-Type` ne porte pas de charset. Le `§` d'un commentaire du
+      schéma est parti en `0xa7`, et le registre a répondu
+      `400 Invalid UTF-8 start byte 0xa7` — une erreur qui désigne le contenu du schéma alors que le
+      défaut est dans le transport. Remède : passer `[System.Text.Encoding]::UTF8.GetBytes($corps)`
+      comme corps. À rapprocher du piège `Get-Content` déjà consigné : les deux bouts de la chaîne
+      PowerShell → HTTP doivent être forcés en UTF-8, pas un seul.
+
+      *Vérif* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**, `Total time: 03:06 min`,
+      9 modules, **410 tests unitaires + 159 tests d'intégration, 0 échec** (+10 unitaires pour
+      l'upcasting et la v2 du contrat).
+
+      **Ce que cette vérification ne couvre PAS**, et il faut le dire : les tests d'intégration
+      montent leur propre Kafka par Testcontainers, donc **aucun n'a publié un `OrderPlaced` v2 à
+      travers le sérialiseur Confluent contre le registre réel**. Le schéma est enregistré et jugé
+      compatible, et le producteur lit exactement le fichier que le script a publié — mais le
+      chemin bout en bout (`POST /orders` → outbox → topic) reste à exercer à la main.
 - [ ] **P8-T9** `docs/patterns/08-event-sourcing-cqrs.md` : cohérence à terme, lag de projection, quand ne PAS faire d'event sourcing.
 
 ---
