@@ -1937,7 +1937,38 @@ Objectif : `order-service` ne stocke plus un état, mais son histoire.
 
 Objectif : traiter les flux, pas les messages un par un.
 
-- [ ] **P9-T1** `analytics-service` : binder Kafka Streams Spring Cloud Stream 5.1.0, topologie minimale.
+- [x] **P9-T1** `analytics-service` : binder Kafka Streams Spring Cloud Stream 5.1.0, topologie minimale. *(2026-12-26)*
+      *Vérif* : `./mvnw -pl analytics-service test` → **8 tests, 0 échec**. Service lancé pour de
+      vrai contre le broker : `State transition from REBALANCING to RUNNING`, les 3 partitions
+      assignées, **LAG 0**, `SerializationException : 0`, `ERROR : 0`.
+      **57 événements ont traversé la topologie, de 3 types distincts** — 31 `OrderPlaced`,
+      24 `OrderCancelled`, 2 `OrderCompleted`. C'est la vérification qui compte : avec
+      `json.value.type` épinglé sur une classe, les 26 derniers seraient partis en erreur en se
+      faisant passer pour une panne (CLAUDE.md §5). `DomainEventSerde` réutilise
+      `EventTypeRoutingDeserializer`, donc l'aiguillage par en-tête `eventType` des cinq services
+      de la saga. Aucun topic interne créé : normal, une topologie sans agrégation ni
+      repartition n'en a pas besoin — c'est l'état « avant » de **P9-T7**.
+
+      **Le défaut trouvé en route, et le seul qui méritait de l'être.** Premier garde-fou hors-ligne
+      écrit : `setAutoStartup(false)` sur chaque `StreamsBuilderFactoryBean`, via un
+      `BeanPostProcessor`. Les tests passaient. **Ils consommaient quand même** : le groupe
+      `analytics-service` s'est retrouvé avec des offsets commités en fin de log sur deux partitions
+      d'un topic métier. `StreamsBuilderFactoryManager.start()` appelle
+      `StreamsBuilderFactoryBean.start()` **directement**, sans jamais lire `isAutoStartup()`
+      (`javap -c`). Un garde-fou qui ne garde rien tout en ayant l'air de garder — même famille que
+      `LISTENED_STAGES`. Remède : neutraliser le **manager** (`@MockitoBean`), et le prouver au
+      broker — groupe supprimé, `mvn test` relancé, `--list` ne montre **aucun** groupe
+      `analytics-service`. Consigné en CLAUDE.md §5.
+
+      **Corrigé au passage** : `analytics-service` était le **seul des six** sans
+      `server.address: ${SERVER_ADDRESS:127.0.0.1}`. Il n'avait aucun endpoint quand la règle a été
+      posée en P4-T7, et un module sans endpoint ne se remarque pas dans une revue. P9-T6 va lui en
+      donner, donc la ligne arrive avant les endpoints. Un test la garde désormais.
+
+      **À traiter, pas oublié** : le profil `cloud-stream` de `notification-service` (P1-T7) reste
+      épinglé à `json.value.type: com.formation.eda.events.order.OrderPlaced`. Ce profil est un banc
+      de comparaison, pas un chemin de production, mais il consomme `shop.order.events.v1` — qui
+      porte trois types depuis la phase 6. Il échouerait sur le premier `OrderCancelled`. → **P9-T2**.
 - [ ] **P9-T2** KStream → agrégation du chiffre d'affaires par fenêtre glissante de 5 min.
 - [ ] **P9-T3** KTable du stock courant par SKU, alimentée par `shop.inventory.events.v1` (topic compacté).
 - [ ] **P9-T4** Join stream-table : enrichir les commandes avec le stock disponible.
