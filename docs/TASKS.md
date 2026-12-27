@@ -2162,6 +2162,7 @@ Objectif : traiter les flux, pas les messages un par un.
       *Dette notée* : `OrderLineDemandSerde` est le troisième serde interne de forme identique
       (avec `RevenueSnapshotSerde` et `StockPositionSerde`). La triple répétition appelle un
       `InternalJsonSerde<T>` générique ; laissée telle quelle pour que les trois se lisent pareil.
+      Commit [`db21523`](../../../commit/db21523).
 - [ ] **P9-T5** Détection d'anomalie : plus de N commandes du même client en 1 min → `FraudSuspected`.
 - [ ] **P9-T6** State store + Interactive Queries exposées en REST.
 - [ ] **P9-T7** Comprendre les topics internes générés (`-changelog`, `-repartition`) et leur coût.
