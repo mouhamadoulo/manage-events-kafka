@@ -2196,15 +2196,16 @@ Objectif : traiter les flux, pas les messages un par un.
       messages francais. Les 2 tests ont d'abord echoue (`expected: "A_B" but was: "A?B"`).
       Commit [`cc57645`](../../../commit/cc57645).
 - [x] **P9-T5** Détection d'anomalie : plus de N commandes du même client en 1 min → `FraudSuspected`. *(2026-12-27)*
-      *Vérif* : `./mvnw -pl analytics-service test` → **65 tests**. Puis au broker, sur
-      l'historique, **4 alertes** pour **2 clients** — `cust-lat` (3 commandes) et `cust-lat2` —
-      et 4 records relus dans `shop.fraud.events.v1` :
+      *Vérif* : `./mvnw -pl analytics-service test` → **68 tests**. Puis au broker, sur
+      l'historique, **6 alertes** pour **2 clients**, relues dans `shop.fraud.events.v1` :
 
       ```
-      cust-lat   [12:11:38.867 -> 12:12:38.867] n=3 : ['24448bc9', '4d1085c2', '98ddec64']
-      cust-lat2  [12:15:07.098 -> 12:16:07.098] n=3 : ['30beea19', 'f250a16c', '557b6467']
-      cust-lat2  [12:16:05.344 -> 12:17:05.344] n=3 : ['f250a16c', '557b6467', 'c4b250dd']
-      cust-lat2  [12:15:07.863 -> 12:16:07.863] n=4 : ['30beea19', 'f250a16c', '557b6467', 'c4b250dd']
+      cust-lat   n=3 cites=3 depuis 12:11:38.867
+      cust-lat2  n=3 cites=3 depuis 12:15:07.098
+      cust-lat2  n=4 cites=4 depuis 12:15:07.863
+      cust-lat2  n=5 cites=5 depuis 12:15:08.632
+      cust-lat2  n=4 cites=4 depuis 12:16:05.344
+      cust-lat2  n=3 cites=3 depuis 12:16:06.319
       ```
 
       **La prédiction portait sur les clients et elle tient** : 2 clients signalés, exactement
@@ -2231,16 +2232,33 @@ Objectif : traiter les flux, pas les messages un par un.
       lien vers les commandes vit dans `orderIds`, en clair. Vérifié au topic :
       `causationId=None` sur les 4 records.
 
-      **Le défaut mesuré, et il est vicieux.** Les 5 commandes de `cust-lat2` tiennent en **3,3
-      secondes** — donc toutes dans une fenêtre d'une minute, en théorie. Aucune fenêtre n'en
-      voit 5. Deux causes : la fenêtre *avant* est `[t + 1 ms, t + 1 ms + taille]`, donc
-      `[12:16:05.344 → …]` exclut la commande de `12:16:05.`**`343`** à une milliseconde près
-      (sémantique, pas défaut) ; et surtout **17 records ont été écartés pour expiration**, avec
-      un écart temps-du-flux / record allant jusqu'à **7,91 jours** — le re-clage par client
-      impose un topic de repartition relu dans l'ordre du traitement, exactement le défaut de
-      P9-T2 par le même chemin. La conséquence est pire qu'une alerte manquante : l'alerte
-      **existe** et **sous-estime** la gravité, 4 commandes annoncées là où il y en a 5. Elle a
-      l'air complète.
+      **Le défaut mesuré, et c'est le plus instructif de la phase 9.** La tolérance au retard ne
+      dégrade pas le résultat : elle décide s'il y en a un. Même code, mêmes données, seule la
+      tolérance change :
+
+      | tolérance | records écartés | alertes | compte max |
+      |---|---|---|---|
+      | 5 min, 1ʳᵉ exécution | 17 | 4 | 4 |
+      | 5 min, 2ᵉ exécution | 110 | **0** | — |
+      | 720 h | 0 (dans cette topologie) | 6 | **5** |
+
+      Les 5 commandes de `cust-lat2` tiennent en **3,3 secondes**, donc dans une seule fenêtre
+      d'une minute — mais à 5 minutes de tolérance aucune fenêtre n'en voyait 5, et à la seconde
+      exécution la détection avait **entièrement disparu**, sans une erreur, le flux restant
+      `RUNNING`. Le mécanisme est celui de P9-T2 par le même chemin : le re-clage par client
+      impose un topic de repartition relu dans l'ordre du **traitement**, donc l'entrelacement
+      des partitions suffit à tout emporter. À 720 h, la fenêtre `[12:15:08.632 → …]` porte enfin
+      les 5.
+
+      Conséquence de méthode : **un chiffre tiré d'un rejeu ne veut rien dire sans sa
+      tolérance**. Et le compromis n'a pas de bonne réponse universelle — une tolérance longue
+      rend le rejeu fidèle mais garde les fenêtres ouvertes, donc l'état (en mémoire ici) ne se
+      libère pas. D'où `eda.analytics.fraud.grace`, court par défaut et long pour un rejeu, au
+      lieu d'une constante.
+
+      À noter aussi, sans rapport avec la tolérance : la fenêtre *avant* est
+      `[t + 1 ms, t + 1 ms + taille]`, donc `[12:16:05.344 → …]` exclut la commande de
+      `12:16:05.`**`343`** à une milliseconde près. Sémantique, pas défaut.
 
       **Un faux garde-fou démasqué en chemin.** `SchemaCoherenceTest` promettait « chaque type a
       sa ligne de sujet » mais `knownTypes()` dérivait sa liste de `subjects.properties`
@@ -2249,6 +2267,22 @@ Objectif : traiter les flux, pas les messages un par un.
       test part désormais des **fichiers** (`Files.list`), et la liste des topics est dérivée de
       `Topics` par réflexion au lieu d'être recopiée. Sabotage de contrôle : en retirant la
       ligne, **seul** le nouveau test échoue, les quatre anciens restent verts.
+
+      **Un agrégat borné, après revue.** « Borné par la fenêtre » était une illusion : rien ne
+      limite le nombre de commandes d'un client en une minute, et une fenêtre glissante crée
+      jusqu'à deux fenêtres par record, chacune portant sa copie de la liste — l'état est donc
+      **quadratique**, sur un store en mémoire. Avant la saturation, le symptôme serait une
+      alerte au-delà de `max.request.size` : le producteur lève et le moteur s'arrête, donc le
+      détecteur meurt exactement quand il y a le plus à détecter. `CustomerBurst` retient
+      désormais 20 identifiants au plus et compte séparément le total ; `orderCount` est ce
+      total, jamais la taille de la liste — la confondre ferait passer une rafale de mille
+      commandes pour une rafale de vingt, donc sous un filtre de gravité.
+
+      Le `maxItems` correspondant **n'a pas pu entrer dans le schéma** : le registre l'a refusé
+      en 409 `MAX_ITEMS_ADDED`, une borne étant une restriction, donc une évolution
+      incompatible. Elle attendra un topic `.v2` ; en attendant le producteur se limite et le
+      contrat le dit en clair. C'est le principe déjà invoqué en P9-T4 pour refuser un `pattern`
+      sur `OrderPlaced`, cette fois imposé par le registre plutôt que choisi.
 
       *Dette soldée au passage* : les trois serdes internes quasi identiques notés en P9-T4
       deviennent des sous-classes de trois lignes d'`InternalJsonSerde<T>`.

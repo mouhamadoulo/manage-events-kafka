@@ -40,7 +40,8 @@ class CustomerBurstSerdeTest {
         JsonNode node = JsonMapper.builder().build().readTree(bytes);
 
         assertThat(node.propertyNames())
-                .containsExactlyInAnyOrder("customerId", "orderIds", "firstAt", "lastAt");
+                .containsExactlyInAnyOrder("customerId", "orderIds", "total", "firstAt",
+                        "lastAt");
     }
 
     @Test

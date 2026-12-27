@@ -31,12 +31,17 @@ import java.util.Objects;
  * <p>La cle de partition est le {@code customerId} : le fait appartient au client, et deux
  * alertes du meme client doivent rester ordonnees.
  *
- * @param orderCount  nombre de commandes dans la fenetre. Redondant avec {@code orderIds.size()},
- *                    et volontairement : un lecteur qui filtre sur la gravite ne doit pas avoir a
- *                    deserialiser une liste pour connaitre un seuil franchi.
- * @param orderIds    les commandes en cause, dans l'ordre ou la fenetre les a vues. C'est ce qui
- *                    rend l'alerte actionnable : « 5 commandes en 60 s » sans dire lesquelles
- *                    n'est pas verifiable par celui qui la recoit.
+ * @param orderCount  nombre <b>total</b> de commandes dans la fenetre. Ce n'est PAS la taille
+ *                    d'{@code orderIds}, qui est tronquee : lire la liste a sa place
+ *                    sous-compterait une grosse rafale, qui passerait alors sous un filtre de
+ *                    gravite. C'est aussi ce qui permet de filtrer sans deserialiser la liste.
+ * @param orderIds    un ECHANTILLON des commandes en cause, dans l'ordre ou la fenetre les a
+ *                    vues, borne a {@value #MAX_SAMPLE}. C'est ce qui rend l'alerte actionnable
+ *                    — « 5 commandes en 60 s » sans dire lesquelles n'est pas verifiable — et la
+ *                    borne est ce qui empeche une rafale massive de produire un message
+ *                    au-dela de {@code max.request.size}, donc d'arreter le detecteur au pire
+ *                    moment. Quand {@code orderIds.size() < orderCount}, l'echantillon est
+ *                    partiel, et le lecteur le voit en comparant les deux.
  * @param windowStart debut de la fenetre glissante, en <b>temps d'evenement</b> et non de
  *                    traitement — l'alerte doit designer le moment ou le client a commande, pas
  *                    celui ou on s'en est apercu.
@@ -55,6 +60,19 @@ public record FraudSuspected(
 
     public static final int VERSION = 1;
     public static final String TYPE = "FraudSuspected";
+
+    /**
+     * Taille maximale de l'echantillon d'identifiants porte par l'alerte.
+     *
+     * <p><b>Dans le code seulement, et pas dans le schema.</b> Ajouter un {@code maxItems} au
+     * contrat serait le geste evident ; le Schema Registry le refuse
+     * ({@code MAX_ITEMS_ADDED}, 409), parce qu'une borne est une <b>restriction</b>, donc une
+     * evolution incompatible : un consumer ecrit pour l'ancien contrat accepte des listes plus
+     * longues, mais un message deja publie pourrait ne plus valider. La borne attendra un topic
+     * {@code .v2}. En attendant, c'est le producteur qui se limite, et le javadoc du champ le
+     * dit a l'endroit ou un lecteur du contrat se poserait la question.
+     */
+    public static final int MAX_SAMPLE = 20;
 
     public FraudSuspected {
         Objects.requireNonNull(envelope, "envelope");
@@ -77,9 +95,18 @@ public record FraudSuspected(
             throw new IllegalArgumentException("orderCount (" + orderCount
                     + ") n'atteint pas threshold (" + threshold + ") : ce n'est pas une rafale");
         }
-        if (orderIds.size() != orderCount) {
-            throw new IllegalArgumentException("orderCount (" + orderCount
-                    + ") ne correspond pas aux " + orderIds.size() + " commandes citees");
+        if (orderIds.isEmpty()) {
+            // Une alerte qui ne cite aucune commande n'est pas verifiable.
+            throw new IllegalArgumentException("orderIds ne peut pas etre vide");
+        }
+        if (orderIds.size() > MAX_SAMPLE) {
+            throw new IllegalArgumentException("echantillon non borne : " + orderIds.size()
+                    + " > " + MAX_SAMPLE);
+        }
+        if (orderIds.size() > orderCount) {
+            // L'inverse est normal (echantillon tronque) ; celui-ci est un bug de comptage.
+            throw new IllegalArgumentException("orderCount (" + orderCount + ") inferieur aux "
+                    + orderIds.size() + " commandes citees");
         }
         if (windowEnd.isBefore(windowStart)) {
             throw new IllegalArgumentException("windowEnd est avant windowStart");
@@ -90,18 +117,24 @@ public record FraudSuspected(
      * La rafale n'a pas de cause unique : voir le javadoc de la classe.
      */
     public static FraudSuspected detected(String customerId,
-                                          List<String> orderIds,
+                                          int orderCount,
+                                          List<String> orderIdSample,
                                           Instant windowStart,
                                           Instant windowEnd,
                                           int threshold) {
         return new FraudSuspected(
                 EventEnvelope.root(TYPE, customerId, VERSION),
                 customerId,
-                orderIds.size(),
-                orderIds,
+                orderCount,
+                orderIdSample,
                 windowStart,
                 windowEnd,
                 threshold);
+    }
+
+    /** Vrai quand l'alerte ne cite qu'une partie des commandes comptees. */
+    public boolean sampleIsPartial() {
+        return orderIds.size() < orderCount;
     }
 
     @Override

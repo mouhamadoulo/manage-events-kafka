@@ -140,6 +140,11 @@ eda:
       # Le seuil voyage DANS l'evenement : sans lui, une alerte relue plus tard ne dit pas si
       # ce compte etait beaucoup.
       threshold: ${FRAUD_THRESHOLD:3}
+      # Retard tolere avant qu'un record soit jete en silence. Le reglage le plus
+      # consequent de la topologie : a 5 minutes, deux rejeux du MEME historique ont donne
+      # 17 rejets et 4 alertes, puis 110 rejets et 0 alerte. Pour rejouer un historique,
+      # le pousser au-dela de l'etendue des donnees (FRAUD_GRACE=PT720H).
+      grace: ${FRAUD_GRACE:PT5M}
 
 server:
   # Lie au LOOPBACK, pas a toutes les interfaces.

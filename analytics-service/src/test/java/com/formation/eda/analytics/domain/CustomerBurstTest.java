@@ -71,4 +71,51 @@ class CustomerBurstTest {
         assertThatThrownBy(() -> one.orderIds().add("order-x"))
                 .isInstanceOf(UnsupportedOperationException.class);
     }
+    /**
+     * La borne qui empeche le detecteur de mourir quand il y a le plus a detecter.
+     *
+     * <p>« Borne par la fenetre » etait une illusion : rien ne limite le nombre de commandes
+     * d'un client en une minute, et une fenetre glissante cree jusqu'a DEUX fenetres par record,
+     * chacune portant sa copie de la liste — l'etat est donc quadratique. Avant la saturation,
+     * le symptome serait une alerte au-dela de {@code max.request.size} (1 Mo), donc un
+     * producteur qui leve et un moteur Kafka Streams arrete.
+     */
+    @Test
+    @DisplayName("la liste d'identifiants est bornee, le compte ne l'est pas")
+    void theIdListIsCappedButTheCountIsNot() {
+        CustomerBurst burst = CustomerBurst.empty("cust-1");
+        for (int i = 0; i < CustomerBurst.MAX_RETAINED_IDS + 30; i++) {
+            burst = burst.with("order-" + i, T0.plusSeconds(i));
+        }
+
+        assertThat(burst.orderIds()).hasSize(CustomerBurst.MAX_RETAINED_IDS);
+        assertThat(burst.count())
+                .as("le compte doit rester vrai, sinon une grosse rafale passe pour une petite")
+                .isEqualTo(CustomerBurst.MAX_RETAINED_IDS + 30);
+        assertThat(burst.truncated()).isTrue();
+        // Les identifiants retenus sont les PREMIERS : ce sont eux qui situent le debut de la
+        // rafale, et c'est ce qu'un humain remonte en premier.
+        assertThat(burst.orderIds().getFirst()).isEqualTo("order-0");
+    }
+
+    @Test
+    @DisplayName("sous le plafond, rien n'est tronque")
+    void nothingIsTruncatedBelowTheCap() {
+        CustomerBurst burst = CustomerBurst.empty("cust-1")
+                .with("order-a", T0).with("order-b", T0.plusSeconds(1));
+
+        assertThat(burst.truncated()).isFalse();
+        assertThat(burst.count()).isEqualTo(burst.orderIds().size());
+    }
+
+    @Test
+    @DisplayName("un doublon n'augmente pas le compte")
+    void theDuplicateDoesNotInflateTheCount() {
+        // Le compte etant desormais un champ propre, le doublon pourrait l'incrementer sans
+        // toucher a la liste — ce qui ferait franchir le seuil a un client qui n'a rien fait.
+        CustomerBurst burst = CustomerBurst.empty("cust-1")
+                .with("order-a", T0).with("order-a", T0.plusSeconds(5));
+
+        assertThat(burst.count()).isEqualTo(1);
+    }
 }

@@ -26,7 +26,7 @@
     "orderCount": {
       "type": "integer",
       "minimum": 2,
-      "description": "Nombre de commandes dans la fenetre. Redondant avec la taille de orderIds, pour qu'un lecteur puisse filtrer sans deserialiser la liste."
+      "description": "Nombre TOTAL de commandes dans la fenetre. Ce n'est pas la taille d'orderIds, qui est un echantillon tronque : lire la liste a sa place sous-compterait une grosse rafale, qui passerait alors sous un filtre de gravite."
     },
     "orderIds": {
       "type": "array",
@@ -36,7 +36,7 @@
         "minLength": 1,
         "maxLength": 64
       },
-      "description": "Les commandes en cause, dans l'ordre vu par la fenetre. C'est ce qui rend l'alerte verifiable."
+      "description": "ECHANTILLON des commandes en cause, dans l'ordre vu par la fenetre. Le producteur le borne a FraudSuspected.MAX_SAMPLE (20) pour qu'une rafale massive ne produise pas un message au-dela de max.request.size, ce qui arreterait le detecteur au pire moment. La borne n'est PAS exprimee par un maxItems : l'ajouter est une restriction, donc une evolution de contrat incompatible que le registre refuse (MAX_ITEMS_ADDED). Elle attendra un topic .v2. Si la taille est inferieure a orderCount, l'echantillon est partiel."
     },
     "windowStart": {
       "type": "string",
