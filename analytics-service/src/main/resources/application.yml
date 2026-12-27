@@ -19,18 +19,28 @@ spring:
       # Plusieurs fonctions : separateur point-virgule, et non virgule — la virgule compose
       # des fonctions en CHAINE (f|g), le point-virgule les declare cote a cote. Se tromper
       # ici donnerait une seule topologie ou la sortie de l'une alimenterait l'autre.
-      definition: orderEventsAnalytics;inventoryStockTable
+      definition: orderEventsAnalytics;stockEnrichment
     stream:
       bindings:
         # Convention imposee : <fonction>-in-<index>. Aucun rapport avec le nom du topic, qui
         # est donne par "destination".
         orderEventsAnalytics-in-0:
           destination: shop.order.events.v1
-        # P9-T3. Topic deja partitionne par SKU, qui est la cle de l'agregat : groupByKey
-        # suffit, sans repartition — contrairement a l'agregation du CA, qui regroupe par
-        # devise, une cle que le topic ne porte pas.
-        inventoryStockTable-in-0:
+        # P9-T3 et P9-T4, dans une seule fonction a DEUX entrees (BiConsumer).
+        #
+        # WHY les deux ensemble : une KTable appartient au StreamsBuilder qui l'a construite, et
+        # ne se joint que dans sa propre topologie. Depuis P9-T3 chaque fonction est une instance
+        # KafkaStreams distincte, donc la table ne peut pas etre jointe depuis la fonction du CA.
+        # L'alternative aurait ete de reconstruire la table dans une seconde fonction, au prix
+        # d'une agregation et d'un changelog en double.
+        #
+        # -in-0 alimente la table ; -in-1 est enrichi par elle. L'ordre suit les parametres du
+        # BiConsumer, et l'inverser brancherait chaque topic sur le mauvais traitement sans
+        # qu'aucune verification ne proteste : les deux entrees ont le meme type.
+        stockEnrichment-in-0:
           destination: shop.inventory.events.v1
+        stockEnrichment-in-1:
+          destination: shop.order.events.v1
       kafka:
         streams:
           binder:
@@ -55,7 +65,7 @@ spring:
             functions:
               orderEventsAnalytics:
                 application-id: analytics-service-revenue
-              inventoryStockTable:
+              stockEnrichment:
                 application-id: analytics-service-stock
             # Topics declares dans infra/topics, et le broker refuse la creation implicite
             # (auto.create.topics.enable=false). A noter pour la suite : cela n'empeche pas

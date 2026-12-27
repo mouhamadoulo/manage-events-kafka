@@ -2099,7 +2099,69 @@ Objectif : traiter les flux, pas les messages un par un.
       `application-id` par fonction, gardé par un test qui dérive la liste des fonctions de la
       définition et refuse les doublons — vérifié par sabotage. Consigné en CLAUDE.md §5.
       Commit [`24645af`](../../../commit/24645af).
-- [ ] **P9-T4** Join stream-table : enrichir les commandes avec le stock disponible.
+- [x] **P9-T4** Join stream-table : enrichir les lignes de commande avec la position de stock de leur SKU. *(2026-12-27)*
+      *Vérif* : `./mvnw -pl analytics-service test` → **48 tests, 0 échec**. Puis sur le broker,
+      **46 lignes** confrontées, 10 SKU :
+
+      ```
+      SKU-VIDE x1 pour order-3ae8ecde... -> INSUFFISANT   (dernier_dispo_connu=0,    net_reserve=0)
+      SKU-1    x1 pour order-3ae8ecde... -> INCONNU       (dernier_dispo_connu=null, net_reserve=6)
+      SKU-2    x2 pour order-e4fd005e... -> SANS_POSITION (dernier_dispo_connu=null, net_reserve=0)
+      verdicts : SANS_POSITION 20, INCONNU 21, INSUFFISANT 5
+      ```
+
+      **Le join dicte toute la forme, par le co-partitionnement.** La table est clée par SKU, les
+      commandes par `orderId` : il faut re-cler le flux. Et comme une commande porte N lignes, le
+      re-clage est un `flatMap` — une commande entre, N demandes sortent — d'où le topic de
+      repartition que P9-T3 avait justement évité. Les deux topics ont 3 partitions, donc le
+      co-partitionnement tient ; sinon Kafka Streams lèverait une `TopologyException` au
+      démarrage, l'un des rares défauts bruyants de cette famille.
+
+      **Les deux tâches vivent dans une seule fonction, et ce n'est pas un choix de confort.** Un
+      `KTable` appartient au `StreamsBuilder` qui l'a construit et ne se joint que dans sa propre
+      topologie ; depuis P9-T3 chaque fonction est une instance `KafkaStreams` distincte. Restait
+      soit reconstruire la table ailleurs — agrégation et changelog en double — soit une
+      `BiConsumer` à deux entrées, retenue. `getNumberOfInputs()` rend `iconst_2` pour
+      `BiConsumer`/`BiFunction`, vérifié par `javap`.
+
+      **Le défaut mesuré, et il a deux étages.** Écrit d'abord avec un `join` interne, puis
+      comparé au `leftJoin` sur le même historique :
+
+      ```
+      SKU-2      inner= 0  left= 4  perdues=4  <- aucune position
+      SKU-4      inner= 0  left= 1  perdues=1  <- aucune position
+      SKU-7      inner= 0  left= 2  perdues=2  <- aucune position
+      SKU-LIVE   inner= 0  left= 1  perdues=1  <- aucune position
+      SKU-9      inner= 6  left= 7  perdues=1  <- A UNE position, et pourtant perdues
+      SKU-P6T2   inner= 1  left= 4  perdues=3  <- A UNE position, et pourtant perdues
+      TOTAL                        perdues=12   (34 lignes contre 46)
+      ```
+
+      Huit pertes sont **structurelles** : un SKU sans aucune position ne produit rien en join
+      interne. C'est déjà le mauvais choix, puisqu'un article commandé dont l'inventaire n'a
+      jamais rien dit est l'anomalie la plus intéressante du lot. Mais **quatre pertes frappent
+      des SKU qui ONT une position** : la ligne a été traitée avant que la table n'atteigne cette
+      clé. C'est une **course entre les deux entrées** au rejeu, donc le jeu de lignes perdues
+      change d'une exécution à l'autre. Aucun test unitaire ne reproduit cela — seule la
+      comparaison des deux comptes sur de vraies données l'attrape.
+
+      **Ce join n'est pas temporellement correct, et ce n'est pas corrigeable ici.** La correction
+      passe par un *versioned state store*, et `Stores` n'en offre qu'une forme,
+      `persistentVersionedKeyValueStore`, adossée à `RocksDbVersionedKeyValueBytesStoreSupplier`
+      — **aucune variante en mémoire**. Sur ce poste ARM64 où RocksDB ne se charge pas, le join
+      lit donc toujours la table telle qu'elle est au **traitement**. Observé dans les verdicts :
+      des `preuve_agee_de_s` **négatifs** jusqu'à `-160321`, la position étant plus récente que
+      la commande qu'elle qualifie. Même défaut de reproductibilité qu'en P9-T2, autre chemin.
+
+      **Et le verdict n'autorise rien.** La décision de réserver appartient à `inventory-service`,
+      sous verrou `for update` dans la transaction qui écrit le mouvement. Ce verdict est un
+      indicateur de read-side, en retard et partiel : le lire comme un contrôle de disponibilité
+      conduirait à survendre, deux commandes concurrentes voyant toutes deux `SUFFISANT`. Le
+      javadoc de `StockCheck` le dit à l'endroit où quelqu'un serait tenté de s'en servir.
+
+      *Dette notée* : `OrderLineDemandSerde` est le troisième serde interne de forme identique
+      (avec `RevenueSnapshotSerde` et `StockPositionSerde`). La triple répétition appelle un
+      `InternalJsonSerde<T>` générique ; laissée telle quelle pour que les trois se lisent pareil.
 - [ ] **P9-T5** Détection d'anomalie : plus de N commandes du même client en 1 min → `FraudSuspected`.
 - [ ] **P9-T6** State store + Interactive Queries exposées en REST.
 - [ ] **P9-T7** Comprendre les topics internes générés (`-changelog`, `-repartition`) et leur coût.

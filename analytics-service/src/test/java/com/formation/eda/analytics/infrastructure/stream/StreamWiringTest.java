@@ -8,6 +8,7 @@ import org.springframework.context.ApplicationContext;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -49,7 +50,7 @@ class StreamWiringTest extends com.formation.eda.analytics.OfflineStreamsTest {
         List<String> functions = List.of(definition.split(";"));
         assertThat(functions)
                 .as("les deux topologies doivent etre declarees")
-                .containsExactlyInAnyOrder("orderEventsAnalytics", "inventoryStockTable");
+                .containsExactlyInAnyOrder("orderEventsAnalytics", "stockEnrichment");
 
         for (String function : functions) {
             assertThat(context.containsBean(function))
@@ -57,7 +58,12 @@ class StreamWiringTest extends com.formation.eda.analytics.OfflineStreamsTest {
                             + "ce nom : la fonction a ete renommee sans la configuration",
                             function)
                     .isTrue();
-            assertThat(context.getBean(function)).isInstanceOf(Consumer.class);
+            // Consumer a une entree, BiConsumer deux : le binder compte les entrees sur ce
+            // type (getNumberOfInputs rend iconst_2 pour BiConsumer/BiFunction, verifie par
+            // javap). Un troisieme type ici voudrait dire une topologie qui PRODUIT, ce qui
+            // demanderait un binding de sortie que personne n'a declare.
+            assertThat(context.getBean(function))
+                    .isInstanceOfAny(Consumer.class, BiConsumer.class);
         }
     }
 
@@ -125,10 +131,36 @@ class StreamWiringTest extends com.formation.eda.analytics.OfflineStreamsTest {
     @Test
     void theStockTableReadsTheInventoryTopic() {
         assertThat(context.getEnvironment().getProperty(
-                "spring.cloud.stream.bindings.inventoryStockTable-in-0.destination"))
+                "spring.cloud.stream.bindings.stockEnrichment-in-0.destination"))
                 .isEqualTo(Topics.INVENTORY_EVENTS);
 
-        assertThat(InventoryStockTopology.STOCK_STORE).isEqualTo("stock-by-sku");
+        assertThat(StockEnrichmentTopology.STOCK_STORE).isEqualTo("stock-by-sku");
+        assertThat(StockEnrichmentTopology.ORDER_LINES_REPARTITION)
+                .isEqualTo("order-lines-by-sku");
+    }
+
+    /**
+     * P9-T4 : l'ORDRE des deux entrees, que rien d'autre ne verifie.
+     *
+     * <p>Les deux parametres du {@code BiConsumer} sont du meme type,
+     * {@code KStream<String, DomainEvent>}. Echanger les deux {@code destination} compile,
+     * demarre, et met chaque topic sur le mauvais traitement : les commandes alimenteraient la
+     * table de stock — ou leur type ne serait pas replie, donc des positions toutes vides — et
+     * les evenements d'inventaire seraient eclates en lignes de commande, ou le {@code filter}
+     * sur {@code OrderPlaced} les jetterait tous. Resultat : deux traitements parfaitement
+     * silencieux et entierement vides.
+     */
+    @Test
+    void theTwoInputsAreNotSwapped() {
+        assertThat(context.getEnvironment().getProperty(
+                "spring.cloud.stream.bindings.stockEnrichment-in-0.destination"))
+                .as("-in-0 est le premier parametre : il ALIMENTE la table")
+                .isEqualTo(Topics.INVENTORY_EVENTS);
+
+        assertThat(context.getEnvironment().getProperty(
+                "spring.cloud.stream.bindings.stockEnrichment-in-1.destination"))
+                .as("-in-1 est le second : il est ENRICHI par la table")
+                .isEqualTo(Topics.ORDER_EVENTS);
     }
 
     /**
