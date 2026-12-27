@@ -2334,8 +2334,86 @@ Objectif : traiter les flux, pas les messages un par un.
       qui demande de gagner une course au démarrage ; il n'est couvert que par un test unitaire.
 
       Commit [`5822db9`](../../../commit/5822db9).
-- [ ] **P9-T7** Comprendre les topics internes générés (`-changelog`, `-repartition`) et leur coût.
-      *Vérif* : `kafka-topics.sh --list` avant/après.
+- [x] **P9-T7** Comprendre les topics internes générés (`-changelog`, `-repartition`) et leur coût. *(2026-12-27)*
+      Ardoise propre (groupes et topics internes supprimés, état du groupe attendu à `Empty`), puis
+      un démarrage : **24 → 30 topics**, six apparus, nommés
+      `<application.id>-<nom>-{changelog,repartition}`.
+
+      ```
+      analytics-service-fraud-orders-by-customer-1m-changelog
+      analytics-service-fraud-orders-by-customer-repartition
+      analytics-service-revenue-revenue-by-currency-5m-changelog
+      analytics-service-revenue-revenue-by-currency-repartition
+      analytics-service-stock-order-lines-by-sku-repartition
+      analytics-service-stock-stock-by-sku-changelog
+      ```
+
+      **Ils ne vont pas par paires**, et c'est le premier contresens à défaire. Un topic de
+      repartition naît d'un **re-clage**, un changelog naît d'un **store** : ce sont deux étapes
+      sans rapport. `stock` en est la preuve — son `order-lines-by-sku-repartition` sert le re-clage
+      des lignes de commande, son `stock-by-sku-changelog` sauvegarde la KTable, et aucun des deux
+      n'implique l'autre. Compter « une paire par topologie » donnerait le bon total ici par
+      coïncidence.
+
+      **Les trois régimes de configuration**, mesurés :
+
+      | topic | cleanup.policy | retention.ms | segment.bytes |
+      |---|---|---|---|
+      | changelog de KTable | `compact` | *(aucune)* | défaut |
+      | changelog fenêtré | `compact,delete` | calculée (voir ci-dessous) | défaut |
+      | repartition | `delete` | **-1** | **52 428 800** |
+
+      **Le coût caché de la tolérance au retard.** La retention d'un changelog fenêtré est
+      *calculée*, et la formule tombe exactement sur la mesure :
+
+      ```
+      revenue : 5 min (fenêtre) + 1 min (grace) + 24 h = 86 760 000 ms   mesuré 86 760 000
+      fraude  : 2 × 1 min       + 720 h (grace) + 24 h = 2 678 520 000   mesuré 2 678 520 000
+      ```
+
+      Les 24 h sont `windowstore.changelog.additional.retention.ms`, dont le défaut `86400000L` est
+      vérifié au bytecode. Deux enseignements. Une fenêtre **glissante** compte **2 ×** sa
+      `timeDifference`, pas une fois. Et surtout, le `FRAUD_GRACE=PT720H` de P9-T5 — un réglage
+      d'application, posé pour rendre un rejeu reproductible — a fait passer la retention de ce
+      topic de ~1 jour à **~31 jours** : un réglage applicatif fixe en silence une retention
+      **côté broker**, et rien dans la configuration du service ne le dit.
+
+      **Le purge, et pourquoi l'offset de fin ment.** Un topic de repartition a
+      `retention.ms=-1` : le broker n'en effacera jamais rien, c'est Kafka Streams qui purge
+      lui-même par `deleteRecords` après commit. Résultat mesuré :
+
+      ```
+      fraud-orders-by-customer-repartition   début=35  fin=35  ->  0 record présent, 8 712 o sur disque
+      stock-order-lines-by-sku-repartition   début=46  fin=46  ->  0 record présent, 11 785 o sur disque
+      stock-by-sku-changelog                 début=0   fin=6   ->  6 records,        1 116 o
+      ```
+
+      Lire le seul offset de fin (`--time -1`, le défaut) annonce « 35 records » là où il n'en reste
+      **aucun** : le purge avance le **début** du log. Et les octets, eux, restent — `deleteRecords`
+      ne libère que des **segments entiers**, et le segment actif n'est jamais supprimable. D'où le
+      `segment.bytes` à 50 Mo au lieu du 1 Go du broker : des segments plus petits sont ce qui rend
+      le purge capable de rendre du disque. Sur un labo le segment ne roule jamais, donc le coût
+      disque d'un topic de repartition ne retombe **jamais** à zéro. Corollaire inquiétant : si
+      Streams s'arrête, plus personne ne purge, et `retention.ms=-1` dit que le broker ne prendra
+      pas le relais.
+
+      **Le coût, en chiffres.** Pour lire 46 923 o d'événements (`shop.order.events.v1` 25 601 o +
+      `shop.inventory.events.v1` 21 322 o), les trois topologies ont écrit **40 785 o** de topics
+      internes, soit **87 %** du volume source — l'état stocké approche le double du flux d'entrée.
+      Et **18 partitions ajoutées** (6 topics × 3) contre 6 partitions lues : sur un vrai cluster
+      c'est la partition, pas l'octet, qui coûte — fichiers ouverts, réplication, métadonnées de
+      contrôleur. Le facteur de réplication de ces topics vaut **1** ici (broker unique) ; en
+      production il se règle par
+      `spring.cloud.stream.kafka.streams.binder.configuration.replication.factor`, et chaque
+      changelog devient alors aussi cher à écrire que le topic métier qu'il résume.
+
+      *Vérif* : avant **24** topics dont **0** interne, après **30** dont **6**, puis `--describe`
+      de chacun pour les configurations ci-dessus, `kafka-get-offsets` aux deux bornes pour le
+      purge, et `kafka-log-dirs` pour les octets. Service lancé sans une ligne `ERROR`, les quatre
+      topologies ayant produit (39 `[CA]`, 6 `[STOCK]`, 46 `[STOCK+CMD]`, 6 `[FRAUDE]`).
+      **Aucun code modifié** : la tâche est une mesure. Un test de cablage sur les noms de topics
+      internes a été écarté — il les dériverait de `application.id` et du nom du store, donc
+      redirait le code au lieu de le vérifier (la tautologie de `SchemaCoherenceTest`).
 - [ ] **P9-T8** `TopologyTestDriver` pour tester la topologie sans broker.
 - [ ] **P9-T9** `docs/patterns/09-kafka-streams.md` : event time vs processing time, grace period, messages en retard.
 - [ ] **P9-T10** `inventory-service` publie un véritable **événement d'état** du stock
