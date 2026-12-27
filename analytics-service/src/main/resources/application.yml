@@ -16,13 +16,21 @@ spring:
     function:
       # Sans cette ligne, un contexte portant plusieurs beans fonctionnels ne sait pas lequel
       # brancher. Le nom est celui de la METHODE @Bean, pas celui de la classe.
-      definition: orderEventsAnalytics
+      # Plusieurs fonctions : separateur point-virgule, et non virgule — la virgule compose
+      # des fonctions en CHAINE (f|g), le point-virgule les declare cote a cote. Se tromper
+      # ici donnerait une seule topologie ou la sortie de l'une alimenterait l'autre.
+      definition: orderEventsAnalytics;inventoryStockTable
     stream:
       bindings:
         # Convention imposee : <fonction>-in-<index>. Aucun rapport avec le nom du topic, qui
         # est donne par "destination".
         orderEventsAnalytics-in-0:
           destination: shop.order.events.v1
+        # P9-T3. Topic deja partitionne par SKU, qui est la cle de l'agregat : groupByKey
+        # suffit, sans repartition — contrairement a l'agregation du CA, qui regroupe par
+        # devise, une cle que le topic ne porte pas.
+        inventoryStockTable-in-0:
+          destination: shop.inventory.events.v1
       kafka:
         streams:
           binder:
@@ -31,6 +39,24 @@ spring:
             # PREFIXE des topics internes (-changelog, -repartition). Le changer revient donc a
             # repartir de zero : nouveau groupe, donc rejeu complet, et nouveaux state stores.
             application-id: analytics-service
+            # UN application.id PAR FONCTION, et c'est obligatoire des la deuxieme.
+            #
+            # WHY: avec le binder Kafka Streams, chaque fonction de
+            # spring.cloud.function.definition devient sa PROPRE instance KafkaStreams — deux
+            # clients distincts, verifies dans la trace. Leur faire partager un application.id
+            # les met dans le meme groupe de consumers avec des topologies differentes : le
+            # second a s'abonner reecrit la souscription du groupe, et le premier perd ses
+            # partitions. Constate en P9-T3 — la table de stock marchait, l'agregation du CA ne
+            # recevait plus rien, zero ligne [CA], et AUCUNE erreur nulle part. Le groupe ne
+            # listait que shop.inventory.events.v1.
+            #
+            # Le prefixe commun garde la parente lisible ; ce sont deux applications Streams,
+            # donc deux jeux de topics internes et deux rejeux independants.
+            functions:
+              orderEventsAnalytics:
+                application-id: analytics-service-revenue
+              inventoryStockTable:
+                application-id: analytics-service-stock
             # Topics declares dans infra/topics, et le broker refuse la creation implicite
             # (auto.create.topics.enable=false). A noter pour la suite : cela n'empeche pas
             # Streams de creer ses topics INTERNES, qu'il cree par l'AdminClient et non par

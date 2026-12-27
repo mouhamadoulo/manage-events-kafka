@@ -2038,7 +2038,66 @@ Objectif : traiter les flux, pas les messages un par un.
       schéma — les 5 octets parasites que le commentaire du fichier dit justement vouloir éviter.
       Le test épingle les deux chemins **et** l'absence aux mauvais, sans quoi un rangement bien
       intentionné les redéplacerait sans rien casser de visible.
-- [ ] **P9-T3** KTable du stock courant par SKU, alimentée par `shop.inventory.events.v1` (topic compacté).
+- [x] **P9-T3** KTable des positions de stock par SKU, repliée depuis `shop.inventory.events.v1`. *(2026-12-27)*
+      *Vérif* : `./mvnw -pl analytics-service test` → **38 tests, 0 échec**. Puis sur le broker,
+      les 6 SKU de l'historique :
+
+      ```
+      SKU-1     net=6  reservations=11 liberations=8 refus=0 dernier_dispo_connu=null
+      SKU-3     net=2  reservations=3  liberations=1 refus=0 dernier_dispo_connu=null
+      SKU-9     net=0  reservations=0  liberations=0 refus=6 dernier_dispo_connu=0
+      SKU-P6T2  net=0  reservations=2  liberations=2 refus=0 dernier_dispo_connu=null
+      SKU-P6T3  net=2  reservations=1  liberations=0 refus=0 dernier_dispo_connu=null
+      SKU-VIDE  net=0  reservations=0  liberations=0 refus=3 dernier_dispo_connu=0
+      ```
+
+      **Le libellé d'origine était faux sur deux points**, et les deux changent la conception.
+      `shop.inventory.events.v1` n'est **pas** compacté — `cleanup.policy=delete`, 7 jours,
+      vérifié au broker et dans `infra/topics/create-topics.sh:49` ; seul `shop.order.store.v1`
+      est compacté dans ce dépôt. Et le « stock courant » n'est pas dérivable de ce topic : ses
+      trois événements sont des **deltas** (`StockReserved` dit « 3 ont été réservés », jamais
+      « il en reste 3 »), la source de vérité étant la table `stock` de `inventory-service`.
+
+      **D'où `groupByKey().aggregate()` et non `builder.table()`.** Deux raisons, chacune
+      suffisante : `table()` suppose un changelog compacté, et surtout il a une sémantique de
+      **remplacement** — dernière valeur par clé — qui n'a de sens que pour un état. Appliquée à
+      des deltas, elle ne donnerait pas un stock mais la dernière réservation vue. Compacter ce
+      topic serait destructeur pour la même raison. L'agrégation, elle, **rend une KTable**,
+      matérialisée dans un store dont le changelog est, lui, réellement compacté : KTable et
+      compaction sont donc bien au programme, sans toucher au topic source.
+
+      **Aucune repartition, et c'est le contraste avec P9-T2.** Le topic est déjà partitionné par
+      SKU, qui est la clé de l'agrégat, donc `groupByKey` suffit. P9-T2 regroupait par devise —
+      une clé que le topic ne porte pas — d'où un `map`, un topic de repartition, et le désordre
+      d'horodatages qui a fait expirer les fenêtres au rejeu. Mesuré :
+
+      ```
+      analytics-service-revenue-revenue-by-currency-5m-changelog  compact,delete   39 records
+      analytics-service-revenue-revenue-by-currency-repartition   delete           35 records
+      analytics-service-stock-stock-by-sku-changelog              compact           6 records
+      0 topic de repartition pour la table de stock
+      ```
+
+      Le changelog **fenêtré** sort en `compact,delete` et celui de la KTable en `compact` seul :
+      une fenêtre expire, une clé de KTable non. Matière prête pour **P9-T7**.
+
+      **Le net n'est pas borné à zéro, volontairement.** Avec 7 jours de rétention, une libération
+      dont la réservation est tombée hors du log arrive seule et fait passer le net sous zéro. Un
+      `Math.max(0, …)` rendrait le chiffre crédible en toute circonstance et effacerait le seul
+      signal qui dit « cette agrégation a commencé au milieu de l'histoire » : un nombre négatif
+      est un aveu lisible, un zéro est un mensonge plausible. Même raisonnement pour
+      `lastKnownAvailable`, `null` tant qu'aucun `StockUnavailable` n'a été vu — `0` affirmerait
+      une rupture jamais observée. `SKU-9` et `SKU-VIDE` montrent le cas inverse : un `0`
+      réellement observé.
+
+      **Le défaut trouvé en chemin, et il était muet.** Déclarer une deuxième fonction crée une
+      **seconde instance KafkaStreams**, pas une branche de la première. Avec le seul
+      `application-id` global, les deux tombaient dans le même groupe avec des topologies
+      différentes : la table de stock fonctionnait, l'agrégation du CA ne recevait plus rien —
+      **0 ligne `[CA]`, 0 ERROR, 0 WARN**, service `RUNNING`. Et le symptôme était *partiel* : la
+      topologie survivante ne voyait que 3 des 6 SKU, donc un résultat plausible. Corrigé par un
+      `application-id` par fonction, gardé par un test qui dérive la liste des fonctions de la
+      définition et refuse les doublons — vérifié par sabotage. Consigné en CLAUDE.md §5.
 - [ ] **P9-T4** Join stream-table : enrichir les commandes avec le stock disponible.
 - [ ] **P9-T5** Détection d'anomalie : plus de N commandes du même client en 1 min → `FraudSuspected`.
 - [ ] **P9-T6** State store + Interactive Queries exposées en REST.
@@ -2046,6 +2105,14 @@ Objectif : traiter les flux, pas les messages un par un.
       *Vérif* : `kafka-topics.sh --list` avant/après.
 - [ ] **P9-T8** `TopologyTestDriver` pour tester la topologie sans broker.
 - [ ] **P9-T9** `docs/patterns/09-kafka-streams.md` : event time vs processing time, grace period, messages en retard.
+- [ ] **P9-T10** `inventory-service` publie un véritable **événement d'état** du stock
+      (`sku`, `available`, `reserved`) sur un nouveau `shop.inventory.state.v1` **compacté**, lu
+      par un `builder.table()`. *(ouverte en P9-T3, second temps du choix fait ce jour-là)*
+      C'est le patron KTable canonique, et le seul qui donne un stock **absolu** : P9-T3 ne peut
+      rendre qu'un mouvement net, le topic d'événements ne portant aucune ligne de base. Coût :
+      un nouvel événement et son JSON Schema, un topic de plus, et du travail de producteur dans
+      `inventory-service`. Permettra de comparer les deux lectures côte à côte — l'agrégation de
+      deltas et la table d'états — ce qui est précisément la leçon.
 
 ---
 

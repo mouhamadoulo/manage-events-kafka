@@ -5,6 +5,9 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationContext;
 
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -36,11 +39,26 @@ class StreamWiringTest extends com.formation.eda.analytics.OfflineStreamsTest {
                 .as("spring.cloud.function.definition absent : avec plusieurs beans "
                         + "fonctionnels, le binder ne saurait pas lequel brancher")
                 .isNotBlank();
-        assertThat(context.containsBean(definition))
-                .as("spring.cloud.function.definition vaut '%s', mais aucun bean ne porte ce "
-                        + "nom : la fonction a ete renommee sans la configuration", definition)
-                .isTrue();
-        assertThat(context.getBean(definition)).isInstanceOf(Consumer.class);
+        // WHY le point-virgule : il declare des fonctions COTE A COTE. La virgule, elle,
+        // les COMPOSE en chaine (f|g) — la sortie de l'une alimentant l'autre. Les deux
+        // caracteres demarrent, et seul le second donne une topologie absurde en silence.
+        assertThat(definition)
+                .as("les fonctions se declarent separees par ';' ; ',' les composerait")
+                .doesNotContain(",");
+
+        List<String> functions = List.of(definition.split(";"));
+        assertThat(functions)
+                .as("les deux topologies doivent etre declarees")
+                .containsExactlyInAnyOrder("orderEventsAnalytics", "inventoryStockTable");
+
+        for (String function : functions) {
+            assertThat(context.containsBean(function))
+                    .as("spring.cloud.function.definition cite '%s', mais aucun bean ne porte "
+                            + "ce nom : la fonction a ete renommee sans la configuration",
+                            function)
+                    .isTrue();
+            assertThat(context.getBean(function)).isInstanceOf(Consumer.class);
+        }
     }
 
     /**
@@ -54,6 +72,63 @@ class StreamWiringTest extends com.formation.eda.analytics.OfflineStreamsTest {
         assertThat(context.getEnvironment().getProperty(
                 "spring.cloud.stream.bindings.orderEventsAnalytics-in-0.destination"))
                 .isEqualTo(Topics.ORDER_EVENTS);
+    }
+
+    /**
+     * Chaque fonction a son PROPRE application.id, et ils sont tous distincts.
+     *
+     * <p>Avec le binder Kafka Streams, chaque fonction devient une instance
+     * {@code KafkaStreams} a part entiere. Deux instances qui partagent un
+     * {@code application.id} sont deux topologies differentes dans le meme groupe de consumers :
+     * le second a s'abonner reecrit la souscription du groupe et le premier perd ses partitions.
+     *
+     * <p>Paye en P9-T3 : la table de stock agregeait correctement pendant que l'agregation du CA
+     * ne recevait plus un seul record. <b>Zero erreur, zero avertissement</b> — le service etait
+     * {@code RUNNING}, les deux topologies construites, et seul le groupe trahissait le probleme
+     * en ne listant que {@code shop.inventory.events.v1}. Une topologie muette ne se distingue
+     * pas d'une topologie sans donnees.
+     *
+     * <p>Le test derive la liste des fonctions de la definition plutot que de la coder en dur :
+     * ajouter une troisieme fonction sans lui donner d'identifiant fera echouer ce test, ce
+     * qu'une liste figee ne ferait pas.
+     */
+    @Test
+    void theFunctionsDoNotShareAnApplicationId() {
+        List<String> functions = List.of(context.getEnvironment()
+                .getProperty("spring.cloud.function.definition", "").split(";"));
+
+        Map<String, String> ids = new LinkedHashMap<>();
+        for (String function : functions) {
+            String id = context.getEnvironment().getProperty(
+                    "spring.cloud.stream.kafka.streams.binder.functions." + function
+                            + ".application-id");
+            assertThat(id)
+                    .as("la fonction '%s' n'a pas d'application.id propre : elle partagerait "
+                            + "le groupe d'une autre topologie, qui perdrait ses partitions",
+                            function)
+                    .isNotBlank();
+            ids.put(function, id);
+        }
+
+        assertThat(ids.values())
+                .as("deux topologies ne peuvent pas partager un application.id : %s", ids)
+                .doesNotHaveDuplicates();
+    }
+
+    /**
+     * P9-T3 : la table de stock lit le topic inventory, et son store porte un nom fige.
+     *
+     * <p>Le nom du store est celui du changelog ({@code <application.id>-<store>-changelog}) et
+     * celui par lequel P9-T6 interrogera la table. Un nom genere par le DSL se decalerait des
+     * qu'un operateur est insere en amont, sans qu'une ligne du code ne le dise.
+     */
+    @Test
+    void theStockTableReadsTheInventoryTopic() {
+        assertThat(context.getEnvironment().getProperty(
+                "spring.cloud.stream.bindings.inventoryStockTable-in-0.destination"))
+                .isEqualTo(Topics.INVENTORY_EVENTS);
+
+        assertThat(InventoryStockTopology.STOCK_STORE).isEqualTo("stock-by-sku");
     }
 
     /**
