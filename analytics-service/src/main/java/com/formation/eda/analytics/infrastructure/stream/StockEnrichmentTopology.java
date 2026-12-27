@@ -112,11 +112,15 @@ public class StockEnrichmentTopology {
                                 .withKeySerde(Serdes.String())
                                 .withValueSerde(new StockPositionSerde()));
 
+        // WHY LogSafe sur le SKU : c'est la CLE du record, qu'aucun JSON Schema ne valide (un
+        // schema porte sur la valeur), et que LabProducerController fixe librement. Voir
+        // LogSafe pour le detail.
         positions.toStream().peek((sku, position) -> log.info(
                 "[STOCK] {} net={} reservations={} liberations={} refus={} "
                         + "dernier_dispo_connu={} a={}",
-                sku, position.reservedNet(), position.reservations(), position.releases(),
-                position.refusals(), position.lastKnownAvailable(), position.lastEventAt()));
+                LogSafe.oneLine(sku), position.reservedNet(), position.reservations(),
+                position.releases(), position.refusals(), position.lastKnownAvailable(),
+                position.lastEventAt()));
 
         return positions;
     }
@@ -177,7 +181,11 @@ public class StockEnrichmentTopology {
         OrderLineDemand demand = check.demand();
         String message = "[STOCK+CMD] {} x{} pour {} -> {} (dernier_dispo_connu={}, "
                 + "preuve_agee_de_s={}, net_reserve={})";
-        Object[] args = {demand.sku(), demand.quantity(), demand.orderId(), check.verdict(),
+        // WHY LogSafe sur sku ET orderId : le sku n'est contraint a l'entree que par
+        // @NotBlank @Size(max = 64) et le schema par minLength/maxLength — aucune classe de
+        // caracteres ; l'orderId est la cle du record, qu'aucun schema ne couvre.
+        Object[] args = {LogSafe.oneLine(demand.sku()), demand.quantity(),
+                LogSafe.oneLine(demand.orderId()), check.verdict(),
                 check.knownAvailable(), check.evidenceAgeSeconds(),
                 check.position().reservedNet()};
 
@@ -207,7 +215,8 @@ public class StockEnrichmentTopology {
             default -> {
                 log.warn("[STOCK] type non replie sur {} : {}. La position de ce SKU n'est plus "
                                 + "complete tant que ce type n'est pas traite ici.",
-                        position.sku(), event.envelope().eventType());
+                        LogSafe.oneLine(position.sku()),
+                        LogSafe.oneLine(event.envelope().eventType()));
                 yield position;
             }
         };

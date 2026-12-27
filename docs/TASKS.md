@@ -2163,6 +2163,28 @@ Objectif : traiter les flux, pas les messages un par un.
       (avec `RevenueSnapshotSerde` et `StockPositionSerde`). La triple répétition appelle un
       `InternalJsonSerde<T>` générique ; laissée telle quelle pour que les trois se lisent pareil.
       Commit [`db21523`](../../../commit/db21523).
+
+      *Correctif de securite, meme tache* : une revue a relevé une **injection de journal** par le
+      `sku`. Le champ n'était contraint qu'en longueur — `@NotBlank @Size(max = 64)` à l'entrée,
+      `minLength`/`maxLength` dans le schéma, **aucune classe de caractères** — donc un saut de
+      ligne traversait le REST, la table `orders`, le topic, et sortait tel quel dans la trace
+      avec horodatage, niveau et préfixe forgés. Le classer « hygiène de log » aurait été faux
+      ici : la méthode de ce dépôt consiste à **lire les journaux comme preuve** (§6.6), et toute
+      la phase 9 a été validée en comptant des lignes `[CA]`, `[STOCK]`, `[STOCK+CMD]`. Une ligne
+      forgée ne salit pas la trace, elle fabrique l'évidence.
+
+      Deux couches, et la seconde est la porteuse. À l'entrée, un `@Pattern` étroit, confronté aux
+      10 SKU de l'historique avant d'être posé — aucun n'est rejeté. Au **point de rendu**,
+      `LogSafe.oneLine()` sur les 7 sites des deux topologies : le nettoyage ne touche pas la
+      donnée, qui est juste, seulement son affichage sur une ligne. La validation d'entrée ne
+      suffit pas, parce que `LabProducerController` écrit directement dans les topics et que les
+      événements déjà écrits ne repasseront jamais par là. Le motif n'a **pas** été porté dans le
+      JSON Schema : `json.fail.invalid.schema` vaut `true` des deux côtés, donc un seul record
+      historique hors motif partirait en DLT en se faisant passer pour une panne.
+
+      *Vérif* : les 2 tests de contrôle ont d'abord **échoué** contre le code non corrigé, ce qui
+      prouve la faille, puis `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS, 9
+      modules**, 03:10. Commit [`fa80c2c`](../../../commit/fa80c2c).
 - [ ] **P9-T5** Détection d'anomalie : plus de N commandes du même client en 1 min → `FraudSuspected`.
 - [ ] **P9-T6** State store + Interactive Queries exposées en REST.
 - [ ] **P9-T7** Comprendre les topics internes générés (`-changelog`, `-repartition`) et leur coût.

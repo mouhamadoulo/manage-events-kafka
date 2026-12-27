@@ -92,11 +92,12 @@ public class OrderEventsTopology {
         stream.peek((orderId, event) -> {
             if (event == null) {
                 log.warn("[streams] record a valeur nulle sur la cle {} — inattendu sur un topic "
-                        + "en retention par duree", orderId);
+                        + "en retention par duree", LogSafe.oneLine(orderId));
                 return;
             }
             log.debug("[streams] {} cle={} occurredAt={}",
-                    event.envelope().eventType(), orderId, event.envelope().occurredAt());
+                LogSafe.oneLine(event.envelope().eventType()), LogSafe.oneLine(orderId),
+                event.envelope().occurredAt());
         });
     }
 

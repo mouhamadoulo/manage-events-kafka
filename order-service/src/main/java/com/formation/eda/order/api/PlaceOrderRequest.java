@@ -10,6 +10,7 @@ import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.Size;
 
@@ -61,8 +62,35 @@ public record PlaceOrderRequest(
          */
         OrderChannel channel) {
 
+    /**
+     * Une ligne de commande.
+     *
+     * <p><b>Le motif du {@code sku} a ete ajoute en P9-T4</b>, apres une revue de securite. Le
+     * champ n'etait contraint que par {@code @NotBlank @Size(max = 64)} : un saut de ligne
+     * passait donc la validation, la base, le topic, et arrivait tel quel dans les journaux
+     * d'{@code analytics-service} ou il fabriquait une ligne entiere — horodatage, niveau et
+     * prefixe compris. Dans ce depot les journaux servent de <b>preuve</b> (CLAUDE.md §6.6),
+     * donc une ligne forgee fabrique l'evidence elle-meme.
+     *
+     * <p>Le motif est volontairement etroit, et a ete confronte aux 10 SKU presents dans
+     * l'historique du topic avant d'etre pose : aucun n'est rejete. {@code @Size} reste a cote,
+     * les deux disant des choses differentes — un motif sans borne laisserait passer 10 000
+     * caracteres parfaitement conformes.
+     *
+     * <p>La contrainte n'a <b>pas</b> ete portee dans le JSON Schema d'{@code OrderPlaced} :
+     * {@code json.fail.invalid.schema} vaut {@code true} des deux cotes, donc un seul record
+     * historique hors motif echouerait a la deserialisation et partirait en DLT en se faisant
+     * passer pour une panne. Et restreindre un champ est une evolution de contrat a negocier,
+     * pas un correctif. Le nettoyage cote consommateur ({@code LogSafe} d'analytics-service)
+     * couvre ce que cette porte ne voit pas : les evenements deja ecrits, et
+     * {@code LabProducerController} qui ecrit directement dans les topics.
+     */
     public record Line(
-            @NotBlank @Size(max = 64) String sku,
+            @NotBlank @Size(max = 64)
+            @Pattern(regexp = "[A-Za-z0-9._-]+",
+                    message = "ne peut contenir que des lettres, chiffres, point, tiret bas et "
+                            + "tiret")
+            String sku,
             @Min(1) @Max(1_000) int quantity,
             @NotNull @Positive @DecimalMax("1000000.00") @Digits(integer = 7, fraction = 2)
             BigDecimal unitPrice) {
