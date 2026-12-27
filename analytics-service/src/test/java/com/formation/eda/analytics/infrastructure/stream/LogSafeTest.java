@@ -52,6 +52,46 @@ class LogSafeTest {
         assertThat(LogSafe.oneLine("A\u001b[2JB")).isEqualTo("A_[2JB");
     }
 
+    /**
+     * Le defaut de la PREMIERE version de cette classe, releve par une revue et confirme a la
+     * mesure.
+     *
+     * <p>{@code \p{Cntrl}} est <b>ASCII seul</b> en Java — {@code [\x00-\x1F\x7F]} — alors que
+     * {@code str.splitlines()} de Python <b>coupe</b> sur U+0085, U+2028 et U+2029 (mesure :
+     * {@code "A\u2028B".splitlines()} rend 2 lignes). C'est un differentiel d'analyseur, et
+     * l'analyseur dupe serait <b>le notre</b> : toute la verification de la phase 9 a consiste a
+     * compter des lignes de journal avec {@code splitlines()} en Python. Un SKU porteur d'un
+     * U+2028 aurait donc forge une ligne dans l'outil de mesure lui-meme, en passant a travers
+     * un assainisseur ecrit pour empecher exactement cela.
+     */
+    @Test
+    @DisplayName("neutralise les controles Unicode hors ASCII, que \\p{Cntrl} laissait passer")
+    void theUnicodeControlsAreNeutralisedToo() {
+        // Ceux qui coupent reellement une ligne chez un lecteur Python : mesure a l'appui.
+        assertThat(LogSafe.oneLine("A\u0085B")).as("U+0085 NEL").isEqualTo("A_B");
+        assertThat(LogSafe.oneLine("A\u2028B")).as("U+2028 LINE SEPARATOR").isEqualTo("A_B");
+        assertThat(LogSafe.oneLine("A\u2029B")).as("U+2029 PARAGRAPH SEPARATOR").isEqualTo("A_B");
+
+        // U+009B CSI ne coupe pas de ligne mais ouvre une sequence de controle de terminal,
+        // comme \u001b[ en un seul caractere.
+        assertThat(LogSafe.oneLine("A\u009bB")).as("U+009B CSI").isEqualTo("A_B");
+
+        // U+202E inverse le SENS DE LECTURE : il ne coupe rien, mais fait lire une ligne a
+        // l'envers dans un terminal, donc afficher autre chose que ce qui est ecrit.
+        assertThat(LogSafe.oneLine("A\u202eB")).as("U+202E RIGHT-TO-LEFT OVERRIDE")
+                .isEqualTo("A_B");
+        assertThat(LogSafe.oneLine("A\u200eB")).as("U+200E LEFT-TO-RIGHT MARK").isEqualTo("A_B");
+    }
+
+    @Test
+    @DisplayName("laisse passer les lettres accentuees et les symboles imprimables")
+    void thePrintableNonAsciiSurvives() {
+        // WHY: le motif vise les categories de CONTROLE, pas le non-ASCII. Un filtre par
+        // liste blanche ASCII mutilerait les messages du depot, qui sont en francais.
+        assertThat(LogSafe.oneLine("référence-éàü")).isEqualTo("référence-éàü");
+        assertThat(LogSafe.oneLine("prix-€-120")).isEqualTo("prix-€-120");
+    }
+
     @Test
     @DisplayName("borne la longueur, car le laboratoire contourne la validation REST")
     void theLengthIsCapped() {
