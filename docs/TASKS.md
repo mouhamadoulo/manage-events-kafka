@@ -2185,6 +2185,16 @@ Objectif : traiter les flux, pas les messages un par un.
       *Vérif* : les 2 tests de contrôle ont d'abord **échoué** contre le code non corrigé, ce qui
       prouve la faille, puis `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS, 9
       modules**, 03:10. Commit [`d2bbe87`](../../../commit/d2bbe87).
+
+      *Et une seconde passe sur le correctif lui-meme.* Une revue a releve que
+      `\p{Cntrl}` est **ASCII seul** en Java : U+0085, U+2028, U+2029, U+009B et U+202E
+      passaient. Concret plutot que theorique, parce que `str.splitlines()` de Python **coupe**
+      sur les trois premiers — et c'est avec `splitlines()` qu'a ete analyse chaque journal de
+      cette phase, y compris pour produire le « 34 contre 46 » ci-dessus. Le differentiel
+      d'analyseur etait donc entre l'assainisseur et **l'outil de mesure du projet**. Elargi en
+      `[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]`, et non en liste blanche ASCII qui mutilerait les
+      messages francais. Les 2 tests ont d'abord echoue (`expected: "A_B" but was: "A?B"`).
+      Commit [`cc57645`](../../../commit/cc57645).
 - [ ] **P9-T5** Détection d'anomalie : plus de N commandes du même client en 1 min → `FraudSuspected`.
 - [ ] **P9-T6** State store + Interactive Queries exposées en REST.
 - [ ] **P9-T7** Comprendre les topics internes générés (`-changelog`, `-repartition`) et leur coût.
