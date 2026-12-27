@@ -2414,6 +2414,8 @@ Objectif : traiter les flux, pas les messages un par un.
       **Aucun code modifié** : la tâche est une mesure. Un test de cablage sur les noms de topics
       internes a été écarté — il les dériverait de `application.id` et du nom du store, donc
       redirait le code au lieu de le vérifier (la tautologie de `SchemaCoherenceTest`).
+
+      Commit [`d2c9a16`](../../../commit/d2c9a16).
 - [ ] **P9-T8** `TopologyTestDriver` pour tester la topologie sans broker.
 - [ ] **P9-T9** `docs/patterns/09-kafka-streams.md` : event time vs processing time, grace period, messages en retard.
 - [ ] **P9-T10** `inventory-service` publie un véritable **événement d'état** du stock
