@@ -2015,6 +2015,7 @@ Objectif : traiter les flux, pas les messages un par un.
       `610` là où les fraîches donnent `120.00`, `169.90`. Les événements publiés avant le correctif
       d'échelle (`valueToTree` / `stripTrailingZeros`, CLAUDE.md §5) ont réellement perdu leurs
       décimales : **la cicatrice de ce bug est lisible dans l'agrégat**, des mois après.
+      Commit [`f437ef8`](../../../commit/f437ef8).
 - [ ] **P9-T3** KTable du stock courant par SKU, alimentée par `shop.inventory.events.v1` (topic compacté).
 - [ ] **P9-T4** Join stream-table : enrichir les commandes avec le stock disponible.
 - [ ] **P9-T5** Détection d'anomalie : plus de N commandes du même client en 1 min → `FraudSuspected`.
