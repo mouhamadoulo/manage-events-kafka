@@ -2416,7 +2416,40 @@ Objectif : traiter les flux, pas les messages un par un.
       redirait le code au lieu de le vérifier (la tautologie de `SchemaCoherenceTest`).
 
       Commit [`d2c9a16`](../../../commit/d2c9a16).
-- [ ] **P9-T8** `TopologyTestDriver` pour tester la topologie sans broker.
+- [x] **P9-T8** `TopologyTestDriver` pour tester la topologie sans broker. *(2026-12-27)*
+      Onze tests sur deux topologies, en **0,85 s**, là où chaque vérification de la phase coûtait
+      un démarrage réel d'environ cinq minutes, une ardoise à nettoyer, et un résultat dépendant de
+      l'entrelacement des partitions. Le driver exécute la **vraie** fonction — celle que le binder
+      appelle — en un seul thread et livre les records dans l'ordre.
+
+      **Ce que le driver a corrigé dans ce qu'on croyait savoir.** Au seuil de 3, les cinq
+      commandes de `cust-lat2` produisent **6 émissions pour 5 fenêtres** : une fenêtre franchit le
+      seuil, émet, puis grandit et émet de nouveau. Le broker en avait montré 5, parce que son
+      **cache de records** coalesce une partie des mises à jour. Autrement dit le nombre d'alertes
+      observé au broker n'était pas une propriété de la topologie, mais un artefact de cache — et
+      rien, au broker, ne permettait de le savoir. Le driver a un cache nul, donc il montre la
+      vérité non coalescée.
+
+      **La sémantique de la fenêtre glissante, enfin épinglée.** Cinq commandes en 3,3 s dessinent
+      **neuf** fenêtres : les fenêtres *arrière* `[t - taille, t]` montent 1→5, les fenêtres *avant*
+      `[t + 1 ms, t + 1 ms + taille]` redescendent 4→1. Un test nomme explicitement l'écart d'une
+      milliseconde qui avait fait plafonner le compte à 4 et s'était alors lu comme un défaut.
+
+      **Et la limite des stores non versionnés est désormais figée par un test.** Deux commandes du
+      même SKU, à une seconde d'écart d'instant d'événement, reçoivent `SANS_POSITION` puis
+      `SUFFISANT` : seul l'ordre de **traitement** les sépare, les stores versionnés étant RocksDB
+      uniquement, donc indisponibles ici.
+
+      *Dette de méthode soldée* : la topologie de stock est un `BiConsumer` sans puits, sa seule
+      sortie observable est son journal — c'est d'ailleurs en le lisant que le défaut de P9-T4 avait
+      été trouvé. Le test entre par la même porte, avec un `ListAppender` Logback, sans toucher au
+      code de production.
+
+      *Vérif* : `./mvnw -pl analytics-service test -Dtest='*TopologyTest'` → **11 tests, 0 échec**
+      (fraude 6 en 0,649 s, stock 5 en 0,205 s). Sabotage sur la décision de P9-T4 — remettre
+      `join` à la place de `leftJoin` → **3 échecs sur 5** côté stock, les 6 tests de fraude restant
+      verts dans le même run ; `leftJoin` restauré et vérifié. `./mvnw clean verify -Pintegration
+      -fae` → **BUILD SUCCESS**, 9 modules. **Aucun broker démarré de toute la tâche.**
 - [ ] **P9-T9** `docs/patterns/09-kafka-streams.md` : event time vs processing time, grace period, messages en retard.
 - [ ] **P9-T10** `inventory-service` publie un véritable **événement d'état** du stock
       (`sku`, `available`, `reserved`) sur un nouveau `shop.inventory.state.v1` **compacté**, lu
