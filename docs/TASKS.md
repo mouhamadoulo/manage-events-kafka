@@ -1969,7 +1969,52 @@ Objectif : traiter les flux, pas les messages un par un.
       épinglé à `json.value.type: com.formation.eda.events.order.OrderPlaced`. Ce profil est un banc
       de comparaison, pas un chemin de production, mais il consomme `shop.order.events.v1` — qui
       porte trois types depuis la phase 6. Il échouerait sur le premier `OrderCancelled`. → **P9-T2**.
-- [ ] **P9-T2** KStream → agrégation du chiffre d'affaires par fenêtre glissante de 5 min.
+- [x] **P9-T2** KStream → agrégation du chiffre d'affaires par fenêtre glissante de 5 min. *(2026-12-27)*
+      *Vérif* : `./mvnw -pl analytics-service test` → **23 tests, 0 échec**. Puis sur le vrai
+      broker, 4 commandes fraîches postées en deux devises :
+
+      ```
+      EUR [2026-12-27T11:14Z -> 11:19Z]  commandes=3  total=169.90  panier_moyen=56.63
+      USD [2026-12-27T11:14Z -> 11:19Z]  commandes=1  total=80.00   panier_moyen=80.00
+      ```
+
+      Conforme à l'attendu (60,00×2 + 19,90 + 10,00×3 = 169,90), et **les devises ne se mélangent
+      pas**. Chaque événement apparaît dans **5 fenêtres** qui se chevauchent (11:14 à 11:18) :
+      c'est le pas d'une minute sur une taille de cinq. 45 fenêtres émises, 2 topics internes créés
+      (`-repartition` et `-5m-changelog`) — l'état « après » de **P9-T7**.
+
+      **Choix de fenêtre, puisque « glissante » est ambigu.** Fenêtre **sautante**
+      (`TimeWindows.ofSizeAndGrace(5min, 1min).advanceBy(1min)`), pas `SlidingWindows`. Le besoin
+      métier — « le CA des 5 dernières minutes, rafraîchi souvent » — est un pas régulier.
+      `SlidingWindows` définit au contraire des fenêtres par les ÉCARTS entre records, pour
+      répondre à « ces événements sont-ils à moins de 5 minutes l'un de l'autre » : ce sera l'outil
+      de **P9-T5**, pas celui d'un indicateur.
+
+      **Ce que le chiffre est, et n'est pas** : le CA **commandé**, pris à `OrderPlaced`. Pas le CA
+      réalisé — `OrderCancelled` ne porte aucun montant, le soustraire exigerait une table d'état,
+      donc P9-T3/P9-T4.
+
+      **Le défaut le plus coûteux était dans mon propre commentaire.** J'avais écrit que le temps
+      d'événement rend le rejeu reproductible. C'est **faux**, et mesuré : rejouer l'historique
+      donne **93 records écartés** (`Skipping record for expired window`), avec un écart stream
+      time / record allant jusqu'à **5,29 jours**. L'agrégation groupe par devise, donc passe par
+      une repartition, où les records sont réécrits dans l'ordre de *traitement* des trois
+      partitions sources et non de leurs `occurredAt` ; le stream time, tiré par le plus récent et
+      qui ne recule jamais, ferme les fenêtres des plus anciens. Pire que « tout est perdu » : le
+      rejeu en garde une **partie**, donc le total reste plausible. Javadoc et commentaire de
+      configuration réécrits avec ces chiffres.
+
+      **Et un défaut d'environnement qui concerne toute la phase 9** : ce poste est en Windows
+      **ARM64**, et `rocksdbjni` n'embarque qu'un natif x64. Aucun state store par défaut ne se
+      charge — `UnsatisfiedLinkError`, puis `SHUTDOWN_CLIENT`, puis `ERROR` — pendant que
+      l'actuator répond `UP` et que seul le changelog reste à zéro. Basculé sur
+      `InMemoryDslStoreSuppliers`. Consigné en CLAUDE.md §5, avec le piège `MSYS_NO_PATHCONV`
+      qui casse `./mvnw`.
+
+      **Observation faite en passant** : les totaux des fenêtres anciennes affichent `10`, `16.5`,
+      `610` là où les fraîches donnent `120.00`, `169.90`. Les événements publiés avant le correctif
+      d'échelle (`valueToTree` / `stripTrailingZeros`, CLAUDE.md §5) ont réellement perdu leurs
+      décimales : **la cicatrice de ce bug est lisible dans l'agrégat**, des mois après.
 - [ ] **P9-T3** KTable du stock courant par SKU, alimentée par `shop.inventory.events.v1` (topic compacté).
 - [ ] **P9-T4** Join stream-table : enrichir les commandes avec le stock disponible.
 - [ ] **P9-T5** Détection d'anomalie : plus de N commandes du même client en 1 min → `FraudSuspected`.

@@ -38,6 +38,23 @@ spring:
             auto-create-topics: false
             configuration:
               schema.registry.url: ${SCHEMA_REGISTRY_URL:http://localhost:8081}
+              # State stores EN MEMOIRE, et non RocksDB (le defaut).
+              #
+              # WHY: ce poste est en Windows ARM64 (os.arch=aarch64) et rocksdbjni-10.1.3 ne
+              # contient qu'un natif x64 (librocksdbjni-win64.dll). Le chargement echoue donc sur
+              # UnsatisfiedLinkError « Can't load AMD 64-bit .dll on a ARM 64-bit platform », le
+              # gestionnaire d'exception du binder choisit SHUTDOWN_CLIENT, et le moteur passe en
+              # ERROR. Le symptome est traitre : le service repond toujours UP, la repartition se
+              # remplit, et seul le changelog reste a zero (constate en P9-T2).
+              #
+              # Ce que cela change, et ce que cela ne change pas : la semantique est identique
+              # (memes fenetres, meme changelog, memes garanties), seule la DURABILITE LOCALE
+              # disparait. Au redemarrage, l'etat est reconstruit depuis le changelog au lieu
+              # d'etre relu sur le disque — plus lent a chaud, rigoureusement aussi correct. Ce
+              # qui devient un vrai risque en production, c'est la MEMOIRE : une fenetre de 5 min
+              # qui avance d'une minute garde 5 fenetres par cle, et rien ne borne la taille d'un
+              # store en memoire.
+              dsl.store.suppliers.class: org.apache.kafka.streams.state.BuiltInDslStoreSuppliers$InMemoryDslStoreSuppliers
               # Cle = orderId, une chaine (CLAUDE.md §2).
               default.key.serde: org.apache.kafka.common.serialization.Serdes$StringSerde
               # WHY un serde maison et non KafkaJsonSchemaSerde : le topic porte OrderPlaced,
@@ -52,6 +69,19 @@ spring:
               # Defaut true : un champ ajoute par un producteur plus recent ferait echouer la
               # lecture. A false, l'evolution BACKWARD reste supportable (cf. P2-T5).
               json.fail.unknown.properties: false
+              # Le temps des fenetres vient de envelope.occurredAt, pas du timestamp du record.
+              #
+              # WHY: le defaut (timestamp du record) est l'heure de PUBLICATION — et dans ce
+              # depot un evenement nait en base (outbox) puis part au tour de polling suivant,
+              # donc l'ecart n'est pas theorique. Agreger la-dessus mesurerait le debit du
+              # publisher, pas l'activite commerciale.
+              #
+              # ATTENTION a ne pas en conclure que le rejeu devient reproductible : c'est FAUX,
+              # et mesure (P9-T2). Le stream time avance par le maximum vu et ne recule jamais,
+              # donc rejouer un historique etale sur une semaine fait fermer les fenetres des
+              # evenements anciens : 83 records ecartes, changelog a zero. Voir
+              # OccurredAtExtractor, qui porte le detail.
+              default.timestamp.extractor: com.formation.eda.analytics.infrastructure.stream.OccurredAtExtractor
               # L'equivalent Streams de auto-offset-reset. Defaut Streams = earliest deja, mais
               # on l'ecrit : la valeur par defaut de Kafka nu est latest, et la difference entre
               # les deux est exactement ce qu'on oublie en relisant.

@@ -72,6 +72,35 @@ class StreamWiringTest extends com.formation.eda.analytics.OfflineStreamsTest {
     }
 
     /**
+     * Le temps des fenetres est le temps d'EVENEMENT.
+     *
+     * <p>Sans cette propriete, Streams prend le timestamp du record — l'heure de publication —
+     * et personne ne s'en apercoit : les agregats restent plausibles, seulement decales, et un
+     * rejeu complet les ecrase tous dans la fenetre courante. Un resultat qui depend de l'heure
+     * a laquelle on a relance le service n'est pas verifiable.
+     */
+    @Test
+    void thewindowsUseEventTime() {
+        assertThat(context.getEnvironment().getProperty(
+                "spring.cloud.stream.kafka.streams.binder.configuration"
+                        + ".default.timestamp.extractor"))
+                .isEqualTo(OccurredAtExtractor.class.getName());
+    }
+
+    /**
+     * Le store des fenetres porte un nom FIGE.
+     *
+     * <p>Un state store sans nom explicite est nomme par sa position dans le graphe. Inserer un
+     * operateur en amont renommerait donc le store et son changelog : l'etat accumule devient
+     * inatteignable, en silence, et l'agregation repart de zero sans qu'une ligne d'erreur ne le
+     * dise. Idem pour le topic de repartition, nomme par {@code Grouped.with(...)}.
+     */
+    @Test
+    void thestateStoreKeepsItsName() {
+        assertThat(OrderEventsTopology.REVENUE_STORE).isEqualTo("revenue-by-currency-5m");
+    }
+
+    /**
      * Le service est lie au loopback (CLAUDE.md §1).
      *
      * <p>Il a ete le seul des six a ne pas l'etre, parce qu'il n'avait aucun endpoint quand la
