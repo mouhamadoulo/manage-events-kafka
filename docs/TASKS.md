@@ -1969,6 +1969,7 @@ Objectif : traiter les flux, pas les messages un par un.
       épinglé à `json.value.type: com.formation.eda.events.order.OrderPlaced`. Ce profil est un banc
       de comparaison, pas un chemin de production, mais il consomme `shop.order.events.v1` — qui
       porte trois types depuis la phase 6. Il échouerait sur le premier `OrderCancelled`. → **P9-T2**.
+      **Traité en P9-T2**, et le fichier cachait pire (voir ci-dessous).
 - [x] **P9-T2** KStream → agrégation du chiffre d'affaires par fenêtre glissante de 5 min. *(2026-12-27)*
       *Vérif* : `./mvnw -pl analytics-service test` → **23 tests, 0 échec**. Puis sur le vrai
       broker, 4 commandes fraîches postées en deux devises :
@@ -2016,6 +2017,27 @@ Objectif : traiter les flux, pas les messages un par un.
       d'échelle (`valueToTree` / `stripTrailingZeros`, CLAUDE.md §5) ont réellement perdu leurs
       décimales : **la cicatrice de ce bug est lisible dans l'agrégat**, des mois après.
       Commit [`f437ef8`](../../../commit/f437ef8).
+
+      **Dette de P9-T1 soldée, et deux réglages morts découverts au passage.** Le profil
+      `cloud-stream` de `notification-service` était épinglé à `json.value.type: OrderPlaced` —
+      le défaut de P6-T6, resté trois phases parce que ce profil est un banc de comparaison que
+      personne ne lance. Corrigé vers `EventTypeRoutingDeserializer`. Mais en écrivant le test
+      qui garde ce fichier, **il a échoué** : ses deux réglages de binding étaient exactement
+      **permutés**, donc tous deux **inertes**.
+
+      ```
+      StartOffset       : generique=0  kafka=2     <- etait sous .bindings
+      UseNativeDecoding : generique=2  kafka=0     <- etait sous .kafka.bindings
+      ```
+
+      `useNativeDecoding` ne vit que sur `ConsumerProperties` (branche `spring.cloud.stream.bindings`)
+      et `startOffset` que sur `KafkaConsumerProperties` (branche `spring.cloud.stream.kafka.bindings`),
+      vérifié par `javap`. Le binder ignore **en silence** une clé posée dans l'autre branche. Si
+      le profil avait tourné, il ne serait pas parti du début du topic **et** le `MessageConverter`
+      de Spring Messaging aurait tenté de convertir un payload préfixé par l'octet 0 et l'id du
+      schéma — les 5 octets parasites que le commentaire du fichier dit justement vouloir éviter.
+      Le test épingle les deux chemins **et** l'absence aux mauvais, sans quoi un rangement bien
+      intentionné les redéplacerait sans rien casser de visible.
 - [ ] **P9-T3** KTable du stock courant par SKU, alimentée par `shop.inventory.events.v1` (topic compacté).
 - [ ] **P9-T4** Join stream-table : enrichir les commandes avec le stock disponible.
 - [ ] **P9-T5** Détection d'anomalie : plus de N commandes du même client en 1 min → `FraudSuspected`.
