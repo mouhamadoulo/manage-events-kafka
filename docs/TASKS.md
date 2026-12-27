@@ -2450,6 +2450,8 @@ Objectif : traiter les flux, pas les messages un par un.
       `join` à la place de `leftJoin` → **3 échecs sur 5** côté stock, les 6 tests de fraude restant
       verts dans le même run ; `leftJoin` restauré et vérifié. `./mvnw clean verify -Pintegration
       -fae` → **BUILD SUCCESS**, 9 modules. **Aucun broker démarré de toute la tâche.**
+
+      Commit [`9c80f06`](../../../commit/9c80f06).
 - [ ] **P9-T9** `docs/patterns/09-kafka-streams.md` : event time vs processing time, grace period, messages en retard.
 - [ ] **P9-T10** `inventory-service` publie un véritable **événement d'état** du stock
       (`sku`, `available`, `reserved`) sur un nouveau `shop.inventory.state.v1` **compacté**, lu
