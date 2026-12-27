@@ -1,10 +1,6 @@
 package com.formation.eda.analytics.infrastructure.stream;
 
 import com.formation.eda.analytics.domain.RevenueSnapshot;
-import org.apache.kafka.common.errors.SerializationException;
-import org.apache.kafka.common.serialization.Deserializer;
-import org.apache.kafka.common.serialization.Serde;
-import org.apache.kafka.common.serialization.Serializer;
 import tools.jackson.core.StreamWriteFeature;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.json.JsonMapper;
@@ -35,34 +31,13 @@ import tools.jackson.databind.json.JsonMapper;
  * {@code valueToTree} d'un {@code BigDecimal} cote producteur, par un autre chemin — d'ou un
  * test qui fige l'echelle plutot qu'un commentaire qui l'espere.
  */
-public final class RevenueSnapshotSerde implements Serde<RevenueSnapshot> {
+public final class RevenueSnapshotSerde extends InternalJsonSerde<RevenueSnapshot> {
 
     private static final ObjectMapper MAPPER = JsonMapper.builder()
             .enable(StreamWriteFeature.WRITE_BIGDECIMAL_AS_PLAIN)
             .build();
 
-    @Override
-    public Serializer<RevenueSnapshot> serializer() {
-        return (topic, snapshot) -> snapshot == null
-                ? null
-                : MAPPER.writeValueAsBytes(snapshot);
-    }
-
-    @Override
-    public Deserializer<RevenueSnapshot> deserializer() {
-        return (topic, bytes) -> {
-            if (bytes == null) {
-                return null;
-            }
-            try {
-                return MAPPER.readValue(bytes, RevenueSnapshot.class);
-            } catch (RuntimeException e) {
-                // Enveloppee : c'est SerializationException que le moteur Streams sait classer.
-                throw new SerializationException(
-                        "instantane de CA illisible depuis le changelog de " + topic
-                                + " — la forme de l'agregat a-t-elle change sans que "
-                                + "l'application.id ait suivi ?", e);
-            }
-        };
+    public RevenueSnapshotSerde() {
+        super(RevenueSnapshot.class, "agregat de chiffre d'affaires", MAPPER);
     }
 }
