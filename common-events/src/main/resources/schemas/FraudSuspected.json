@@ -1,0 +1,107 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "FraudSuspected",
+  "description": "Un client a passe plus de commandes que le seuil autorise dans une fenetre glissante. Une SUSPICION, pas un verdict : la detection est statistique et aucun service ne doit bloquer une commande sur ce seul fait. Enveloppe racine, car une rafale couvre N affaires et n'appartient a aucune.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "envelope",
+    "customerId",
+    "orderCount",
+    "orderIds",
+    "windowStart",
+    "windowEnd",
+    "threshold"
+  ],
+  "properties": {
+    "envelope": {
+      "$ref": "#/definitions/EventEnvelope"
+    },
+    "customerId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Cle de partition : le fait appartient au client."
+    },
+    "orderCount": {
+      "type": "integer",
+      "minimum": 2,
+      "description": "Nombre de commandes dans la fenetre. Redondant avec la taille de orderIds, pour qu'un lecteur puisse filtrer sans deserialiser la liste."
+    },
+    "orderIds": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64
+      },
+      "description": "Les commandes en cause, dans l'ordre vu par la fenetre. C'est ce qui rend l'alerte verifiable."
+    },
+    "windowStart": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Debut de la fenetre, en TEMPS D'EVENEMENT et non de traitement."
+    },
+    "windowEnd": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "threshold": {
+      "type": "integer",
+      "minimum": 2,
+      "description": "Le seuil franchi. Dans l'evenement parce qu'il est configurable : sans lui, une alerte relue plus tard ne dit pas si ce compte etait beaucoup."
+    }
+  },
+  "definitions": {
+    "EventEnvelope": {
+      "description": "Enveloppe technique commune a tous les evenements (cf. CLAUDE.md §4). Les descriptions de causationId et aggregateId sont propres a CET evenement : elles different d'un contrat a l'autre.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "eventId",
+        "eventType",
+        "occurredAt",
+        "correlationId",
+        "aggregateId",
+        "version"
+      ],
+      "properties": {
+        "eventId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "eventType": {
+          "type": "string",
+          "minLength": 1
+        },
+        "occurredAt": {
+          "description": "Instant du fait metier, en ISO-8601 UTC. Distinct du timestamp Kafka du record.",
+          "type": "string",
+          "format": "date-time"
+        },
+        "correlationId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "causationId": {
+          "description": "TOUJOURS null ici, et c'est le contrat : une rafale est derivee de N commandes, donc de N affaires. Designer l'une d'elles comme LA cause serait un choix arbitraire presente comme un fait. Le lien vers les commandes est dans orderIds, en clair.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "aggregateId": {
+          "description": "Le customerId : l'agregat de cet evenement est le CLIENT, pas une commande ni un article.",
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "description": "Version du CONTRAT de l'evenement, pas la sequence de l'agregat.",
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    }
+  }
+}

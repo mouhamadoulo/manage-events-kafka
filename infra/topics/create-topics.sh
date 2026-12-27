@@ -49,6 +49,12 @@ create_topic "shop.payment.events.v1"   3 delete "${SEVEN_DAYS}"
 create_topic "shop.inventory.events.v1" 3 delete "${SEVEN_DAYS}"
 create_topic "shop.shipping.events.v1"  3 delete "${SEVEN_DAYS}"
 
+# Cle = customerId : une alerte appartient au client, et deux alertes du meme client doivent
+# rester ordonnees. Alimente par une topologie Kafka Streams (P9-T5) et non par l'outbox d'un
+# service : il n'y a aucun changement d'etat en base a publier, seulement une derivation du flux.
+echo "Detection d'anomalie (phase 9) :"
+create_topic "shop.fraud.events.v1"     3 delete "${THIRTY_DAYS}"
+
 echo "Event store (phase 8) :"
 # Compacte : la derniere valeur par cle est conservee indefiniment.
 create_topic "shop.order.store.v1"      3 compact

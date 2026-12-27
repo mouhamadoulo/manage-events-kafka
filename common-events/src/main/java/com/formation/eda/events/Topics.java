@@ -75,6 +75,16 @@ public final class Topics {
      * resterait bloque jusqu'a l'expiration de la transaction. L'experience doit pouvoir casser les
      * choses sans casser la saga.
      */
+    /**
+     * Les suspicions de fraude, produites par {@code analytics-service} (P9-T5).
+     *
+     * <p>Cle : le {@code customerId}, le fait appartenant au client. Premier topic du depot
+     * alimente par une topologie Kafka Streams plutot que par l'outbox d'un service : il n'y a
+     * ici aucun changement d'etat en base a publier de facon transactionnelle, seulement une
+     * derivation du flux. L'outbox n'aurait rien a garantir.
+     */
+    public static final String FRAUD_EVENTS = "shop.fraud.events.v1";
+
     public static final String LAB_TRANSACTIONS = "shop.lab.transactions.v1";
 
     /**
