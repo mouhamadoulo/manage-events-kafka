@@ -2184,7 +2184,7 @@ Objectif : traiter les flux, pas les messages un par un.
 
       *Vérif* : les 2 tests de contrôle ont d'abord **échoué** contre le code non corrigé, ce qui
       prouve la faille, puis `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS, 9
-      modules**, 03:10. Commit [`fa80c2c`](../../../commit/fa80c2c).
+      modules**, 03:10. Commit [`d2bbe87`](../../../commit/d2bbe87).
 - [ ] **P9-T5** Détection d'anomalie : plus de N commandes du même client en 1 min → `FraudSuspected`.
 - [ ] **P9-T6** State store + Interactive Queries exposées en REST.
 - [ ] **P9-T7** Comprendre les topics internes générés (`-changelog`, `-repartition`) et leur coût.
