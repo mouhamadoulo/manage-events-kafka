@@ -2098,6 +2098,7 @@ Objectif : traiter les flux, pas les messages un par un.
       topologie survivante ne voyait que 3 des 6 SKU, donc un résultat plausible. Corrigé par un
       `application-id` par fonction, gardé par un test qui dérive la liste des fonctions de la
       définition et refuse les doublons — vérifié par sabotage. Consigné en CLAUDE.md §5.
+      Commit [`24645af`](../../../commit/24645af).
 - [ ] **P9-T4** Join stream-table : enrichir les commandes avec le stock disponible.
 - [ ] **P9-T5** Détection d'anomalie : plus de N commandes du même client en 1 min → `FraudSuspected`.
 - [ ] **P9-T6** State store + Interactive Queries exposées en REST.
