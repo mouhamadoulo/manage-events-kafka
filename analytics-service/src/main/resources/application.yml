@@ -19,7 +19,7 @@ spring:
       # Plusieurs fonctions : separateur point-virgule, et non virgule — la virgule compose
       # des fonctions en CHAINE (f|g), le point-virgule les declare cote a cote. Se tromper
       # ici donnerait une seule topologie ou la sortie de l'une alimenterait l'autre.
-      definition: orderEventsAnalytics;stockEnrichment
+      definition: orderEventsAnalytics;stockEnrichment;fraudDetection
     stream:
       bindings:
         # Convention imposee : <fonction>-in-<index>. Aucun rapport avec le nom du topic, qui
@@ -41,6 +41,12 @@ spring:
           destination: shop.inventory.events.v1
         stockEnrichment-in-1:
           destination: shop.order.events.v1
+        # P9-T5. PREMIERE fonction du depot qui produit : une Function, donc un -out-0. Les
+        # trois topologies precedentes finissaient en peek, dans un journal.
+        fraudDetection-in-0:
+          destination: shop.order.events.v1
+        fraudDetection-out-0:
+          destination: shop.fraud.events.v1
       kafka:
         streams:
           binder:
@@ -67,6 +73,8 @@ spring:
                 application-id: analytics-service-revenue
               stockEnrichment:
                 application-id: analytics-service-stock
+              fraudDetection:
+                application-id: analytics-service-fraud
             # Topics declares dans infra/topics, et le broker refuse la creation implicite
             # (auto.create.topics.enable=false). A noter pour la suite : cela n'empeche pas
             # Streams de creer ses topics INTERNES, qu'il cree par l'AdminClient et non par
@@ -122,6 +130,16 @@ spring:
               # on l'ecrit : la valeur par defaut de Kafka nu est latest, et la difference entre
               # les deux est exactement ce qu'on oublie en relisant.
               auto.offset.reset: earliest
+
+eda:
+  analytics:
+    fraud:
+      # Commandes d'un meme client dans la fenetre au-dela desquelles on alerte.
+      # Defaut 3 et non 2 : 2 est le plus petit nombre qui fasse une « rafale », mais deux
+      # commandes rapprochees sont courantes et legitimes (une correction, un article oublie).
+      # Le seuil voyage DANS l'evenement : sans lui, une alerte relue plus tard ne dit pas si
+      # ce compte etait beaucoup.
+      threshold: ${FRAUD_THRESHOLD:3}
 
 server:
   # Lie au LOOPBACK, pas a toutes les interfaces.

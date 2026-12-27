@@ -2195,7 +2195,63 @@ Objectif : traiter les flux, pas les messages un par un.
       `[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]`, et non en liste blanche ASCII qui mutilerait les
       messages francais. Les 2 tests ont d'abord echoue (`expected: "A_B" but was: "A?B"`).
       Commit [`cc57645`](../../../commit/cc57645).
-- [ ] **P9-T5** Détection d'anomalie : plus de N commandes du même client en 1 min → `FraudSuspected`.
+- [x] **P9-T5** Détection d'anomalie : plus de N commandes du même client en 1 min → `FraudSuspected`. *(2026-12-27)*
+      *Vérif* : `./mvnw -pl analytics-service test` → **65 tests**. Puis au broker, sur
+      l'historique, **4 alertes** pour **2 clients** — `cust-lat` (3 commandes) et `cust-lat2` —
+      et 4 records relus dans `shop.fraud.events.v1` :
+
+      ```
+      cust-lat   [12:11:38.867 -> 12:12:38.867] n=3 : ['24448bc9', '4d1085c2', '98ddec64']
+      cust-lat2  [12:15:07.098 -> 12:16:07.098] n=3 : ['30beea19', 'f250a16c', '557b6467']
+      cust-lat2  [12:16:05.344 -> 12:17:05.344] n=3 : ['f250a16c', '557b6467', 'c4b250dd']
+      cust-lat2  [12:15:07.863 -> 12:16:07.863] n=4 : ['30beea19', 'f250a16c', '557b6467', 'c4b250dd']
+      ```
+
+      **La prédiction portait sur les clients et elle tient** : 2 clients signalés, exactement
+      ceux qui dépassent 3 commandes en 60 s. Le reste du résultat est plus instructif que le
+      compte.
+
+      **Pourquoi une fenêtre glissante et pas celle de P9-T2.** Une fenêtre sautante découpe le
+      temps en tranches fixes pour répondre à « combien sur les 5 dernières minutes » : le
+      découpage est arbitraire par rapport aux événements. Une rafale est une question sur les
+      **écarts**, et un découpage fixe la manquerait chaque fois qu'elle chevauche deux tranches
+      — trois commandes à 11:59:50, 11:59:55 et 12:00:05 sont une rafale évidente que deux
+      tranches couperaient en 2 + 1. `SlidingWindows` crée ses fenêtres à partir des records.
+
+      **Première topologie du dépôt qui PRODUIT.** Les trois précédentes finissaient en `peek`.
+      Une sortie se déclare par un binding `-out-0` et rien d'autre ne la signale : une
+      `Function` dont la sortie n'est pas liée tourne et jette ses records. `DomainEventSerde`
+      portait déjà le sérialiseur — son javadoc avait anticipé ce moment.
+
+      **Le point de modélisation : quelle enveloppe pour un fait dérivé de N affaires ?** Les
+      trois fabriques d'`EventEnvelope` supposent **une** affaire, or une rafale couvre N
+      commandes, N sagas, N `correlationId`. `causedBy` désignerait une cause parmi N — un choix
+      arbitraire présenté comme un fait ; `continuing` rattacherait l'alerte à une seule de ces
+      affaires. D'où `root()` : l'alerte est un fait nouveau qui ouvre sa propre trace, et le
+      lien vers les commandes vit dans `orderIds`, en clair. Vérifié au topic :
+      `causationId=None` sur les 4 records.
+
+      **Le défaut mesuré, et il est vicieux.** Les 5 commandes de `cust-lat2` tiennent en **3,3
+      secondes** — donc toutes dans une fenêtre d'une minute, en théorie. Aucune fenêtre n'en
+      voit 5. Deux causes : la fenêtre *avant* est `[t + 1 ms, t + 1 ms + taille]`, donc
+      `[12:16:05.344 → …]` exclut la commande de `12:16:05.`**`343`** à une milliseconde près
+      (sémantique, pas défaut) ; et surtout **17 records ont été écartés pour expiration**, avec
+      un écart temps-du-flux / record allant jusqu'à **7,91 jours** — le re-clage par client
+      impose un topic de repartition relu dans l'ordre du traitement, exactement le défaut de
+      P9-T2 par le même chemin. La conséquence est pire qu'une alerte manquante : l'alerte
+      **existe** et **sous-estime** la gravité, 4 commandes annoncées là où il y en a 5. Elle a
+      l'air complète.
+
+      **Un faux garde-fou démasqué en chemin.** `SchemaCoherenceTest` promettait « chaque type a
+      sa ligne de sujet » mais `knownTypes()` dérivait sa liste de `subjects.properties`
+      lui-même : une tautologie. Le schéma ajouté sans ligne de sujet est passé au vert, et le
+      défaut est sorti à la **première alerte produite** — moteur Kafka Streams en `ERROR`. Un
+      test part désormais des **fichiers** (`Files.list`), et la liste des topics est dérivée de
+      `Topics` par réflexion au lieu d'être recopiée. Sabotage de contrôle : en retirant la
+      ligne, **seul** le nouveau test échoue, les quatre anciens restent verts.
+
+      *Dette soldée au passage* : les trois serdes internes quasi identiques notés en P9-T4
+      deviennent des sous-classes de trois lignes d'`InternalJsonSerde<T>`.
 - [ ] **P9-T6** State store + Interactive Queries exposées en REST.
 - [ ] **P9-T7** Comprendre les topics internes générés (`-changelog`, `-repartition`) et leur coût.
       *Vérif* : `kafka-topics.sh --list` avant/après.

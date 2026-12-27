@@ -1,6 +1,7 @@
 package com.formation.eda.analytics.infrastructure.stream;
 
 import com.formation.eda.events.Topics;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationContext;
@@ -10,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -50,7 +52,8 @@ class StreamWiringTest extends com.formation.eda.analytics.OfflineStreamsTest {
         List<String> functions = List.of(definition.split(";"));
         assertThat(functions)
                 .as("les deux topologies doivent etre declarees")
-                .containsExactlyInAnyOrder("orderEventsAnalytics", "stockEnrichment");
+                .containsExactlyInAnyOrder("orderEventsAnalytics", "stockEnrichment",
+                        "fraudDetection");
 
         for (String function : functions) {
             assertThat(context.containsBean(function))
@@ -63,7 +66,7 @@ class StreamWiringTest extends com.formation.eda.analytics.OfflineStreamsTest {
             // javap). Un troisieme type ici voudrait dire une topologie qui PRODUIT, ce qui
             // demanderait un binding de sortie que personne n'a declare.
             assertThat(context.getBean(function))
-                    .isInstanceOfAny(Consumer.class, BiConsumer.class);
+                    .isInstanceOfAny(Consumer.class, BiConsumer.class, Function.class);
         }
     }
 
@@ -218,5 +221,40 @@ class StreamWiringTest extends com.formation.eda.analytics.OfflineStreamsTest {
     void theserverStaysOnLoopback() {
         assertThat(context.getEnvironment().getProperty("server.address"))
                 .isEqualTo("127.0.0.1");
+    }
+    /**
+     * P9-T5 : la premiere topologie du depot qui PRODUIT.
+     *
+     * <p>Les trois precedentes finissaient en {@code peek}, dans un journal. Une sortie se
+     * declare par un binding {@code -out-0}, et rien d'autre ne la signale : une
+     * {@code Function} dont la sortie n'est pas liee construit sa topologie, tourne, et jette
+     * ses records sans un mot.
+     */
+    @Test
+    @DisplayName("la detection de fraude lit les commandes et ecrit les suspicions")
+    void theFraudDetectionHasAnOutputBinding() {
+        assertThat(context.getEnvironment().getProperty(
+                "spring.cloud.stream.bindings.fraudDetection-in-0.destination"))
+                .isEqualTo(Topics.ORDER_EVENTS);
+
+        assertThat(context.getEnvironment().getProperty(
+                "spring.cloud.stream.bindings.fraudDetection-out-0.destination"))
+                .as("sans ce binding la fonction tourne et jette ses alertes en silence")
+                .isEqualTo(Topics.FRAUD_EVENTS);
+    }
+
+    /**
+     * Le seuil est dans la configuration, donc rien ne le compile : seul un test le garde.
+     *
+     * <p>Et il doit valoir au moins 2 — un seuil de 1 ferait une alerte par commande, donc du
+     * bruit pur, et un seuil de 0 une alerte sans commande.
+     */
+    @Test
+    @DisplayName("le seuil de rafale est configure et vaut au moins 2")
+    void theFraudThresholdIsConfigured() {
+        Integer threshold = context.getEnvironment()
+                .getProperty("eda.analytics.fraud.threshold", Integer.class);
+
+        assertThat(threshold).isNotNull().isGreaterThanOrEqualTo(2);
     }
 }
