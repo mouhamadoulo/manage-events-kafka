@@ -2287,6 +2287,7 @@ Objectif : traiter les flux, pas les messages un par un.
       *Dette soldée au passage* : les trois serdes internes quasi identiques notés en P9-T4
       deviennent des sous-classes de trois lignes d'`InternalJsonSerde<T>`.
       Commit [`a6d0bc7`](../../../commit/a6d0bc7).
+      Correctif de la borne et de la tolerance : [`7df254a`](../../../commit/7df254a).
 - [ ] **P9-T6** State store + Interactive Queries exposées en REST.
 - [ ] **P9-T7** Comprendre les topics internes générés (`-changelog`, `-repartition`) et leur coût.
       *Vérif* : `kafka-topics.sh --list` avant/après.
