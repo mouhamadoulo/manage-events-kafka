@@ -2332,6 +2332,8 @@ Objectif : traiter les flux, pas les messages un par un.
       trace. Sabotage sur `ApiWiringTest` : renommer `/stores/stock` → **1 échec sur 2**, le test de
       loopback restant vert. **Non vérifié en vrai** : le 503 « store pas encore interrogeable »,
       qui demande de gagner une course au démarrage ; il n'est couvert que par un test unitaire.
+
+      Commit [`5822db9`](../../../commit/5822db9).
 - [ ] **P9-T7** Comprendre les topics internes générés (`-changelog`, `-repartition`) et leur coût.
       *Vérif* : `kafka-topics.sh --list` avant/après.
 - [ ] **P9-T8** `TopologyTestDriver` pour tester la topologie sans broker.
