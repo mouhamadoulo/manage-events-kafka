@@ -36,7 +36,7 @@ package com.formation.eda.analytics.infrastructure.stream;
  * negocier, pas un correctif. La contrainte va donc a l'entree REST, ou elle refuse en 400 sans
  * rien casser du passe.
  */
-final class LogSafe {
+public final class LogSafe {
 
     /**
      * Les categories Unicode de controle, format et separateur de ligne.
@@ -82,7 +82,7 @@ final class LogSafe {
      * {@code "SKU-1\nSKU-2"} indistinguable de {@code "SKU-1SKU-2"}, donc effacerait la trace de
      * la tentative. Le {@code _} dit qu'il y avait quelque chose la.
      */
-    static String oneLine(String value) {
+    public static String oneLine(String value) {
         if (value == null) {
             return "null";
         }

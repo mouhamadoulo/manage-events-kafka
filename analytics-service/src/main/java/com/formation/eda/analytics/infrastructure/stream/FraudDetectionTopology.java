@@ -60,7 +60,14 @@ public class FraudDetectionTopology {
      * — a la difference d'une fenetre sautante, ouverte a droite. Deux commandes separees
      * d'exactement une minute sont donc dans la meme fenetre.
      */
-    private static final Duration DIFFERENCE = Duration.ofMinutes(1);
+    /**
+     * La taille de fenetre, <b>publique</b> : le store ne rend que le DEBUT de chaque fenetre.
+     *
+     * <p>Un lecteur du store doit donc en deduire la fin, et la seule facon honnete est de lire
+     * cette constante — la recopier cote API ferait deux valeurs libres de diverger, et le
+     * symptome serait une borne de fenetre fausse dans la reponse, qu'aucun test ne verrait.
+     */
+    public static final Duration WINDOW_SIZE = Duration.ofMinutes(1);
 
     private final int threshold;
 
@@ -121,7 +128,7 @@ public class FraudDetectionTopology {
                         .withValueSerde(new OrderPlacementSerde()))
                 .groupByKey(Grouped.with("burst-group", Serdes.String(),
                         new OrderPlacementSerde()))
-                .windowedBy(SlidingWindows.ofTimeDifferenceAndGrace(DIFFERENCE, grace))
+                .windowedBy(SlidingWindows.ofTimeDifferenceAndGrace(WINDOW_SIZE, grace))
                 .aggregate(CustomerBurst::empty,
                         (customerId, placement, burst) -> burst.forCustomer(customerId)
                                 .with(placement.orderId(), placement.occurredAt()),
@@ -141,7 +148,7 @@ public class FraudDetectionTopology {
                             threshold);
                     log.warn("[FRAUDE] {} : {} commandes en {} s (seuil {}) entre {} et {} — {}{}",
                             LogSafe.oneLine(burst.customerId()), burst.count(),
-                            DIFFERENCE.toSeconds(), threshold,
+                            WINDOW_SIZE.toSeconds(), threshold,
                             window.window().startTime(), window.window().endTime(),
                             burst.orderIds().stream().map(LogSafe::oneLine).toList(),
                             burst.truncated() ? " (echantillon partiel)" : "");

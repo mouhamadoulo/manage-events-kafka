@@ -2288,7 +2288,50 @@ Objectif : traiter les flux, pas les messages un par un.
       deviennent des sous-classes de trois lignes d'`InternalJsonSerde<T>`.
       Commit [`a6d0bc7`](../../../commit/a6d0bc7).
       Correctif de la borne et de la tolerance : [`7df254a`](../../../commit/7df254a).
-- [ ] **P9-T6** State store + Interactive Queries exposées en REST.
+- [x] **P9-T6** State store + Interactive Queries exposées en REST. *(2026-12-27)*
+      Premiers endpoints d'`analytics-service` : `GET /stores/stock`, `GET /stores/stock/{sku}` sur
+      la KTable de P9-T3, `GET /stores/bursts/{customerId}` sur le store fenêtré de P9-T5. Un state
+      store n'est pas qu'un détail d'implémentation de l'agrégation : il est **interrogeable**, donc
+      il répond à une question ponctuelle sans republier l'état, sans base de lecture et sans
+      attendre le prochain événement.
+
+      **Ce que le store montre et que le topic ne peut pas montrer.** Pour `cust-lat2`, l'API rend
+      **9 fenêtres** là où le topic d'alertes n'en portait que 5 :
+
+      ```
+      [12:15:05.343 -> 12:16:05.343] n=1
+      [12:15:06.318 -> 12:16:06.318] n=2
+      [12:15:07.098 -> 12:16:07.098] n=3   <- alerte
+      [12:15:07.863 -> 12:16:07.863] n=4   <- alerte
+      [12:15:08.632 -> 12:16:08.632] n=5   <- alerte
+      [12:16:05.344 -> 12:17:05.344] n=4   <- alerte
+      [12:16:06.319 -> 12:17:06.319] n=3   <- alerte
+      [12:16:07.099 -> 12:17:07.099] n=2
+      [12:16:07.864 -> 12:17:07.864] n=1
+      ```
+
+      La structure d'une fenêtre glissante devient lisible d'un coup d'œil : les fenêtres *arrière*
+      montent 1→5, les fenêtres *avant* redescendent 4→1, et seules celles au-dessus du seuil ont
+      produit un événement. Les quatre autres n'existent nulle part ailleurs.
+
+      **Trois pièges payés, tous silencieux.** (1) `InteractiveQueryService` choisit son instance
+      `KafkaStreams` par le **nom du thread** (`filterByThreadName` = `getName().contains(application.id)`) :
+      depuis un thread HTTP aucune ne correspond, `orElse(null)`, et ce n'est qu'un repli interne —
+      un balayage des trois instances — qui sauve la requête. Donc deux topologies ne doivent jamais
+      nommer un store pareillement. (2) `UnknownStateStoreException` **hérite de**
+      `InvalidStateStoreException` : attraper le parent ferait passer un défaut de câblage pour un
+      503 temporaire, qui ne passera jamais. Deux handlers, le plus spécifique d'abord. (3) Le
+      `@JsonIgnore` posé sur `count()` **pour le changelog** aurait retiré le compte de la réponse
+      HTTP — le remède d'un piège devient le défaut d'une autre frontière, d'où `BurstWindowView`.
+
+      *Vérif* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**, 9 modules.
+      `analytics-service` : **79 tests**, 0 échec. Puis en vrai, service lancé, les trois endpoints
+      répondent — 6 positions de stock triées par SKU, `404` sur un SKU absent, `400` sur
+      `lookback=PT0S` et `lookback=-PT5M`, liste vide en `200` pour un client sans fenêtre dans
+      l'intervalle (un store fenêtré ne distingue pas « inconnu » de « rien fait »), 0 ERROR dans la
+      trace. Sabotage sur `ApiWiringTest` : renommer `/stores/stock` → **1 échec sur 2**, le test de
+      loopback restant vert. **Non vérifié en vrai** : le 503 « store pas encore interrogeable »,
+      qui demande de gagner une course au démarrage ; il n'est couvert que par un test unitaire.
 - [ ] **P9-T7** Comprendre les topics internes générés (`-changelog`, `-repartition`) et leur coût.
       *Vérif* : `kafka-topics.sh --list` avant/après.
 - [ ] **P9-T8** `TopologyTestDriver` pour tester la topologie sans broker.
