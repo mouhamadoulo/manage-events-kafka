@@ -2452,7 +2452,45 @@ Objectif : traiter les flux, pas les messages un par un.
       -fae` → **BUILD SUCCESS**, 9 modules. **Aucun broker démarré de toute la tâche.**
 
       Commit [`9c80f06`](../../../commit/9c80f06).
-- [ ] **P9-T9** `docs/patterns/09-kafka-streams.md` : event time vs processing time, grace period, messages en retard.
+- [x] **P9-T9** `docs/patterns/09-kafka-streams.md` : event time vs processing time, grace period, messages en retard. *(2026-12-28)*
+      **Le fil de la fiche : il y a trois horloges, et choisir la bonne ne regle pas le
+      probleme.** Le temps d'evenement rend une agregation juste sur un flux VIVANT ; il ne
+      reconstitue pas le passe. Les trois topologies de la phase l'ont paye par trois chemins
+      independants, ce qui est precisement ce qui fait une fiche : P9-T2 par le re-clage (ecart
+      stream time / record jusqu'a **5,29 jours**), P9-T5 par la tolerance au retard (meme code,
+      memes donnees : 4 alertes, puis **0**, puis 6), P9-T4 par le join stream-table (des ages de
+      preuve **negatifs** jusqu'a -160 321 s). Le mecanisme est le meme a chaque fois — le stream
+      time avance par le MAXIMUM vu et ne recule jamais, donc un seul record recent fait expirer
+      ses voisins anciens.
+
+      **Un detail releve en redigeant, et qui est lui-meme la demonstration** : P9-T2 a consigne
+      **83** records ecartes dans le javadoc d'`OccurredAtExtractor` et **93** dans `TASKS.md`,
+      pour le meme historique et dans le meme commit. Le compte des rejets n'est donc pas plus
+      reproductible que le resultat. La fiche le dit tel quel plutot que de trancher pour un des
+      deux chiffres.
+
+      **Ce que la fiche ajoute aux taches, au lieu de les resumer.** Un tableau
+      `builder.table()` contre `groupByKey().aggregate()` qui part de la nature du topic (etat ou
+      deltas) et non de l'API ; un tableau des deux fenetres de la phase qui oppose « pas
+      regulier » et « ecart entre records » ; les neuf fenetres de `cust-lat2` lues par
+      Interactive Queries comme illustration de la semantique glissante, y compris la
+      milliseconde de la fenetre *avant* ; et les cinq sabotages qui font apparaitre chaque
+      defaut, dont le plus economique de la phase — `FRAUD_GRACE=PT5M` sur l'historique complet :
+      110 rejets, **0 alerte**, service `RUNNING`, aucune erreur.
+
+      **La conclusion est une regle de methode, pas un resume** : en Kafka Streams le mode
+      d'echec normal est le SILENCE. Record ecarte, partition perdue, store qui ne charge pas,
+      cle de configuration ignoree — rien ne leve, tout continue, et le resultat reste
+      plausible. D'ou la section « comment verifier » qui refuse l'actuator (`UP` avec un moteur
+      en `ERROR`), demande les lignes `State transition`, les **deux** bornes d'offset sur un
+      topic interne, et le compte des `Skipping record for expired window` avant de croire un
+      agregat.
+
+      *Verif* : 413 lignes, 22 Ko, CRLF et UTF-8 sans BOM comme les huit autres fiches. Les
+      references de code ont ete verifiees une par une contre le depot — endpoints et parametre
+      `lookback` de `StateStoreController`, role reel d'`OfflineStreamsTest` (une base de test
+      qui neutralise le `StreamsBuilderFactoryManager`, et non un garde-fou, corrige apres
+      lecture du fichier), noms des trois `application-id` par fonction. **Aucun code modifie.**
 - [ ] **P9-T10** `inventory-service` publie un véritable **événement d'état** du stock
       (`sku`, `available`, `reserved`) sur un nouveau `shop.inventory.state.v1` **compacté**, lu
       par un `builder.table()`. *(ouverte en P9-T3, second temps du choix fait ce jour-là)*
