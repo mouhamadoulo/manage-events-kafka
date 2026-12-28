@@ -2,6 +2,7 @@ package com.formation.eda.inventory.application;
 
 import com.formation.eda.events.Topics;
 import com.formation.eda.events.inventory.StockReserved;
+import com.formation.eda.events.inventory.StockStateChanged;
 import com.formation.eda.events.inventory.StockUnavailable;
 import com.formation.eda.events.order.OrderLine;
 import com.formation.eda.events.order.OrderPlaced;
@@ -10,6 +11,7 @@ import com.formation.eda.inventory.domain.InventoryLedger;
 import com.formation.eda.inventory.domain.OrderLineSnapshot;
 import com.formation.eda.inventory.domain.OrderLinesProjection;
 import com.formation.eda.inventory.domain.Reservation;
+import com.formation.eda.inventory.domain.StockState;
 import com.formation.eda.kafka.outbox.OutboxRecord;
 import com.formation.eda.kafka.outbox.OutboxRepository;
 import com.formation.eda.kafka.outbox.OutboxWriter;
@@ -32,6 +34,7 @@ import java.util.TreeMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 
 /**
  * La reservation de stock : tout ou rien par commande, faits par article.
@@ -78,6 +81,14 @@ class ReserveStockServiceTest {
         return outboxRepository.written.stream().map(OutboxRecord::eventType).toList();
     }
 
+    /** Les etats publies sur le topic compacte, dans l'ordre (P9-T10). */
+    private List<StockStateChanged> states() {
+        return outboxRepository.written.stream()
+                .filter(record -> record.eventType().equals(StockStateChanged.TYPE))
+                .map(record -> mapper.readValue(record.payload(), StockStateChanged.class))
+                .toList();
+    }
+
     @Test
     @DisplayName("deux lignes servies : une decision, deux StockReserved")
     void twoLinesReservedProduceTwoFacts() {
@@ -91,15 +102,27 @@ class ReserveStockServiceTest {
 
         assertThat(outcome).isEqualTo(ReserveStockService.Outcome.RESERVED);
         assertThat(ledger.stock).containsEntry("SKU-A", 8).containsEntry("SKU-B", 7);
-        assertThat(publishedTypes())
-                .containsExactly(StockReserved.TYPE, StockReserved.TYPE);
+        // Un DELTA et un ETAT par article depuis P9-T10, dans cet ordre : le mouvement d'abord,
+        // l'etat qui en resulte ensuite. Les deux dans la MEME transaction que la decision.
+        assertThat(publishedTypes()).containsExactly(
+                StockReserved.TYPE, StockStateChanged.TYPE,
+                StockReserved.TYPE, StockStateChanged.TYPE);
 
         // Chaque fait porte la cle de SON article : trois lignes partiraient sur jusqu'a trois
-        // partitions, et c'est pour cela qu'order-service devra COMPTER (§6.2).
+        // partitions, et c'est pour cela qu'order-service devra COMPTER (§6.2). Sur le topic
+        // compacte, cette meme cle est en plus la cle de COMPACTION.
         assertThat(outboxRepository.written.stream().map(OutboxRecord::partitionKey).toList())
-                .containsExactly("SKU-A", "SKU-B");
-        assertThat(outboxRepository.written)
-                .allSatisfy(row -> assertThat(row.topic()).isEqualTo(Topics.INVENTORY_EVENTS));
+                .containsExactly("SKU-A", "SKU-A", "SKU-B", "SKU-B");
+        // Deux topics, et c'est le point de la tache : les deltas en retention par duree, les
+        // etats en compaction. Les melanger detruirait l'un des deux.
+        assertThat(outboxRepository.written).extracting(OutboxRecord::topic).containsExactly(
+                Topics.INVENTORY_EVENTS, Topics.INVENTORY_STATE,
+                Topics.INVENTORY_EVENTS, Topics.INVENTORY_STATE);
+
+        // L'etat publie est celui que la base rend apres le mouvement, pas un calcul refait ici.
+        assertThat(states()).extracting(StockStateChanged::sku, StockStateChanged::available,
+                        StockStateChanged::reserved)
+                .containsExactly(tuple("SKU-A", 8, 2), tuple("SKU-B", 7, 3));
 
         StockReserved first =
                 mapper.readValue(outboxRepository.written.getFirst().payload(), StockReserved.class);
@@ -180,7 +203,11 @@ class ReserveStockServiceTest {
         // reservation qui tranche, pour toujours.
         assertThat(second).isEqualTo(ReserveStockService.Outcome.ALREADY_DECIDED);
         assertThat(ledger.stock).containsEntry("SKU-A", 8);
-        assertThat(publishedTypes()).containsExactly(StockReserved.TYPE);
+        // Le delta et l'etat du PREMIER passage, et rien de plus : la seconde livraison n'ecrit
+        // aucune des deux lignes. Sur un topic compacte, un etat republie a l'identique ne
+        // fausserait rien — mais il ferait croire a un mouvement.
+        assertThat(publishedTypes())
+                .containsExactly(StockReserved.TYPE, StockStateChanged.TYPE);
     }
 
     @Test
@@ -242,6 +269,7 @@ class ReserveStockServiceTest {
     private static final class InMemoryLedger implements InventoryLedger {
 
         private final Map<String, Integer> stock = new TreeMap<>();
+        private final Map<String, Integer> reservedStock = new TreeMap<>();
         private final Map<String, Reservation> reservations = new LinkedHashMap<>();
         private final List<List<String>> lockedInOrder = new ArrayList<>();
 
@@ -254,13 +282,32 @@ class ReserveStockServiceTest {
         }
 
         @Override
-        public void reserve(String sku, int quantity) {
+        public StockState reserve(String sku, int quantity) {
             stock.merge(sku, -quantity, Integer::sum);
+            reservedStock.merge(sku, quantity, Integer::sum);
+            return stateOf(sku);
         }
 
         @Override
-        public void release(String sku, int quantity) {
+        public StockState release(String sku, int quantity) {
             stock.merge(sku, quantity, Integer::sum);
+            reservedStock.merge(sku, -quantity, Integer::sum);
+            return stateOf(sku);
+        }
+
+        @Override
+        public List<StockState> allStock() {
+            return stock.keySet().stream().map(this::stateOf).toList();
+        }
+
+        /**
+         * L'etat rendu par les deux mouvements, comme le fait {@code update ... returning} en
+         * base : la double ecriture (disponible et reserve) est ce que la vraie instruction fait
+         * en une fois, et un faux qui n'en ferait que la moitie rendrait un etat impossible.
+         */
+        private StockState stateOf(String sku) {
+            return new StockState(sku, stock.getOrDefault(sku, 0),
+                    reservedStock.getOrDefault(sku, 0));
         }
 
         @Override

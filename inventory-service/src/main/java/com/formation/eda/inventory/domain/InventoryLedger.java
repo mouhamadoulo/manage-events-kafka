@@ -26,8 +26,14 @@ public interface InventoryLedger {
      */
     Map<String, Integer> lockAvailable(List<String> skus);
 
-    /** Deduit la quantite du disponible et l'ajoute au reserve. A appeler sous le verrou. */
-    void reserve(String sku, int quantity);
+    /**
+     * Deduit la quantite du disponible et l'ajoute au reserve. A appeler sous le verrou.
+     *
+     * @return l'etat de l'article APRES le mouvement, rendu par l'instruction elle-meme
+     *         ({@code update ... returning}). C'est lui qui part dans
+     *         {@code StockStateChanged} : voir {@link StockState}.
+     */
+    StockState reserve(String sku, int quantity);
 
     /**
      * Enregistre la decision de cette commande, si elle n'en avait pas.
@@ -43,8 +49,10 @@ public interface InventoryLedger {
      * redescend. Les deux mouvements dans la MEME instruction, parce que la somme des deux est
      * ce que la table garantit — les ecrire separement laisserait, entre les deux, un etat ou
      * l'article existe en double ou pas du tout.
+     *
+     * @return l'etat de l'article APRES le mouvement, comme {@link #reserve}.
      */
-    void release(String sku, int quantity);
+    StockState release(String sku, int quantity);
 
     /**
      * Marque la reservation d'une commande comme rendue.
@@ -73,4 +81,22 @@ public interface InventoryLedger {
     }
 
     Optional<Reservation> find(String orderId);
+
+    /**
+     * Tout le stock, trie par {@code sku} : la photographie que l'amorcage du topic compacte
+     * publie (P9-T10).
+     *
+     * <p>WHY cette methode existe. Une table d'etats ne connait que les cles dont elle a vu
+     * passer un record : un article qui n'a pas bouge depuis la creation du topic y est
+     * <b>absent</b>, pas a zero. Or la base, elle, le connait depuis toujours. Amorcer un topic
+     * d'etat avec l'existant fait donc partie du pattern, au meme titre que publier les
+     * mouvements suivants.
+     *
+     * <p>WHY <b>sans</b> {@code for update} : une photographie n'a rien a empecher. Verrouiller
+     * tout le stock bloquerait toutes les reservations le temps de la publication, et pour rien
+     * — un etat publie puis immediatement perime par un mouvement concurrent est corrige par
+     * l'evenement de ce mouvement, qui porte une sequence d'outbox plus grande sur le meme
+     * agregat.
+     */
+    List<StockState> allStock();
 }

@@ -31,6 +31,17 @@ public class InventoryConfiguration {
         return new ReleaseStockService(lines, ledger, outbox, Clock.systemUTC());
     }
 
+    /**
+     * L'amorcage du topic d'etat (P9-T10). Declare ici comme les autres, meme s'il n'est appele
+     * que par un endpoint du profil {@code lab} : c'est un cas d'usage du stock, pas un outil
+     * d'interface.
+     */
+    @Bean
+    PublishStockStateService publishStockStateService(InventoryLedger ledger,
+                                                      OutboxWriter outbox) {
+        return new PublishStockStateService(ledger, outbox);
+    }
+
     @Bean
     RememberOrderLinesService rememberOrderLinesService(OrderLinesProjection lines) {
         return new RememberOrderLinesService(lines);

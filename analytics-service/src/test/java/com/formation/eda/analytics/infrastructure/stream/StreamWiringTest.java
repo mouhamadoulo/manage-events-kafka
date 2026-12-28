@@ -1,11 +1,14 @@
 package com.formation.eda.analytics.infrastructure.stream;
 
 import com.formation.eda.events.Topics;
+import org.apache.kafka.streams.kstream.KTable;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationContext;
 
+import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.Type;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -51,9 +54,9 @@ class StreamWiringTest extends com.formation.eda.analytics.OfflineStreamsTest {
 
         List<String> functions = List.of(definition.split(";"));
         assertThat(functions)
-                .as("les deux topologies doivent etre declarees")
+                .as("les quatre topologies doivent etre declarees")
                 .containsExactlyInAnyOrder("orderEventsAnalytics", "stockEnrichment",
-                        "fraudDetection");
+                        "fraudDetection", "stockState");
 
         for (String function : functions) {
             assertThat(context.containsBean(function))
@@ -81,6 +84,46 @@ class StreamWiringTest extends com.formation.eda.analytics.OfflineStreamsTest {
         assertThat(context.getEnvironment().getProperty(
                 "spring.cloud.stream.bindings.orderEventsAnalytics-in-0.destination"))
                 .isEqualTo(Topics.ORDER_EVENTS);
+    }
+
+    /**
+     * Le binding de la table d'etats vise le topic COMPACTE, et pas celui des deltas (P9-T10).
+     *
+     * <p>Les deux destinations ne different que par un mot, et les intervertir ne casserait rien
+     * de visible : une table batie sur le topic des deltas rendrait « la derniere reservation
+     * vue » presentee comme un stock, et l'agregation de P9-T3 posee sur le topic d'etat
+     * additionnerait des etats comme s'ils etaient des mouvements. Deux resultats plausibles et
+     * faux, sans une erreur.
+     */
+    @Test
+    void thestateTableReadsTheCompactedTopic() {
+        assertThat(context.getEnvironment().getProperty(
+                "spring.cloud.stream.bindings.stockState-in-0.destination"))
+                .isEqualTo(Topics.INVENTORY_STATE)
+                .isNotEqualTo(Topics.INVENTORY_EVENTS);
+    }
+
+    /**
+     * L'entree de la table d'etats est une {@code KTable}, et c'est ce TYPE qui appelle
+     * {@code builder.table()} (P9-T10).
+     *
+     * <p>C'est le seul endroit ou la semantique de la topologie est ecrite : le binding est
+     * identique a celui d'un {@code KStream}, et rien dans la configuration ne distingue les deux.
+     * Remplacer {@code KTable} par {@code KStream} compile, demarre, et transforme une table
+     * d'etats en flux d'evenements — le store cesserait d'etre une derniere-valeur-par-cle, et
+     * l'endpoint rendrait autre chose que ce qu'il promet.
+     *
+     * <p>Le test lit le type GENERIQUE declare par la methode {@code @Bean}, que l'effacement ne
+     * touche pas : c'est la seule trace durable du choix.
+     */
+    @Test
+    void thestateTableIsDeclaredAsAKTable() throws NoSuchMethodException {
+        Type returnType = StockStateTopology.class.getMethod("stockState").getGenericReturnType();
+
+        assertThat(returnType).isInstanceOf(ParameterizedType.class);
+        Type input = ((ParameterizedType) returnType).getActualTypeArguments()[0];
+        assertThat(input).isInstanceOf(ParameterizedType.class);
+        assertThat(((ParameterizedType) input).getRawType()).isEqualTo(KTable.class);
     }
 
     /**

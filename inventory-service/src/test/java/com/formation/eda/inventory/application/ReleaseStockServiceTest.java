@@ -1,6 +1,8 @@
 package com.formation.eda.inventory.application;
 
+import com.formation.eda.events.Topics;
 import com.formation.eda.events.inventory.StockReleased;
+import com.formation.eda.events.inventory.StockStateChanged;
 import com.formation.eda.events.order.OrderCancelled;
 import com.formation.eda.events.order.OrderLine;
 import com.formation.eda.events.order.OrderPlaced;
@@ -8,6 +10,7 @@ import com.formation.eda.inventory.domain.InventoryLedger;
 import com.formation.eda.inventory.domain.OrderLineSnapshot;
 import com.formation.eda.inventory.domain.OrderLinesProjection;
 import com.formation.eda.inventory.domain.Reservation;
+import com.formation.eda.inventory.domain.StockState;
 import com.formation.eda.kafka.outbox.OutboxRecord;
 import com.formation.eda.kafka.outbox.OutboxRepository;
 import com.formation.eda.kafka.outbox.OutboxWriter;
@@ -30,6 +33,7 @@ import java.util.TreeMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 
 /**
  * La liberation du stock d'une commande annulee (§5.3).
@@ -71,12 +75,35 @@ class ReleaseStockServiceTest {
                 new OrderLineSnapshot("SKU-B", 3)));
         ledger.stock.put("SKU-A", 8);
         ledger.stock.put("SKU-B", 7);
+        // Le RESERVE, et pas seulement le disponible : une reservation a pose les deux, et c'est
+        // ce que la table garantit ensemble (CHECK stock_reserved_positive). Un faux qui ne
+        // seedait que le disponible fabriquait un etat que la base refuse — invisible tant que
+        // rien ne publiait cet etat, et c'est P9-T10 qui l'a revele en levant sur reserved < 0.
+        ledger.reservedStock.put("SKU-A", 2);
+        ledger.reservedStock.put("SKU-B", 3);
         ledger.claim(Reservation.reserved(orderId, Instant.parse("2026-12-20T09:00:00Z")));
     }
 
+    /**
+     * Les {@code StockReleased} seuls : le topic des deltas ne porte qu'eux.
+     *
+     * <p>WHY filtrer sur le type et non lire toutes les lignes : depuis P9-T10, chaque mouvement
+     * ecrit DEUX lignes d'outbox — le delta sur {@code shop.inventory.events.v1}, l'etat sur
+     * {@code shop.inventory.state.v1}. Les lire toutes comme des {@code StockReleased} ferait
+     * passer un etat pour un delta.
+     */
     private List<StockReleased> published() {
         return outboxRepository.written.stream()
+                .filter(record -> record.eventType().equals(StockReleased.TYPE))
                 .map(record -> mapper.readValue(record.payload(), StockReleased.class))
+                .toList();
+    }
+
+    /** Les etats publies sur le topic compacte, dans l'ordre. */
+    private List<StockStateChanged> states() {
+        return outboxRepository.written.stream()
+                .filter(record -> record.eventType().equals(StockStateChanged.TYPE))
+                .map(record -> mapper.readValue(record.payload(), StockStateChanged.class))
                 .toList();
     }
 
@@ -97,7 +124,21 @@ class ReleaseStockServiceTest {
         // Et la cle de partition repart sur l'ARTICLE : une commande annulee ne doit pas
         // serialiser les mouvements de stock de tout le catalogue.
         assertThat(outboxRepository.written).extracting(OutboxRecord::partitionKey)
-                .containsExactly("SKU-A", "SKU-B");
+                .containsExactly("SKU-A", "SKU-A", "SKU-B", "SKU-B");
+
+        // P9-T10 : l'ETAT d'apres accompagne chaque delta, sur l'autre topic. Les valeurs sont
+        // celles que la base rend, pas un calcul refait ici — rendre 2 a SKU-A, c'est passer de
+        // (8 dispo, 2 reserves) a (10, 0).
+        assertThat(outboxRepository.written).extracting(OutboxRecord::topic).containsExactly(
+                Topics.INVENTORY_EVENTS, Topics.INVENTORY_STATE,
+                Topics.INVENTORY_EVENTS, Topics.INVENTORY_STATE);
+        assertThat(states()).extracting(StockStateChanged::sku, StockStateChanged::available,
+                        StockStateChanged::reserved)
+                .containsExactly(tuple("SKU-A", 10, 0), tuple("SKU-B", 10, 0));
+        // La cause est celle du delta publie au meme instant : les deux records se rejoignent
+        // dans la trace.
+        assertThat(states()).allSatisfy(state ->
+                assertThat(state.envelope().causationId()).isNotNull());
     }
 
     @Test
@@ -125,7 +166,9 @@ class ReleaseStockServiceTest {
         // LE defaut que ce test garde : rendre deux fois ferait apparaitre l'article en double
         // dans l'inventaire, et rien dans le systeme ne le signalerait.
         assertThat(ledger.stock).containsEntry("SKU-A", 10).containsEntry("SKU-B", 10);
-        assertThat(outboxRepository.written).hasSize(2);
+        // 4 lignes et non 2 depuis P9-T10 : un delta et un etat par article, publies une seule
+        // fois. Le point du test est inchange — la seconde livraison n'ecrit rien.
+        assertThat(outboxRepository.written).hasSize(4);
     }
 
     @Test
@@ -198,6 +241,8 @@ class ReleaseStockServiceTest {
                 new OrderLineSnapshot("SKU-A", 1)));
         ledger.stock.put("SKU-A", 5);
         ledger.stock.put("SKU-Z", 5);
+        ledger.reservedStock.put("SKU-A", 1);
+        ledger.reservedStock.put("SKU-Z", 1);
         ledger.claim(Reservation.reserved("order-5", Instant.parse("2026-12-20T09:00:00Z")));
 
         service.release(cancelled("order-5"));
@@ -238,6 +283,7 @@ class ReleaseStockServiceTest {
     private static final class InMemoryLedger implements InventoryLedger {
 
         private final Map<String, Integer> stock = new TreeMap<>();
+        private final Map<String, Integer> reservedStock = new TreeMap<>();
         private final Map<String, Reservation> reservations = new LinkedHashMap<>();
         private final List<List<String>> lockedInOrder = new ArrayList<>();
         private Runnable afterNextFind;
@@ -256,13 +302,32 @@ class ReleaseStockServiceTest {
         }
 
         @Override
-        public void reserve(String sku, int quantity) {
+        public StockState reserve(String sku, int quantity) {
             stock.merge(sku, -quantity, Integer::sum);
+            reservedStock.merge(sku, quantity, Integer::sum);
+            return stateOf(sku);
         }
 
         @Override
-        public void release(String sku, int quantity) {
+        public StockState release(String sku, int quantity) {
             stock.merge(sku, quantity, Integer::sum);
+            reservedStock.merge(sku, -quantity, Integer::sum);
+            return stateOf(sku);
+        }
+
+        @Override
+        public List<StockState> allStock() {
+            return stock.keySet().stream().map(this::stateOf).toList();
+        }
+
+        /**
+         * L'etat rendu par les deux mouvements, comme le fait {@code update ... returning} en
+         * base : la double ecriture (disponible et reserve) est ce que la vraie instruction fait
+         * en une fois, et un faux qui n'en ferait que la moitie rendrait un etat impossible.
+         */
+        private StockState stateOf(String sku) {
+            return new StockState(sku, stock.getOrDefault(sku, 0),
+                    reservedStock.getOrDefault(sku, 0));
         }
 
         @Override

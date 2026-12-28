@@ -7,6 +7,7 @@ import com.formation.eda.events.order.OrderPlaced;
 import com.formation.eda.events.shipping.ShipmentCreated;
 import com.formation.eda.events.inventory.StockReleased;
 import com.formation.eda.events.inventory.StockReserved;
+import com.formation.eda.events.inventory.StockStateChanged;
 import com.formation.eda.events.inventory.StockUnavailable;
 import com.formation.eda.events.payment.PaymentAuthorized;
 import com.formation.eda.events.payment.PaymentDeclined;
@@ -66,7 +67,8 @@ public final class EventTypeRegistry {
                 Map.entry(OrderCancelled.TYPE, OrderCancelled.class),
                 Map.entry(PaymentRefunded.TYPE, PaymentRefunded.class),
                 Map.entry(StockReleased.TYPE, StockReleased.class),
-                Map.entry(FraudSuspected.TYPE, FraudSuspected.class)));
+                Map.entry(FraudSuspected.TYPE, FraudSuspected.class),
+                Map.entry(StockStateChanged.TYPE, StockStateChanged.class)));
     }
 
     public static EventTypeRegistry of(Map<String, Class<? extends DomainEvent>> types) {

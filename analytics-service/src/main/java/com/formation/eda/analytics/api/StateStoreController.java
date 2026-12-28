@@ -1,10 +1,12 @@
 package com.formation.eda.analytics.api;
 
 import com.formation.eda.analytics.domain.CustomerBurst;
+import com.formation.eda.analytics.domain.StockLevel;
 import com.formation.eda.analytics.domain.StockPosition;
 import com.formation.eda.analytics.infrastructure.stream.FraudDetectionTopology;
 import com.formation.eda.analytics.infrastructure.stream.LogSafe;
 import com.formation.eda.analytics.infrastructure.stream.StockEnrichmentTopology;
+import com.formation.eda.analytics.infrastructure.stream.StockStateTopology;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -119,6 +121,52 @@ public class StateStoreController {
     }
 
     /**
+     * Le stock ABSOLU de tous les articles connus de la table d'etats, trie par SKU (P9-T10).
+     *
+     * <p>A lire en regard de {@link #allStock()}, qui rend la meme matiere vue autrement : ici le
+     * stock tel que la base l'a decide, la-bas le mouvement net replie depuis les deltas. Les deux
+     * endpoints ensemble sont la comparaison que la tache cherchait — et le second ne peut pas
+     * rendre un stock, faute de ligne de base dans son topic.
+     *
+     * <p>Un article absent de cette liste n'a pas un stock nul : il a un stock <b>inconnu</b> de la
+     * table, faute d'etat jamais publie pour lui. L'amorcage
+     * ({@code POST /lab/inventory/state/snapshot}) existe pour cela.
+     *
+     * @return la table complete telle que {@code builder.table()} la porte
+     */
+    @GetMapping("/stock-state")
+    public List<StockLevel> allStockState() {
+        try (KeyValueIterator<String, StockLevel> it = stockStateStore().all()) {
+            List<StockLevel> levels = new ArrayList<>();
+            while (it.hasNext()) {
+                levels.add(it.next().value);
+            }
+            levels.sort(Comparator.comparing(StockLevel::sku));
+            return levels;
+        }
+    }
+
+    /**
+     * Le stock absolu d'un SKU (P9-T10).
+     *
+     * @param sku le SKU cherche
+     * @return son stock, disponible et reserve
+     * @throws ResponseStatusException 404 si aucun etat n'a jamais ete publie pour ce SKU
+     */
+    @GetMapping("/stock-state/{sku}")
+    public StockLevel stockStateBySku(@PathVariable String sku) {
+        StockLevel level = stockStateStore().get(sku);
+        if (level == null) {
+            log.debug("[STORE] aucun etat de stock pour le SKU {}", LogSafe.oneLine(sku));
+            // 404 et non un stock a zero : « jamais publie » et « epuise » sont deux faits
+            // differents, et les confondre affirmerait une rupture jamais observee.
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND,
+                    "aucun etat de stock publie pour ce SKU");
+        }
+        return level;
+    }
+
+    /**
      * Les fenetres de rafale d'un client, de la plus ancienne a la plus recente.
      *
      * <p>Le store est <b>fenetre</b> : une meme cle y porte autant d'entrees que de fenetres, et
@@ -158,6 +206,11 @@ public class StateStoreController {
 
     private ReadOnlyKeyValueStore<String, StockPosition> stockStore() {
         return queries.getQueryableStore(StockEnrichmentTopology.STOCK_STORE,
+                QueryableStoreTypes.keyValueStore());
+    }
+
+    private ReadOnlyKeyValueStore<String, StockLevel> stockStateStore() {
+        return queries.getQueryableStore(StockStateTopology.STOCK_STATE_STORE,
                 QueryableStoreTypes.keyValueStore());
     }
 

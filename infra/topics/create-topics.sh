@@ -55,6 +55,13 @@ create_topic "shop.shipping.events.v1"  3 delete "${SEVEN_DAYS}"
 echo "Detection d'anomalie (phase 9) :"
 create_topic "shop.fraud.events.v1"     3 delete "${THIRTY_DAYS}"
 
+# Cle = sku, et ici la cle est aussi celle de la COMPACTION. Ce topic porte des ETATS
+# ("il en reste 3"), la ou shop.inventory.events.v1 porte des DELTAS ("3 ont ete reserves") :
+# compacter des deltas fausserait la somme, compacter des etats est exactement ce qu'il faut.
+# Pas de retention par duree, pas d'etage de retry, pas de DLT — il se lit comme une table.
+echo "Etat du stock, compacte (phase 9, P9-T10) :"
+create_topic "shop.inventory.state.v1"  3 compact
+
 echo "Event store (phase 8) :"
 # Compacte : la derniere valeur par cle est conservee indefiniment.
 create_topic "shop.order.store.v1"      3 compact

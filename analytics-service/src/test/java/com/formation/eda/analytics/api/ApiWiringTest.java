@@ -37,8 +37,8 @@ class ApiWiringTest extends OfflineStreamsTest {
     private Environment environment;
 
     @Test
-    @DisplayName("les trois endpoints de state store sont mappes")
-    void theThreeStateStoreEndpointsAreMapped() {
+    @DisplayName("les cinq endpoints de state store sont mappes")
+    void theStateStoreEndpointsAreMapped() {
         Set<String> patterns = this.mappings.getHandlerMethods().keySet().stream()
                 .map(RequestMappingInfo::getPathPatternsCondition)
                 .filter(condition -> condition != null)
@@ -48,7 +48,12 @@ class ApiWiringTest extends OfflineStreamsTest {
         assertThat(patterns).contains(
                 "/stores/stock",
                 "/stores/stock/{sku}",
-                "/stores/bursts/{customerId}");
+                "/stores/bursts/{customerId}",
+                // P9-T10 : la table d'etats, a lire en regard de /stores/stock. Les deux chemins
+                // se ressemblent et ne disent pas la meme chose — l'un rend un mouvement net
+                // replie depuis des deltas, l'autre un stock absolu.
+                "/stores/stock-state",
+                "/stores/stock-state/{sku}");
     }
 
     @Test

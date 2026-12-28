@@ -21,6 +21,22 @@ public final class Topics {
     public static final String SHIPPING_EVENTS = "shop.shipping.events.v1";
 
     /**
+     * L'etat du stock par article, <b>compacte</b> (P9-T10).
+     *
+     * <p>WHY un second topic pour le meme domaine. {@link #INVENTORY_EVENTS} porte des
+     * <b>deltas</b> — « 3 ont ete reserves » — en retention par duree ; celui-ci porte des
+     * <b>etats</b> — « il en reste 3 » — en compaction. Ce ne sont pas deux vues du meme fait
+     * mais deux genres de fait, et c'est pour cela qu'ils ne peuvent pas partager un topic : la
+     * compaction efface les records intermediaires d'une cle, ce qui est exactement ce qu'il faut
+     * pour un etat et ce qui fausse la somme d'une suite de deltas.
+     *
+     * <p>Cle = {@code sku}, qui est ici la cle de <b>compaction</b> autant que de partition. Ce
+     * topic n'a <b>pas</b> d'etages de retry ni de DLT : personne n'y reagit, il se lit comme une
+     * table.
+     */
+    public static final String INVENTORY_STATE = "shop.inventory.state.v1";
+
+    /**
      * Topics derives de {@link #ORDER_EVENTS}, en constantes de compilation.
      *
      * <p>WHY des constantes et non {@link #retry(String, int)} : l'attribut {@code topics}
@@ -85,6 +101,7 @@ public final class Topics {
      */
     public static final String FRAUD_EVENTS = "shop.fraud.events.v1";
 
+    /** Voir le javadoc ci-dessus : topic du laboratoire des transactions (phase 7). */
     public static final String LAB_TRANSACTIONS = "shop.lab.transactions.v1";
 
     /**

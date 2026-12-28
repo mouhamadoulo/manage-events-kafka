@@ -17,6 +17,7 @@ import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.core.ProducerFactory;
 import com.formation.eda.inventory.api.LabEosBenchmarkController;
+import com.formation.eda.inventory.api.LabStockStateController;
 import com.formation.eda.inventory.api.LabTransactionController;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.jdbc.support.JdbcTransactionManager;
@@ -269,6 +270,17 @@ class InventoryServiceApplicationTest {
         // appel. Un @Profile oublie laisserait un service deploye exposer, sans authentification,
         // de quoi saturer un broker depuis une seule requete HTTP.
         assertThat(context.getBeansOfType(LabEosBenchmarkController.class)).isEmpty();
+    }
+
+    @Test
+    @DisplayName("l'amorcage du topic d'etat est ABSENT hors profil lab")
+    void theStockStateSnapshotIsAbsentWithoutTheLabProfile() {
+        // P9-T10. Meme raison que les deux precedents : POST /lab/inventory/state/snapshot ecrit
+        // autant de records dans un topic METIER qu'il y a d'articles au catalogue, sans
+        // authentification. Un @Profile oublie laisserait n'importe quel appelant republier tout
+        // l'etat du stock a volonte — et sur un topic compacte, le dernier record ecrit est celui
+        // qui survit.
+        assertThat(context.getBeansOfType(LabStockStateController.class)).isEmpty();
     }
 
     @Test

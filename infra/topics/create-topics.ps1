@@ -48,6 +48,24 @@ New-KafkaTopic 'shop.payment.events.v1'   3 'delete' $SevenDays
 New-KafkaTopic 'shop.inventory.events.v1' 3 'delete' $SevenDays
 New-KafkaTopic 'shop.shipping.events.v1'  3 'delete' $SevenDays
 
+# Cle = customerId : une alerte appartient au client, et deux alertes du meme client doivent
+# rester ordonnees. Alimente par une topologie Kafka Streams (P9-T5) et non par l'outbox d'un
+# service : il n'y a aucun changement d'etat en base a publier, seulement une derivation du flux.
+#
+# NOTE : ce topic manquait a CE script alors qu'il etait dans create-topics.sh depuis P9-T5. Les
+# deux scripts sont deux declarations paralleles de la meme chose, et c'est le script PowerShell
+# que les commandes de CLAUDE.md §3 font lancer : un poste amorce par lui n'aurait pas eu le
+# topic, et la publication aurait echoue (auto.create.topics.enable=false). Ajoute en P9-T10.
+Write-Host 'Detection d''anomalie (phase 9) :'
+New-KafkaTopic 'shop.fraud.events.v1'     3 'delete' $ThirtyDays
+
+# Cle = sku, et ici la cle est aussi celle de la COMPACTION. Ce topic porte des ETATS
+# ("il en reste 3"), la ou shop.inventory.events.v1 porte des DELTAS ("3 ont ete reserves") :
+# compacter des deltas fausserait la somme, compacter des etats est exactement ce qu'il faut.
+# Pas de retention par duree, pas d'etage de retry, pas de DLT — il se lit comme une table.
+Write-Host 'Etat du stock, compacte (phase 9, P9-T10) :'
+New-KafkaTopic 'shop.inventory.state.v1'  3 'compact'
+
 Write-Host 'Event store (phase 8) :'
 # Compacte : la derniere valeur par cle est conservee indefiniment.
 New-KafkaTopic 'shop.order.store.v1'      3 'compact'

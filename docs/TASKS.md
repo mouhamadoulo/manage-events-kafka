@@ -2492,14 +2492,70 @@ Objectif : traiter les flux, pas les messages un par un.
       qui neutralise le `StreamsBuilderFactoryManager`, et non un garde-fou, corrige apres
       lecture du fichier), noms des trois `application-id` par fonction. **Aucun code modifie.**
       Commit [`1d9c6ec`](../../../commit/1d9c6ec).
-- [ ] **P9-T10** `inventory-service` publie un véritable **événement d'état** du stock
+- [x] **P9-T10** `inventory-service` publie un véritable **événement d'état** du stock
       (`sku`, `available`, `reserved`) sur un nouveau `shop.inventory.state.v1` **compacté**, lu
-      par un `builder.table()`. *(ouverte en P9-T3, second temps du choix fait ce jour-là)*
-      C'est le patron KTable canonique, et le seul qui donne un stock **absolu** : P9-T3 ne peut
-      rendre qu'un mouvement net, le topic d'événements ne portant aucune ligne de base. Coût :
-      un nouvel événement et son JSON Schema, un topic de plus, et du travail de producteur dans
-      `inventory-service`. Permettra de comparer les deux lectures côte à côte — l'agrégation de
-      deltas et la table d'états — ce qui est précisément la leçon.
+      par un `builder.table()`. *(2026-12-28)* *(ouverte en P9-T3, second temps du choix fait ce
+      jour-là)*
+
+      **Contrat.** `StockStateChanged(envelope, sku, available, reserved)`, agrégat = l'article,
+      `available`/`reserved` contraints `>= 0` — zéro est un état normal, le négatif est ce que la
+      table refuse (`CHECK stock_reserved_positive`). Deux fabriques : `causedBy` pour un
+      mouvement, `snapshot` pour un amorçage, **racine** (une photographie de la base ne prolonge
+      aucune affaire). Les trois points d'enregistrement de CLAUDE.md payés ensemble : schéma JSON,
+      `EventTypeRegistry`, `schemas/subjects.properties`.
+
+      **Producteur.** `reserve`/`release` passent en `update … returning sku, available, reserved` :
+      l'état d'après vient de l'instruction qui modifie, pas d'un calcul refait côté application.
+      Chaque mouvement écrit **deux** lignes d'outbox dans la même transaction, le delta et l'état.
+      Rien n'est publié sur le chemin `StockUnavailable` : aucun stock n'a bougé. Amorçage par
+      `POST /lab/inventory/state/snapshot` (profil `lab`), parce qu'une table ne connaît que les
+      clés dont elle a vu passer un record.
+
+      *Vérif broker* — topic `cleanup.policy=compact`, 3 partitions ; sujet
+      `shop.inventory.state.v1-StockStateChanged` id=18 ; amorçage `{"published":8}`, 8 lignes
+      d'outbox publiées, 8 records sur le topic, `causationId: null` et `correlationId == eventId`
+      sur chacun, clé = `sku`. Les 4 topologies en `RUNNING`, `[STOCK-ETAT]` × 8, changelog
+      `analytics-service-stock-state-stock-state-by-sku-changelog` créé, `cleanup.policy=compact`
+      **tout court** — la règle de P9-T3 vérifiée par son autre cas : une KTable n'expire pas,
+      seule une fenêtre a besoin de `compact,delete`.
+
+      *Vérif du remplacement, au broker* — une vraie commande (`POST /orders`, SKU-RARE ×1) à
+      travers la saga : `stock` passe de `1/0` à `0/1`, l'outbox porte le couple
+      `StockReserved` + `StockStateChanged` sur le même article, et la table rend
+      `{"sku":"SKU-RARE","available":0,"reserved":1}` en restant à **8** clés — remplacement, pas
+      addition. 12 records sur le topic pour 8 clés : 4 remplacements, que la compaction effacera.
+
+      **La leçon, les deux lectures côte à côte.** Les deux sont incomplètes, et pas de la même
+      façon :
+
+      | SKU | `/stores/stock` (deltas, P9-T3) | `/stores/stock-state` (états, P9-T10) |
+      |---|---|---|
+      | SKU-1 | net=+6 (res 11 / lib 8) | dispo=97 réservé=3 |
+      | SKU-2 | **absent** | dispo=98 réservé=2 |
+      | SKU-3 | net=+2 (res 3 / lib 1) | dispo=98 réservé=2 |
+      | SKU-9 | net=+0, **6 refus** | **absent** (404) |
+      | SKU-LIMIT | **absent** | dispo=2 réservé=0 |
+      | SKU-RARE | **absent** | dispo=0 réservé=1 |
+      | SKU-VIDE | net=+0, 3 refus | dispo=0 réservé=0 |
+
+      Trois faits s'y lisent. (1) **Un net n'est pas un stock** : SKU-1 annonce +6 réservations
+      nettes quand la base en porte 3 — la rétention de 7 jours du topic d'événements a mangé les
+      mouvements plus anciens, et un repliement de deltas sur un topic `delete` ne peut par
+      construction pas rendre un absolu. (2) **Trois articles n'existent que dans l'état** : ils
+      n'ont pas bougé depuis que le topic d'événements existe, donc aucun delta ne les mentionne.
+      (3) **SKU-9 n'existe que dans les deltas** : 6 refus pour un article absent de la table de
+      stock, donc absent du topic d'état — et c'est l'anomalie la plus intéressante du lot, celle
+      que la table d'états ne verra jamais.
+
+      *Mesure annexe* — le `peek` d'une KTable matérialisée n'émet qu'au **flush du cache de
+      records** : premières lignes `[STOCK-ETAT]` à 22:30:08 pour un moteur `RUNNING` à 22:29:38,
+      soit exactement `commit.interval.ms` (30 s). Le store, lui, répondait déjà. Un journal muet
+      pendant 30 secondes ne dit donc rien sur la topologie.
+
+      *Vérif* : `./mvnw test -fae` → BUILD SUCCESS, 9 modules. Nouveaux tests : 7 sur
+      `StockStateTopologyTest` (remplacement, zéro ≠ absence, clé jamais vue, type étranger,
+      pierre tombale), 3 sur l'amorçage, 2 de câblage (destination compactée, type `KTable` lu par
+      réflexion sur `getGenericReturnType`), 1 de profil.
 
 ---
 

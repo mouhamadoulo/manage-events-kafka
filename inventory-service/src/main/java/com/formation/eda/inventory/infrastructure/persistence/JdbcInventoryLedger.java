@@ -2,6 +2,7 @@ package com.formation.eda.inventory.infrastructure.persistence;
 
 import com.formation.eda.inventory.domain.InventoryLedger;
 import com.formation.eda.inventory.domain.Reservation;
+import com.formation.eda.inventory.domain.StockState;
 import org.springframework.jdbc.core.simple.JdbcClient;
 
 import java.sql.ResultSet;
@@ -48,12 +49,20 @@ public class JdbcInventoryLedger implements InventoryLedger {
                for update
             """;
 
+    /**
+     * WHY {@code returning} : l'etat d'APRES part dans {@code StockStateChanged} (P9-T10), et
+     * l'instruction qui modifie est la seule a le connaitre sans ambiguite. Le recalculer cote
+     * application (« disponible moins la quantite ») ferait diverger le topic de la base des que
+     * les deux compteraient differemment, et rien ne le signalerait ; le relire ensuite ajouterait
+     * une requete pour une reponse que celle-ci rend deja.
+     */
     private static final String RESERVE = """
             update stock
                set available = available - ?,
                    reserved = reserved + ?,
                    updated_at = clock_timestamp()
              where sku = ?
+         returning sku, available, reserved
             """;
 
     /**
@@ -67,6 +76,20 @@ public class JdbcInventoryLedger implements InventoryLedger {
                    reserved = reserved - ?,
                    updated_at = clock_timestamp()
              where sku = ?
+         returning sku, available, reserved
+            """;
+
+    /**
+     * Tout le stock, trie, pour l'amorcage du topic compacte.
+     *
+     * <p>Pas de {@code for update} : voir {@code InventoryLedger#allStock()}. Le tri n'est pas
+     * decoratif — il rend la publication initiale reproductible, donc comparable d'un amorcage a
+     * l'autre.
+     */
+    private static final String ALL_STOCK = """
+            select sku, available, reserved
+              from stock
+             order by sku
             """;
 
     /**
@@ -116,34 +139,41 @@ public class JdbcInventoryLedger implements InventoryLedger {
     }
 
     @Override
-    public void reserve(String sku, int quantity) {
-        int updated = jdbcClient.sql(RESERVE)
-                .param(1, quantity)
-                .param(2, quantity)
-                .param(3, sku)
-                .update();
-        if (updated != 1) {
-            // Ne peut arriver que si l'article a disparu entre le verrou et la mise a jour, donc
-            // jamais — mais un stock qui se deduit de rien est exactement le genre de panne qu'on
-            // ne veut pas decouvrir a l'inventaire.
-            throw new IllegalStateException(
-                    "article " + sku + " introuvable au moment de la reservation");
-        }
+    public StockState reserve(String sku, int quantity) {
+        // Ne peut rendre vide que si l'article a disparu entre le verrou et la mise a jour, donc
+        // jamais — mais un stock qui se deduit de rien est exactement le genre de panne qu'on ne
+        // veut pas decouvrir a l'inventaire.
+        return move(RESERVE, sku, quantity, "reservation");
     }
 
     @Override
-    public void release(String sku, int quantity) {
-        int updated = jdbcClient.sql(RELEASE)
+    public StockState release(String sku, int quantity) {
+        // Meme garde que reserve() : un stock qui se cree a partir de rien est exactement le
+        // genre de panne qu'on ne veut pas decouvrir a l'inventaire.
+        return move(RELEASE, sku, quantity, "liberation");
+    }
+
+    @Override
+    public List<StockState> allStock() {
+        return jdbcClient.sql(ALL_STOCK).query(JdbcInventoryLedger::mapState).list();
+    }
+
+    /**
+     * Le mouvement et la lecture de son resultat, en une instruction.
+     *
+     * <p>WHY {@code optional()} plutot que de compter les lignes modifiees : avec
+     * {@code returning}, « aucune ligne rendue » et « aucune ligne modifiee » sont le meme fait.
+     * Compter d'un cote et lire de l'autre ferait deux verifications pour une seule verite.
+     */
+    private StockState move(String sql, String sku, int quantity, String operation) {
+        return jdbcClient.sql(sql)
                 .param(1, quantity)
                 .param(2, quantity)
                 .param(3, sku)
-                .update();
-        if (updated != 1) {
-            // Meme garde que reserve() : un stock qui se cree a partir de rien est exactement le
-            // genre de panne qu'on ne veut pas decouvrir a l'inventaire.
-            throw new IllegalStateException(
-                    "article " + sku + " introuvable au moment de la liberation");
-        }
+                .query(JdbcInventoryLedger::mapState)
+                .optional()
+                .orElseThrow(() -> new IllegalStateException(
+                        "article " + sku + " introuvable au moment de la " + operation));
     }
 
     @Override
@@ -167,6 +197,13 @@ public class JdbcInventoryLedger implements InventoryLedger {
                 .param(1, orderId)
                 .query(JdbcInventoryLedger::mapRow)
                 .optional();
+    }
+
+    private static StockState mapState(ResultSet rs, int rowNum) throws SQLException {
+        return new StockState(
+                rs.getString("sku"),
+                rs.getInt("available"),
+                rs.getInt("reserved"));
     }
 
     private static Reservation mapRow(ResultSet rs, int rowNum) throws SQLException {

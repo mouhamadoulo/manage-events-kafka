@@ -19,7 +19,7 @@ spring:
       # Plusieurs fonctions : separateur point-virgule, et non virgule — la virgule compose
       # des fonctions en CHAINE (f|g), le point-virgule les declare cote a cote. Se tromper
       # ici donnerait une seule topologie ou la sortie de l'une alimenterait l'autre.
-      definition: orderEventsAnalytics;stockEnrichment;fraudDetection
+      definition: orderEventsAnalytics;stockEnrichment;fraudDetection;stockState
     stream:
       bindings:
         # Convention imposee : <fonction>-in-<index>. Aucun rapport avec le nom du topic, qui
@@ -47,6 +47,17 @@ spring:
           destination: shop.order.events.v1
         fraudDetection-out-0:
           destination: shop.fraud.events.v1
+        # P9-T10. L'entree est declaree KTable dans la signature du bean, et c'est la SEULE chose
+        # qui le dit : le binding est identique a celui d'un KStream. C'est le binder qui appelle
+        # builder.table() en voyant le type du parametre — donc changer ce type change la
+        # semantique de toute la topologie sans qu'une ligne d'ici ne bouge.
+        #
+        # WHY un topic a part et non shop.inventory.events.v1 : celui-ci est COMPACTE et porte des
+        # etats ("il en reste 3"), l'autre est en retention par duree et porte des deltas ("3 ont
+        # ete reserves"). Compacter des deltas fausserait la somme ; une table d'etats sur un topic
+        # non compacte perdrait ses cles a l'expiration.
+        stockState-in-0:
+          destination: shop.inventory.state.v1
       kafka:
         streams:
           binder:
@@ -75,6 +86,8 @@ spring:
                 application-id: analytics-service-stock
               fraudDetection:
                 application-id: analytics-service-fraud
+              stockState:
+                application-id: analytics-service-stock-state
             # Topics declares dans infra/topics, et le broker refuse la creation implicite
             # (auto.create.topics.enable=false). A noter pour la suite : cela n'empeche pas
             # Streams de creer ses topics INTERNES, qu'il cree par l'AdminClient et non par

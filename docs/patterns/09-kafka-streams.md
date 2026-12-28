@@ -222,7 +222,28 @@ toucher au topic source.
 | coût | aucun topic interne de plus | un changelog, et une repartition si on re-cle |
 
 Le patron canonique — un vrai événement d'état sur un topic compacté, lu par `builder.table()` —
-reste ouvert en **P9-T10**, précisément pour comparer les deux lectures côte à côte.
+a été ajouté en **P9-T10**, précisément pour comparer les deux lectures côte à côte.
+`inventory-service` publie désormais, dans la **même transaction** que chaque mouvement, un delta
+sur `shop.inventory.events.v1` *et* un état sur `shop.inventory.state.v1` (compacté) ;
+`analytics-service` lit le second par `builder.table()` et l'expose en `/stores/stock-state`, à
+lire en regard de `/stores/stock`.
+
+Trois choses que cette seconde lecture rend visibles, et qu'aucune n'est un détail d'API :
+
+- **une table ne connaît que les clés dont elle a vu passer un record.** Un article qui n'a pas
+  bougé depuis la création du topic y est **absent**, pas à zéro — d'où un amorçage
+  (`POST /lab/inventory/state/snapshot`) qui publie l'existant, et qui fait partie du pattern. Un
+  topic d'événements raconte ce qui s'est passé depuis qu'il existe ; un topic d'état prétend dire
+  ce qui **est**, donc sa complétude fait partie du contrat ;
+- **`KTable.filter` supprime la clé** dont le prédicat rend faux, au lieu d'ignorer le record. Une
+  garde de type écrite *contre* ce défaut l'a donc provoqué : un delta arrivé sur le topic d'état
+  retirait le SKU de la table, et le symptôme était un `Failed to flush cache of store` dont la
+  cause racine était un `NullPointerException` dans le `peek` suivant. Sur un flux
+  (`toStream().filter(...).toTable(...)`), un record écarté est simplement écarté ;
+- **rien dans la configuration ne dit qu'une entrée est une table.** Le binding d'un
+  `Consumer<KTable<…>>` est identique à celui d'un `Consumer<KStream<…>>` : c'est le **type du
+  paramètre** que le binder lit pour appeler `builder.table()`. Le remplacer par `KStream`
+  compile, démarre, et change la sémantique de toute la topologie.
 
 **Et un chiffre non borné à zéro, volontairement.** Avec 7 jours de rétention, une libération dont
 la réservation est tombée hors du log arrive seule et fait passer le net **sous zéro**. Un
@@ -408,7 +429,8 @@ une base de test qui coupe le moteur pour de bon (`OfflineStreamsTest`, qui neut
 - **Les Interactive Queries à plusieurs instances.** Une requête ne voit que les partitions
   **locales** ; un `404` mentirait sur une clé hébergée ailleurs. L'aiguillage
   (`getKeyQueryMetadata` plus un RPC) est à la charge de l'application, et n'est pas fait.
-- **Le vrai patron KTable** — un événement d'état sur un topic compacté, lu par `builder.table()`
-  — ouvert en **P9-T10**.
+- **La durée de vie d'un article.** Le topic d'état n'accepte aucune pierre tombale dans ce dépôt :
+  la table honore une suppression si elle en reçoit une, mais rien ne retire jamais un article du
+  catalogue. C'est un choix par défaut, pas une décision.
 - **L'authentification**, phase 12. `analytics-service` expose ses stores en lecture sur le
   loopback, sans contrôle d'accès.
