@@ -2491,6 +2491,7 @@ Objectif : traiter les flux, pas les messages un par un.
       `lookback` de `StateStoreController`, role reel d'`OfflineStreamsTest` (une base de test
       qui neutralise le `StreamsBuilderFactoryManager`, et non un garde-fou, corrige apres
       lecture du fichier), noms des trois `application-id` par fonction. **Aucun code modifie.**
+      Commit [`1d9c6ec`](../../../commit/1d9c6ec).
 - [ ] **P9-T10** `inventory-service` publie un véritable **événement d'état** du stock
       (`sku`, `available`, `reserved`) sur un nouveau `shop.inventory.state.v1` **compacté**, lu
       par un `builder.table()`. *(ouverte en P9-T3, second temps du choix fait ce jour-là)*
