@@ -2556,6 +2556,7 @@ Objectif : traiter les flux, pas les messages un par un.
       `StockStateTopologyTest` (remplacement, zéro ≠ absence, clé jamais vue, type étranger,
       pierre tombale), 3 sur l'amorçage, 2 de câblage (destination compactée, type `KTable` lu par
       réflexion sur `getGenericReturnType`), 1 de profil.
+      Commit [6c4b697].
 
 ---
 
