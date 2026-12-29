@@ -76,5 +76,19 @@
             <groupId>io.micrometer</groupId>
             <artifactId>micrometer-core</artifactId>
         </dependency>
+
+        <!--
+          Broker embarque, en portee test uniquement (P10-T2).
+
+          WHY ici et pas seulement dans les services : les serdes du contrat vivent dans ce module,
+          et jusqu'ici ils n'etaient eprouves qu'EN MEMOIRE (serialiser puis deserialiser dans le
+          meme processus). Le format de transport Confluent, les en-tetes et le choix de partition
+          ne traversaient donc aucun broker avant d'arriver dans un service.
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-kafka-test</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 </project>

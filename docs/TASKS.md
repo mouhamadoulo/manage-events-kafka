@@ -2620,7 +2620,60 @@ Objectif : tester de l'asynchrone sans `Thread.sleep`.
       épinglé **à la main** (`containsExactly`) et non dérivé d'`ordinal()`, sans quoi le test
       tirerait sa référence de ce qu'il contrôle.
       Commit [57caf71].
-- [ ] **P10-T2** `@EmbeddedKafka` pour les tests producer/consumer rapides.
+- [x] **P10-T2** `@EmbeddedKafka` pour les tests producer/consumer rapides. *(2026-12-29)*
+
+      **Ce qui existait déjà** : quatre classes à broker embarqué — `RetryChainTest`,
+      `DltReplayTest`, `KafkaTransactionTest`, `OutboxPublisherIT` — toutes en `@SpringBootTest`,
+      donc chacune avec son contexte d'application complet. Elles couvrent la chaîne de retry, le
+      rejeu DLT, les transactions et l'outbox.
+
+      **Ce qui manquait : le chemin producteur → broker → consumer lui-même.** Les serdes du
+      contrat n'étaient éprouvés qu'**en mémoire** — sérialiser puis désérialiser dans le même
+      processus (`EventJsonSchemaSerdeTest`, `EventTypeRoutingDeserializerTest`). Trois propriétés
+      n'existent pourtant qu'au passage d'un broker, et n'étaient vérifiées qu'à la main sur le
+      broker du poste : le **choix de la partition** à partir de la clé, la **survie des en-têtes**,
+      et le fait qu'un **second groupe** relise ce qu'un premier a déjà lu.
+
+      `common-kafka` gagne donc `spring-boot-starter-kafka-test` (portée test) et
+      `EmbeddedRoundTripTest`, **7 tests** :
+
+      | Test | Ce qu'il établit |
+      |---|---|
+      | aller-retour | l'événement ressort `isEqualTo` l'original, enveloppe comprise |
+      | en-têtes | `eventId`, `eventType`, `correlationId` survivent au broker |
+      | clé → partition | les 5 envois d'une même clé tombent sur `murmur2(clé) % 3` |
+      | deux clés | deux clés différentes tombent sur des partitions différentes |
+      | deux types | `PaymentAuthorized` et `PaymentDeclined` sur le même topic, chacun dans sa classe |
+      | sans en-tête | repli sur `envelope.eventType`, en-tête réellement absent cette fois |
+      | second groupe | les offsets sont par groupe — d'où la clé composite de `processed_event` |
+
+      **`@EmbeddedKafka` SANS `@SpringBootTest`, et c'est là qu'est le « rapide ».** L'annotation est
+      traitée par `EmbeddedKafkaCondition`, qui est une `ExecutionCondition` **et** un
+      `ParameterResolver` JUnit 5 (vérifié par `javap`) : sur une classe de test ordinaire, elle
+      démarre le broker et l'injecte en paramètre, sans aucun contexte d'application. Mesure sur le
+      même build :
+
+      ```
+      DltReplayTest          17,97 s  18 tests  (@SpringBootTest)   ~1,00 s / test
+      RetryChainTest          9,09 s   5 tests  (@SpringBootTest)   ~1,82 s / test
+      KafkaTransactionTest    7,04 s   3 tests  (@SpringBootTest)   ~2,35 s / test
+      EmbeddedRoundTripTest   4,64 s   7 tests  (sans contexte)     ~0,66 s / test
+      ```
+
+      À lire avec sa limite : le coût fixe est le **broker**, pas le contexte, et une classe qui
+      amortit sur 18 tests s'en sort mieux qu'une qui en porte 3. Le contexte Spring ne se paie
+      qu'une fois par jeu de propriétés distinct — mais chaque jeu distinct crée un contexte **et
+      un broker** de plus.
+
+      **Le défaut payé en écrivant ce test** : `@EmbeddedKafka` posé sur la classe démarre **un
+      seul** broker pour toute la classe, et **rien n'efface les topics entre deux tests**. Une
+      méthode d'assistance qui lisait « LE record » du topic lisait en fait ceux de ses
+      prédécesseurs — `Expected size: 1 but was: 4`. Remède retenu : filtrer par **clé** dans la
+      sonde, chaque test ayant la sienne. Un topic par test serait l'autre réponse, plus propre mais
+      plus lente. C'est exactement le prix du broker partagé, c'est-à-dire de sa rapidité.
+
+      *Vérif* : `./mvnw test -fae` → BUILD SUCCESS, 9 modules, **574 tests** en 77,6 s de surefire.
+      `EmbeddedRoundTripTest` : `Tests run: 7, Failures: 0, Errors: 0`.
 - [ ] **P10-T3** Testcontainers 2.0.5 : broker + Schema Registry + Postgres, profil `integration`.
       *Vérif* : `./mvnw verify -Pintegration`.
 - [ ] **P10-T4** Awaitility partout, zéro `Thread.sleep` dans les tests.
