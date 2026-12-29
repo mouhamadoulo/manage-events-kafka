@@ -2674,6 +2674,7 @@ Objectif : tester de l'asynchrone sans `Thread.sleep`.
 
       *Vérif* : `./mvnw test -fae` → BUILD SUCCESS, 9 modules, **574 tests** en 77,6 s de surefire.
       `EmbeddedRoundTripTest` : `Tests run: 7, Failures: 0, Errors: 0`.
+      Commit [a88ee49].
 - [ ] **P10-T3** Testcontainers 2.0.5 : broker + Schema Registry + Postgres, profil `integration`.
       *Vérif* : `./mvnw verify -Pintegration`.
 - [ ] **P10-T4** Awaitility partout, zéro `Thread.sleep` dans les tests.
