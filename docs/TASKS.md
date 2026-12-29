@@ -32,10 +32,10 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 8 | Event sourcing & CQRS | 10 | 10 | **terminée** |
 | 9 | Kafka Streams | 10 | 10 | **terminée** |
 | 10 | Stratégie de test | 7 | 7 | **terminée** |
-| 11 | Observabilité & exploitation | 8 | 0 | à faire |
+| 11 | Observabilité & exploitation | 8 | 1 | **en cours** |
 | 12 | Prod-readiness & sécurité | 9 | 0 | à faire |
 | 13 | Synthèse & restitution | 5 | 0 | à faire |
-| | **Total** | **108** | **86** | |
+| | **Total** | **108** | **87** | |
 
 ---
 
@@ -2935,7 +2935,70 @@ dépôt passe de 574 à **576 tests unitaires** et de 0 à **177 tests d'intégr
 
 Objectif : savoir ce qui se passe quand ça ne marche pas.
 
-- [ ] **P11-T1** Actuator + métriques Micrometer Kafka exposées en Prometheus.
+- [x] **P11-T1** Actuator + métriques Micrometer Kafka exposées en Prometheus. *(2026-12-29)*
+
+      **Ce qui existait, et ce que personne n'avait vérifié.** Les six services exposaient déjà
+      `health,info,metrics` depuis la phase 0. Ce qui manquait n'était pas l'actuator mais le
+      **point de collecte** : pas de `micrometer-registry-prometheus`, donc pas de
+      `/actuator/prometheus`. Déclaré dans `common-kafka`, dont les six services sont les seuls
+      consommateurs — six déclarations identiques dans six poms divergeraient, comme ont divergé les
+      deux scripts de création de topics.
+
+      **Le vrai contenu de la tâche était ailleurs : la moitié de l'instrumentation manquait, et le
+      tableau de bord n'était pas vide pour autant.** Mesure sur `order-service`, après cinq
+      publications **réelles** :
+
+      ```
+      spring_kafka_template_seconds_count{name="outboxKafkaTemplate"}   5
+      familles kafka_consumer_*                                       103
+      familles kafka_producer_*                                         0
+      ```
+
+      `KafkaMetricsAutoConfiguration` expose un `DefaultKafkaProducerFactoryCustomizer`, et
+      `KafkaAutoConfiguration` ne l'applique qu'à **sa propre** fabrique. Or ce dépôt en construit
+      deux à la main — celle de l'outbox (horloges courtes, P5-T3) et celle de la DLT brute
+      (sérialiseurs différents, P4-T6). Le chemin d'écriture par lequel passe **chaque événement
+      métier** n'avait donc ni taux d'erreur, ni latence de requête, ni octets envoyés. Ce qui rend
+      la lacune difficile à voir n'est pas son silence mais sa **compagnie** : les timers de
+      `KafkaTemplate` et les 103 familles côté consumer, eux, étaient bien là.
+
+      Après correction, même service, même scénario : **83 familles `kafka_producer_*`**, étiquetées
+      `client_id="order-service-outbox-1"`.
+
+      | Service mesuré | Avant | Après |
+      |---|---|---|
+      | `order-service` | 185 familles, 0 producteur | **270 familles**, 83 producteur |
+      | `analytics-service` | pas de point de collecte | **426 familles**, dont **126 `kafka_stream_*`** |
+
+      **Deux pièges de méthode, tous deux payés en mesurant** (CLAUDE.md §5) :
+
+      - **un producteur n'existe pas avant son premier envoi.** La première mesure a donné zéro
+        famille `kafka_producer_*` sur un service fraîchement démarré — ce qui était vrai, et ne
+        disait rien du câblage. `producerAdded` n'est appelé qu'à la **création** du producteur, que
+        la fabrique fait paresseusement. Il a fallu publier pour que la question ait un sens.
+      - **un registre Prometheus accepte des clés de tags incohérentes.** L'hypothèse inverse était
+        le prétexte tout trouvé pour ne pas étiqueter les fabriques instrumentées à la main.
+        Mesurée avant d'y croire : le registre accepte, et la collecte rend les deux séries. La
+        conséquence est l'inverse d'un soulagement — rien n'empêche d'étiqueter la **moitié** des
+        producteurs, et un `sum by (factory)` rangera les autres dans une étiquette vide sans jamais
+        lever. La cohérence des étiquettes est une discipline, pas une garantie : d'où aucun tag
+        ajouté, et un `client.id` explicite, qui est un réglage **Kafka**.
+
+      **`ObservabilityWiringTest`**, 4 tests, tous dérivés des fichiers et non d'une liste : chaque
+      service expose `prometheus`, chaque service étiquette ses métriques avec son nom, **toute
+      classe `@Configuration` qui construit une fabrique l'instrumente** — la restriction aux
+      `@Configuration` étant un fait du code et non une exception déclarée, les contrôleurs de
+      laboratoire construisant des fabriques **par requête**, dont l'instrumentation ferait exploser
+      la cardinalité. Plancher de 6 services, sans quoi un chemin faux rendrait la boucle vide.
+
+      *Vérif par sabotage* : `instrument(...)` retiré d'`OutboxConfiguration` **et** `prometheus`
+      retiré du `shipping-service` → **2 échecs sur 4**, chacun nommant sa cible
+      (`OutboxConfiguration.java`, `shipping-service -> health,info,metrics`). Restaurés → vert.
+
+      *Vérif* : `/actuator/prometheus` répond **200** sur `order-service` et `analytics-service`
+      (384 Ko de texte d'exposition pour le premier). `./mvnw verify -Pintegration -fae` →
+      **BUILD SUCCESS**, 10 modules, 3 min 53, **580 tests unitaires** et **177 d'intégration**,
+      0 échec.
 - [ ] **P11-T2** Prometheus + Grafana dans le compose, dashboard lag / débit / erreurs.
 - [ ] **P11-T3** Alerte sur consumer lag au-delà d'un seuil.
 - [ ] **P11-T4** Tracing distribué OpenTelemetry : un trace unique couvrant toute la saga.

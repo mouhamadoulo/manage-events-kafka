@@ -134,7 +134,20 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info,metrics
+        # prometheus : le point de collecte, au format texte d'exposition. Il n'est PAS actif du
+        # seul fait d'etre liste ici — il n'existe que si un PrometheusMeterRegistry est sur le
+        # classpath (micrometer-registry-prometheus, declare par common-kafka). Lister un endpoint
+        # absent ne provoque aucune erreur : 404 a la premiere collecte, des mois plus tard.
+        include: health,info,metrics,prometheus
   endpoint:
     health:
       show-details: always
+  metrics:
+    tags:
+      # WHY un tag par service : les six services exposent les MEMES noms de metriques
+      # (kafka_consumer_fetch_manager_records_lag, etc.). Sans etiquette d'origine, une somme
+      # Prometheus melange les six, et un lag qui explose chez un seul devient invisible dans la
+      # moyenne. Verifie dans les metadonnees de spring-boot-micrometer-metrics 4.2.0 : la cle
+      # management.metrics.tags existe toujours sous Boot 4, donc un MeterRegistryCustomizer qui
+      # poserait le meme tag serait une declaration parallele de plus.
+      application: ${spring.application.name}

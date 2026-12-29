@@ -72,6 +72,22 @@
           spring-boot-starter-kafka n'apporte que micrometer-OBSERVATION (verifie par
           dependency:tree) ; Gauge et MeterRegistry vivent dans micrometer-core.
         -->
+        <!--
+          Le registre Prometheus, en portee compile et dans CE module parce que les six services
+          sont ses seuls consommateurs et qu'ils doivent tous etre collectables de la meme facon
+          (P11-T1). Six declarations identiques dans six poms divergeraient : c'est exactement ce
+          qui est arrive aux deux scripts de creation de topics, dont l'un a manque un topic
+          pendant quatre taches.
+
+          Le point /actuator/prometheus N'EST PAS auto-configure par spring-boot-starter-actuator :
+          PrometheusMetricsExportAutoConfiguration vit dans spring-boot-micrometer-metrics (verifie
+          par jar tf), que le starter tire bien, mais elle est @ConditionalOnClass du registre. Sans
+          cette dependance, l'endpoint liste dans application.yml rend simplement 404.
+        -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-registry-prometheus</artifactId>
+        </dependency>
         <dependency>
             <groupId>io.micrometer</groupId>
             <artifactId>micrometer-core</artifactId>

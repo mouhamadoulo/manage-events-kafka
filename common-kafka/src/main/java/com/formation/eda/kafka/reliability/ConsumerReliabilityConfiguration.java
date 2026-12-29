@@ -12,6 +12,8 @@ import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.kafka.core.ConsumerFactory;
+import com.formation.eda.kafka.observability.ProducerFactoryMetrics;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.kafka.core.DefaultKafkaProducerFactory;
 import org.springframework.kafka.core.KafkaOperations;
 import org.springframework.kafka.core.KafkaTemplate;
@@ -263,13 +265,20 @@ public class ConsumerReliabilityConfiguration {
      * reglages de fiabilite), en remplacant les seuls serialiseurs.
      */
     @Bean
-    KafkaTemplate<String, byte[]> byteArrayDltTemplate(ProducerFactory<?, ?> producerFactory) {
+    KafkaTemplate<String, byte[]> byteArrayDltTemplate(ProducerFactory<?, ?> producerFactory,
+            ObjectProvider<io.micrometer.core.instrument.MeterRegistry> meterRegistries,
+            @Value("${spring.application.name:eda}") String applicationName) {
         Map<String, Object> configs = new HashMap<>(producerFactory.getConfigurationProperties());
         configs.put(org.apache.kafka.clients.producer.ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG,
                 StringSerializer.class);
         configs.put(org.apache.kafka.clients.producer.ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG,
                 ByteArraySerializer.class);
+        ProducerFactoryMetrics.nameClient(configs, applicationName + "-dlt-bytes");
         this.byteArrayProducerFactory = new DefaultKafkaProducerFactory<>(configs);
+        // Meme raison que pour l'outbox : fabrique construite a la main, donc hors de portee du
+        // customizer de Boot. Celle-ci ne publie que sur echec de DESERIALISATION, donc ses
+        // metriques restent a zero en fonctionnement normal — et c'est la l'information utile.
+        ProducerFactoryMetrics.instrument(this.byteArrayProducerFactory, meterRegistries);
 
         // WHY ce template doit suivre eventDltTemplate, ajoute en P7-T1 : le recoverer recoit une
         // MAP des deux, et spring-kafka exige qu'ils s'accordent — sinon le contexte ne demarre
