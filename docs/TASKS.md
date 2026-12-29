@@ -2675,7 +2675,52 @@ Objectif : tester de l'asynchrone sans `Thread.sleep`.
       *Vérif* : `./mvnw test -fae` → BUILD SUCCESS, 9 modules, **574 tests** en 77,6 s de surefire.
       `EmbeddedRoundTripTest` : `Tests run: 7, Failures: 0, Errors: 0`.
       Commit [a88ee49].
-- [ ] **P10-T3** Testcontainers 2.0.5 : broker + Schema Registry + Postgres, profil `integration`.
+- [x] **P10-T3** Testcontainers 2.0.5 : broker + Schema Registry + Postgres, profil `integration`. *(2026-12-29)*
+
+      **Ce qui existait déjà, et ce qui manquait.** Dix-sept classes `*IT` utilisaient déjà
+      Testcontainers — mais **uniquement pour Postgres**. Le broker y était toujours
+      `@EmbeddedKafka`, et le Schema Registry toujours `mock://`. Donc, après neuf phases, aucun
+      test du dépôt n'avait jamais parlé à un **vrai** Schema Registry ni à l'image
+      `apache/kafka:4.4.0`. Un registre simulé est une autre implémentation : il ne parle pas HTTP,
+      ne rend pas les codes d'erreur que le service recevra, et n'applique pas la compatibilité de
+      la même façon.
+
+      **Le socle** : `IntegrationStack`, trois conteneurs démarrés une fois pour toute la JVM de
+      test (*singleton container pattern*, et non `@Testcontainers`, qui les arrêterait à chaque
+      classe) — `apache/kafka:4.4.0`, `confluentinc/cp-schema-registry:8.4.1`, `postgres:18-alpine`,
+      les images du compose, reliés par un `Network` partagé.
+
+      **`RealRegistryContractIT`**, 5 tests : le registre réel accepte les schémas **écrits à la
+      main** sous les sujets de `subjects.properties` et leur donne un id ; l'identifiant inscrit
+      dans le message — les quatre octets après le `0x00` — est bien **celui du registre** ; aller-
+      retour complet par le sérialiseur et le désérialiseur de production ; la compatibilité
+      **BACKWARD** est réellement appliquée, en HTTP ; un type non enregistré échoue à la
+      **publication**, pas à la lecture.
+
+      **`SharedMigrationsIT`**, 5 tests : les migrations partagées, qui vivent dans le jar de
+      `common-kafka` et sont appliquées par **cinq** services, testées depuis le module qui les
+      écrit — jusqu'ici une régression s'y serait découverte ailleurs, dans un service qui ne
+      l'avait pas causée. Clé primaire composite de `processed_event`, `source_topic` hors de la
+      clé, une seule unicité arbitre sur `outbox`, et la version du serveur.
+
+      **Quatre défauts payés en écrivant cette tâche**, tous consignés en CLAUDE.md §5 :
+
+      | Symptôme | Cause |
+      |---|---|
+      | `Invalid schema type JSON` à la **relecture** seulement | les constructeurs courts de `CachedSchemaRegistryClient` n'enregistrent que le provider **Avro** |
+      | `testCompatibility` rend **true** sur un champ obligatoire ajouté | le cas d'école d'une rupture BACKWARD n'en est pas une ici ; un changement de **type** l'est |
+      | `Unsupported Database: PostgreSQL 18.7` | `flyway-core` ne connaît aucune base depuis Flyway 10 → `flyway-database-postgresql` |
+      | le registre ne joint pas le broker | `getBootstrapServers()` rend une adresse de l'**hôte** → `withListener("kafka:19092")` + alias réseau |
+
+      Le deuxième est le plus instructif : le test « le registre refuse un schéma cassant » serait
+      **passé au vert en n'exerçant rien**, puisque le registre accepte le champ obligatoire. Et
+      une mutation de schéma par `String.replace` dont l'ancre ne correspond pas rend le schéma v1
+      inchangé, que le registre accepte comme un doublon — d'où un `isNotEqualTo` sur le texte
+      d'origine **avant** d'enregistrer.
+
+      *Vérif* : `./mvnw verify -Pintegration -fae` → **BUILD SUCCESS**, 9 modules, 3 min 07.
+      **171 tests d'intégration** en 19 classes (dont les 10 nouvelles), 574 tests unitaires,
+      0 échec.
       *Vérif* : `./mvnw verify -Pintegration`.
 - [ ] **P10-T4** Awaitility partout, zéro `Thread.sleep` dans les tests.
       *Vérif* : `Select-String -Pattern "Thread.sleep" -Path **/src/test/**` → aucun résultat.

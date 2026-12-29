@@ -90,5 +90,51 @@
             <artifactId>spring-boot-starter-kafka-test</artifactId>
             <scope>test</scope>
         </dependency>
+
+        <!--
+          Conteneurs reels, en portee test (P10-T3). Trois modules, car il n'existe AUCUN module
+          Testcontainers pour le Schema Registry : il se monte en GenericContainer.
+
+          Noms d'artefacts de Testcontainers 2.x : testcontainers-kafka, et non kafka (CLAUDE.md §5).
+        -->
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers-kafka</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers-postgresql</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers-junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <!--
+          Le driver, que ce module n'avait pas : il ne parle pas a une base en production, il
+          declare seulement les tables partagees (db/migration/shared) que CINQ services
+          appliquent. Sans lui, Flyway sort sur « No suitable driver found » alors que le
+          conteneur, lui, tourne.
+        -->
+        <dependency>
+            <groupId>org.postgresql</groupId>
+            <artifactId>postgresql</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <!--
+          flyway-core ne connait AUCUNE base : depuis Flyway 10, chaque moteur vit dans son propre
+          module. Sans celui-ci, migrate() sort sur « Unsupported Database: PostgreSQL 18.7 »,
+          le conteneur etant pourtant debout et le driver present. C'est le meme decoupage que
+          celui qui fait que flyway-core seul n'applique aucune migration (CLAUDE.md §5).
+        -->
+        <dependency>
+            <groupId>org.flywaydb</groupId>
+            <artifactId>flyway-database-postgresql</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 </project>
