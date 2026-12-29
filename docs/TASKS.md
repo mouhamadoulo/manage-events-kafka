@@ -2824,6 +2824,7 @@ Objectif : tester de l'asynchrone sans `Thread.sleep`.
       *Vérif* : `./mvnw verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules, 3 min 56.
       `SagaEndToEndIT` : 2 tests, 33,8 s (quatre JVM démarrées comprises). Total **576 tests
       unitaires** et **173 tests d'intégration**, 0 échec.
+      Commit [c7d06f1].
 - [ ] **P10-T6** Tests de compatibilité de schéma dans la CI (rejet d'un changement cassant).
 - [ ] **P10-T7** `docs/patterns/10-tester-asynchrone.md`.
 
