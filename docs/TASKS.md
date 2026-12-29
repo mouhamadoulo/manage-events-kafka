@@ -2920,6 +2920,7 @@ Objectif : tester de l'asynchrone sans `Thread.sleep`.
       lisant le classpath → 4 tests verts sur le défaut exact qu'il visait.
       `./mvnw verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules, 3 min 45, 576 tests
       unitaires et 177 d'intégration.
+      Commit [1f86b6a].
 
 ---
 
