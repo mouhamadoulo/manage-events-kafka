@@ -2564,7 +2564,61 @@ Objectif : traiter les flux, pas les messages un par un.
 
 Objectif : tester de l'asynchrone sans `Thread.sleep`.
 
-- [ ] **P10-T1** Tests unitaires de domaine sans Kafka (agrégat, décisions de saga).
+- [x] **P10-T1** Tests unitaires de domaine sans Kafka (agrégat, décisions de saga). *(2026-12-29)*
+
+      **Ce que couvrait déjà le dépôt**, et qu'il était inutile de refaire : `OrderTest` (11 tests)
+      replie l'agrégat sur son histoire — trou de séquence, histoire ne commençant pas par
+      `OrderPlaced`, événement après un état terminal, type inconnu ; `AdvanceOrderServiceTest`
+      (22 tests) exerce les transitions de la saga ; `AuthorizationPolicyTest` la règle
+      d'autorisation. Les décisions de saga **de haut niveau** étaient donc testées.
+
+      **Ce qui ne l'était pas : les primitives dont ces décisions dépendent.** Six types de domaine
+      portaient des invariants sans aucun test, et chacun est une frontière après laquelle plus rien
+      ne vérifie :
+
+      | Classe | Tests | Ce qui n'était pas gardé |
+      |---|---|---|
+      | `OrderStatus` | 6 | `rank()` rend `ordinal()` : l'ordre de déclaration **est** le chemin nominal |
+      | `OrderEventRecord` | 8 | les 6 gardes de la ligne d'event store, dont `sequence >= 1` |
+      | `PaymentDecision` | 5 | les deux états exclusifs : refus sans motif, autorisation **avec** motif |
+      | `Reservation` | 6 | `isReserved` / `isCancelled` ne doivent confondre aucun des 4 statuts |
+      | `OrderLineSnapshot` | 4 | quantité `> 0`, SKU non blanc — la liste attendue de la projection |
+      | `Shipment` | 7 | la dérivation déterministe : rejouer redonne la **même** expédition |
+
+      **Le défaut trouvé, et prouvé par un test qui échoue d'abord.** `Shipment.trackingNumberFor`
+      appelait `toUpperCase()` **sans locale**. Sous locale turque, mesuré :
+      `trackingNumberFor("order-id-42")` rend `TRK-İD-42` (I point, U+0130) au lieu de `TRK-ID-42`
+      — donc deux instances du service tournant avec des locales différentes dérivent deux numéros
+      de suivi **différents pour la même commande**, alors que la dérivation existe précisément pour
+      être stable. Latent tant que les identifiants sont hexadécimaux (aucun `i`) : il attend le
+      premier qui en porte un. Corrigé en `toUpperCase(Locale.ROOT)`.
+
+      Le `grep` du site recopié a trouvé le second, plus grave : `LabTransactionController` dérivait
+      son **préfixe transactionnel** par `ending.name().toLowerCase()`, et `COMMIT` porte un `I` —
+      en turc le préfixe devient `lab-commıt-`, soit un autre `transactional.id`. Or celui-ci doit
+      être **stable d'un redémarrage à l'autre**, sinon la transaction laissée ouverte par
+      l'incarnation précédente n'est close qu'au bout de `transactional.id.expiration.ms`, **7 jours**
+      par défaut. Une locale ne doit pas pouvoir décider de cela. Corrigé de même.
+
+      *Vérif* : `./mvnw test -fae` → BUILD SUCCESS, 9 modules, **36 tests de domaine ajoutés**
+      (6 + 8 + 5 + 6 + 4 + 7), tous hors Kafka, hors Spring et hors base — aucun contexte monté,
+      aucun conteneur.
+
+      ```
+      OrderStatusTest        Tests run: 6, Failures: 0, Errors: 0
+      OrderEventRecordTest   Tests run: 8, Failures: 0, Errors: 0
+      PaymentDecisionTest    Tests run: 5, Failures: 0, Errors: 0
+      ReservationTest        Tests run: 6, Failures: 0, Errors: 0
+      OrderLineSnapshotTest  Tests run: 4, Failures: 0, Errors: 0
+      ShipmentTest           Tests run: 7, Failures: 0, Errors: 0
+      ```
+
+      **Un piège de méthode évité en chemin** : la première version du test « deux états de même
+      rang » asserait `status.rank()).isEqualTo(status.rank())` — une tautologie, verte quoi qu'il
+      arrive, exactement le défaut de la constante `LISTENED_STAGES` de la phase 7. Réécrite en
+      « les rangs du chemin nominal n'ont aucun doublon ». De même, l'ordre des constantes est
+      épinglé **à la main** (`containsExactly`) et non dérivé d'`ordinal()`, sans quoi le test
+      tirerait sa référence de ce qu'il contrôle.
 - [ ] **P10-T2** `@EmbeddedKafka` pour les tests producer/consumer rapides.
 - [ ] **P10-T3** Testcontainers 2.0.5 : broker + Schema Registry + Postgres, profil `integration`.
       *Vérif* : `./mvnw verify -Pintegration`.

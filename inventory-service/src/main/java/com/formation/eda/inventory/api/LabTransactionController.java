@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -117,7 +118,13 @@ public class LabTransactionController {
             throw new IllegalArgumentException("transactionTimeoutMs doit etre entre 1000 et 900000");
         }
 
-        String prefix = transactionIdPrefix + "lab-" + ending.name().toLowerCase() + "-";
+        // WHY Locale.ROOT : « COMMIT » porte un I, et toLowerCase() nu suit la locale par defaut
+        // de la JVM — en turc il rend « commıt » (i sans point). Le prefixe transactionnel doit
+        // etre STABLE d'un redemarrage a l'autre, sinon la transaction laissee ouverte par
+        // l'incarnation precedente n'est clôturee qu'au bout de transactional.id.expiration.ms,
+        // soit 7 jours par defaut (CLAUDE.md §5). Une locale ne doit pas pouvoir decider de cela.
+        String prefix = transactionIdPrefix + "lab-"
+                + ending.name().toLowerCase(Locale.ROOT) + "-";
         DefaultKafkaProducerFactory<String, String> factory = producerFactory(prefix, transactionTimeoutMs);
         Producer<String, String> producer = factory.createProducer();
 
