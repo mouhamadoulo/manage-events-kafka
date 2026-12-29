@@ -2721,6 +2721,7 @@ Objectif : tester de l'asynchrone sans `Thread.sleep`.
       *Vérif* : `./mvnw verify -Pintegration -fae` → **BUILD SUCCESS**, 9 modules, 3 min 07.
       **171 tests d'intégration** en 19 classes (dont les 10 nouvelles), 574 tests unitaires,
       0 échec.
+      Commit [5783cbf].
       *Vérif* : `./mvnw verify -Pintegration`.
 - [ ] **P10-T4** Awaitility partout, zéro `Thread.sleep` dans les tests.
       *Vérif* : `Select-String -Pattern "Thread.sleep" -Path **/src/test/**` → aucun résultat.
