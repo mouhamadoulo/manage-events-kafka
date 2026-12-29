@@ -32,10 +32,10 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 8 | Event sourcing & CQRS | 10 | 10 | **terminée** |
 | 9 | Kafka Streams | 10 | 10 | **terminée** |
 | 10 | Stratégie de test | 7 | 7 | **terminée** |
-| 11 | Observabilité & exploitation | 8 | 1 | **en cours** |
+| 11 | Observabilité & exploitation | 8 | 2 | **en cours** |
 | 12 | Prod-readiness & sécurité | 9 | 0 | à faire |
 | 13 | Synthèse & restitution | 5 | 0 | à faire |
-| | **Total** | **108** | **87** | |
+| | **Total** | **108** | **88** | |
 
 ---
 
@@ -3000,7 +3000,59 @@ Objectif : savoir ce qui se passe quand ça ne marche pas.
       **BUILD SUCCESS**, 10 modules, 3 min 53, **580 tests unitaires** et **177 d'intégration**,
       0 échec.
       Commit [9e6d60e].
-- [ ] **P11-T2** Prometheus + Grafana dans le compose, dashboard lag / débit / erreurs.
+- [x] **P11-T2** Prometheus + Grafana dans le compose, dashboard lag / débit / erreurs. *(2026-12-29)*
+      `prom/prometheus:v3.17.0` et `grafana/grafana:13.4.1` (versions relevées sur Docker Hub ce
+      jour), ports liés à `127.0.0.1` comme le reste de l'infra. Source de données et dashboard
+      **provisionnés par fichier** : un `down -v` les restitue sans un clic.
+
+      *La question centrale* : les six services tournent sur l'**hôte**, liés à `127.0.0.1` (§1),
+      et Prometheus dans un conteneur. On attend donc un échec de collecte. Mesure faite avant
+      d'écrire le fichier : `docker run --add-host=host.docker.internal:host-gateway alpine/curl`
+      rend **200** sur `http://host.docker.internal:8091/actuator/health`. La passerelle de Docker
+      Desktop relaie depuis l'hôte, donc la connexion arrive par le loopback. **Le bind loopback
+      n'isole pas des conteneurs sur Docker Desktop** — et cela ne se transpose pas à un hôte
+      Linux, où la même collecte échouerait.
+
+      *Le dashboard* : 7 panneaux, 9 requêtes, toutes bâties sur des métriques **relevées** sur
+      `/actuator/prometheus` et non devinées — `up`, lag, débit consommé, débit produit, erreurs
+      producteur, échecs de listener (`result="failure"`), et les trois jauges d'outbox. Le
+      premier panneau est `up` : un service **arrêté** ne produit pas un lag énorme, ses séries
+      **disparaissent**, et sans `up` l'absence de données se lit comme une absence de problème.
+
+      *Trois défauts payés, tous silencieux.* (1) Chaque série de lag existe **en double**, une
+      fois avec le nom du topic tel quel et une fois **points remplacés par des underscores** : 54
+      lignes pour 27 séries réelles, 18 couples `(service, topic)` pour 9 topics. Micrometer porte
+      déjà les deux (`/actuator/metrics` liste 18 valeurs de tag `topic`), donc ce n'est pas le
+      rendu Prometheus. Conséquence : `sum by (topic)` **compte double**, `max by (topic)` non.
+      (2) Écrire ce filtre `topic=~".+\\..+"` donne un **400** `unknown escape sequence U+002E` :
+      PromQL suit les règles d'échappement de Go, où `\.` dans une chaîne est invalide. D'où la
+      classe `[.]`. Et un panneau **provisionné** affiche son erreur dans le navigateur, nulle part
+      ailleurs. (3) `allowUiUpdates: true` fait que Grafana **cesse de relire le fichier** :
+      `provisioned` passe à `false`, la première version importée au démarrage reste servie, et les
+      deux corrections suivantes du JSON n'ont **jamais** été servies — sans un log. On croit
+      éditer un dashboard alors qu'on édite un fichier que plus personne ne lit.
+
+      *Garde-fous* : 3 tests ajoutés à `ObservabilityWiringTest` (7 au total), tous dérivés des
+      fichiers. `everyServiceIsScrapedByPrometheus` dérive la liste des services **et leurs ports**
+      des `application.yml` et vérifie les deux sens — chaque service exposé est collecté *et*
+      étiqueté, aucune cible ne désigne un module inexistant. WHY : `prometheus.yml` est une
+      **seconde déclaration** de la liste des services, exactement comme les deux scripts de
+      création de topics qui avaient divergé pendant quatre tâches.
+
+      *Vérif par sabotage* : cible de `shipping-service` remplacée par une cible fantôme,
+      `allowUiUpdates` repassé à `true`, uid de source de données du dashboard changé en `prom` →
+      **3 échecs sur 7**, chacun nommant sa cible. Puis cible fantôme **seule**, les six vraies
+      intactes → **1 échec sur 7**, `Expecting empty but was: ["ghost-service"]` — les deux
+      branches du test sont donc éprouvées séparément, et non supposées.
+
+      *Vérif* : les 9 requêtes du dashboard passent **par le proxy Grafana → Prometheus → services**
+      et rendent toutes `success` ; le panneau de lag rend **9** séries après filtre contre 18
+      avant. 6 cibles déclarées, `order-service` **up**, les cinq autres `down` (non démarrés).
+      Grafana 13.4.1 `database: ok`, source de données `prometheus` provisionnée, dashboard
+      `eda-saga` servi avec `provisioned: true`. `./mvnw verify -Pintegration -fae` →
+      **BUILD SUCCESS**, 10 modules, 4 min 10, **583 tests unitaires** et **177 d'intégration**,
+      0 échec (âge des rapports relevé pour ne pas lire ceux d'un run précédent).
+      Commit [a renseigner].
 - [ ] **P11-T3** Alerte sur consumer lag au-delà d'un seuil.
 - [ ] **P11-T4** Tracing distribué OpenTelemetry : un trace unique couvrant toute la saga.
       *Vérif* : trace complète visible dans Jaeger/Tempo.

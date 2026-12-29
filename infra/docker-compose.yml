@@ -5,6 +5,13 @@
 # ni le Schema Registry, ni l'UI n'exigent d'authentification ici (PLAINTEXT partout) :
 # sans le bind loopback, n'importe quelle machine du reseau local pourrait lire et ecrire
 # dans les topics. Les identifiants Postgres triviaux ne valent que pour ce poste.
+# Grafana ajoute un admin/admin, de la meme eau : port loopback, poste de developpement.
+#
+# A savoir, mesure en P11-T2 : le bind sur 127.0.0.1 ne protege PAS d'un conteneur. La
+# passerelle de Docker Desktop relaie depuis l'hote, donc host.docker.internal atteint un
+# service lie au loopback (verifie : 200 sur /actuator/health depuis un conteneur). C'est ce
+# qui rend la collecte ci-dessous possible sans elargir un seul bind, et c'est aussi la limite
+# de la protection : elle vaut contre le reseau local, pas contre ce qui tourne dans Docker.
 # SASL/SCRAM + TLS + ACLs sont traites en phase 12 (P12-T4, P12-T5).
 #
 #   docker compose -f infra/docker-compose.yml up -d
@@ -134,6 +141,70 @@ services:
       retries: 10
       start_period: 10s
 
+  # --- Observabilite (P11-T2) ---------------------------------------------------
+  # Ces deux services ne collectent PAS les conteneurs ci-dessus : ils collectent les six
+  # services Spring lances sur l'HOTE. D'ou extra_hosts, et la raison detaillee dans
+  # infra/prometheus/prometheus.yml — un service lie a 127.0.0.1 reste joignable par
+  # host.docker.internal sur Docker Desktop, ce qui a ete mesure et non suppose.
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    container_name: prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    extra_hosts:
+      # Sur Docker Desktop le nom existe deja ; sur un hote Linux il faut le declarer. Le poser
+      # des deux cotes ne coute rien et evite un fichier de collecte qui ne marche qu'ici.
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      # 15 jours : de quoi relire une experience de panne de la veille sans faire grossir le
+      # volume indefiniment. Le defaut est deja 15d, mais l'ecrire rend la decision visible.
+      - --storage.tsdb.retention.time=15d
+      # Necessaire pour recharger la configuration sans redemarrer le conteneur :
+      #   Invoke-RestMethod -Method Post http://127.0.0.1:9090/-/reload
+      - --web.enable-lifecycle
+    healthcheck:
+      # Pas de curl dans l'image (meme piege que les conteneurs Kafka) : wget y est.
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:9090/-/healthy"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  grafana:
+    image: grafana/grafana:13.4.1
+    container_name: grafana
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      # Identifiants triviaux, au meme titre que ceux de Postgres : le port est lie au loopback
+      # et rien ici n'est authentifie (PLAINTEXT partout). Phase 12 pour le reste.
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      # Pas de telemetrie sortante depuis un poste de developpement.
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    healthcheck:
+      test: ["CMD-SHELL", "wget --spider -q http://localhost:3000/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
 volumes:
   kafka-data:
   postgres-data:
+  prometheus-data:
+  grafana-data:
