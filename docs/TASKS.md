@@ -32,10 +32,10 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 8 | Event sourcing & CQRS | 10 | 10 | **terminée** |
 | 9 | Kafka Streams | 10 | 10 | **terminée** |
 | 10 | Stratégie de test | 7 | 7 | **terminée** |
-| 11 | Observabilité & exploitation | 8 | 2 | **en cours** |
+| 11 | Observabilité & exploitation | 8 | 3 | **en cours** |
 | 12 | Prod-readiness & sécurité | 9 | 0 | à faire |
 | 13 | Synthèse & restitution | 5 | 0 | à faire |
-| | **Total** | **108** | **88** | |
+| | **Total** | **108** | **89** | |
 
 ---
 
@@ -3023,7 +3023,9 @@ Objectif : savoir ce qui se passe quand ça ne marche pas.
       fois avec le nom du topic tel quel et une fois **points remplacés par des underscores** : 54
       lignes pour 27 séries réelles, 18 couples `(service, topic)` pour 9 topics. Micrometer porte
       déjà les deux (`/actuator/metrics` liste 18 valeurs de tag `topic`), donc ce n'est pas le
-      rendu Prometheus. Conséquence : `sum by (topic)` **compte double**, `max by (topic)` non.
+      rendu Prometheus. Conséquence : un même retard produit **deux séries donc deux alertes**.
+      *(La formulation d'origine — « `sum by (topic)` compte double » — était fausse ; corrigée
+      et mesurée en P11-T3.)*
       (2) Écrire ce filtre `topic=~".+\\..+"` donne un **400** `unknown escape sequence U+002E` :
       PromQL suit les règles d'échappement de Go, où `\.` dans une chaîne est invalide. D'où la
       classe `[.]`. Et un panneau **provisionné** affiche son erreur dans le navigateur, nulle part
@@ -3053,7 +3055,64 @@ Objectif : savoir ce qui se passe quand ça ne marche pas.
       **BUILD SUCCESS**, 10 modules, 4 min 10, **583 tests unitaires** et **177 d'intégration**,
       0 échec (âge des rapports relevé pour ne pas lire ceux d'un run précédent).
       Commit [e212269].
-- [ ] **P11-T3** Alerte sur consumer lag au-delà d'un seuil.
+- [x] **P11-T3** Alerte sur consumer lag au-delà d'un seuil. *(2026-12-29)*
+      `prom/alertmanager:v0.35.1`, port loopback, **récepteur sans aucune intégration sortante**
+      (`receivers: [{name: labo}]`) : rien ne quitte le poste, l'alerte reste lisible par
+      `/api/v2/alerts`. Trois règles dans `infra/prometheus/rules/eda.yml`.
+
+      *La mesure qui a dicté la conception.* 5 000 événements publiés à **9 310 msg/s** ont été
+      consommés par `notification-service` en **moins de deux secondes** :
+      `max_over_time(kafka_consumer_fetch_manager_records_lag[10m])` vaut **0** sur les trois
+      partitions, et le lag **côté broker** vaut 0 à chaque sondage. Le retard a existé, aucun
+      instrument ne l'a vu. **Un retard plus court que l'intervalle de collecte est invisible, et
+      aucun seuil n'y change rien** : une alerte de lag détecte un consumer **bloqué**, jamais
+      une rafale. Le `for:` n'est donc pas un réglage de confort, c'est l'énoncé des pannes qu'on
+      est capable de voir.
+
+      *Les trois règles, et pourquoi la deuxième n'est pas un bonus.* `EdaConsumerLagHigh`
+      (> 100, `for: 30s`) ; `EdaServiceDown` (`up == 0`, `for: 1m`) ; `EdaOutboxStuck` (âge de la
+      plus ancienne ligne non publiée > 60 s). La jauge de lag étant **côté client**, un service
+      arrêté emporte ses séries : l'alerte de lag **s'éteint** au moment où le problème est
+      maximal, et `EdaServiceDown` est la seule à parler alors. Un `inhibit_rule` empêche de
+      garder en plus une alerte de lag périmée, **cantonné par `equal: [service]`** — sans quoi
+      un seul service à l'arrêt éteindrait le lag des cinq autres.
+
+      *Vérifié en vrai, de bout en bout* : les six services arrêtés → 6 `EdaServiceDown`
+      **firing** côté Prometheus, **6 reçues** par Alertmanager, routées vers `labo`, en **6
+      groupes** `(alertname, service)` conformes au `group_by`. Inhibition éprouvée par deux
+      alertes **synthétiques** postées en `POST /api/v2/alerts` : celle du service arrêté ressort
+      `suppressed` avec son `inhibitedBy`, celle d'un service témoin reste `active`.
+
+      *Logique des règles* : 6 cas `promtool test rules` — déclenchement après 30 s et pas avant,
+      pic plus court que le `for` qui ne déclenche jamais, une **seule** alerte malgré les deux
+      orthographes du topic, agrégation sans le topic, `up == 0` à une minute, outbox bloquée.
+      `docker exec prometheus promtool test rules /etc/prometheus/rules/eda_test.yml` → **SUCCESS**.
+
+      *Trois défauts trouvés par sabotage, dont deux dans mes propres garde-fous.* (1) Le premier
+      test du comptage double est passé **vert sous sabotage** : `sum by (service, topic)` ne
+      somme **rien**, les deux orthographes étant deux **valeurs** du même label — l'affirmation
+      écrite en P11-T2 était fausse, et elle est corrigée ici. Ce qui double, c'est le **nombre**
+      de séries donc d'alertes ; la valeur ne double que si l'agrégation laisse tomber le topic
+      (`sum by (service)` → **120** pour un retard réel de 60, **300** pour 150, mesuré).
+      (2) `assertThat(...).contains("equal: [service]")` est passé **vert** alors que la ligne
+      avait été retirée de la configuration : le **commentaire** qui explique le réglage contient
+      la même chaîne. Deux exemplaires du défaut (`equal`, `allowUiUpdates`), le sabotage de
+      P11-T2 ne l'ayant pas vu parce qu'il remplaçait *toutes* les occurrences. D'où
+      `withoutComments()`, appliqué aussi aux deux lectures de `ObservabilityWiringTest`.
+      (3) `-Dtest='A+B'` n'exécute **aucun** test — le séparateur est la virgule — et
+      `failIfNoSpecifiedTests=false` avale l'erreur : deux sabotages ont été déclarés « non
+      attrapés » sur les chiffres du run précédent, reconnaissables à leur `Time elapsed`
+      identique au centième.
+
+      *Vérif par sabotage, refaite proprement* : ligne de configuration seule, commentaires
+      intacts → `theInhibitionIsScopedToTheService` et `theDashboardFileStaysAuthoritative`
+      échouent, rapports d'âge **0 s**. Règle `sum by (service)` sans filtre → les **trois** cas
+      promtool du lag échouent, l'alerte annonçant 120 et 300. Alerte ajoutée sans cas de test →
+      `everyAlertHasAUnitTest` la nomme. Restaurés → 11 tests verts.
+
+      *Vérif* : `./mvnw verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules, 4 min 24,
+      **587 tests unitaires** et **177 d'intégration**, 0 échec (âge des rapports relevé).
+      Commit [a renseigner].
 - [ ] **P11-T4** Tracing distribué OpenTelemetry : un trace unique couvrant toute la saga.
       *Vérif* : trace complète visible dans Jaeger/Tempo.
 - [ ] **P11-T5** Logs structurés JSON avec `correlationId` en MDC, propagé depuis les headers Kafka.

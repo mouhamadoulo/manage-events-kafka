@@ -139,8 +139,11 @@ class ObservabilityWiringTest {
     void everyServiceIsScrapedByPrometheus() throws Exception {
         Map<String, String> ports = servicePorts();
         assertThat(ports).hasSizeGreaterThanOrEqualTo(MINIMUM_SERVICES);
-        String scrapeConfig = Files.readString(
-                repositoryRoot().resolve("infra/prometheus/prometheus.yml"), StandardCharsets.UTF_8);
+        // Commentaires retires : un commentaire de prometheus.yml cite « host.docker.internal:8091 »
+        // pour expliquer l'etiquette `instance`, et satisferait donc a lui seul la verification de
+        // la cible d'order-service. Defaut trouve par sabotage sur AlertingRulesTest, meme cause.
+        String scrapeConfig = AlertingRulesTest.withoutComments(Files.readString(
+                repositoryRoot().resolve("infra/prometheus/prometheus.yml"), StandardCharsets.UTF_8));
 
         List<String> missing = new ArrayList<>();
         for (Map.Entry<String, String> service : ports.entrySet()) {
@@ -178,9 +181,13 @@ class ObservabilityWiringTest {
     @Test
     @DisplayName("le fichier du dashboard reste la source de verite")
     void theDashboardFileStaysAuthoritative() throws Exception {
-        String provider = Files.readString(
+        // Sans retirer les commentaires, ce test gardait sa propre explication : le commentaire
+        // qui justifie `allowUiUpdates: false` contient la chaine cherchee, donc un passage du
+        // reglage a `true` seul serait passe inapercu. Le sabotage de P11-T2 n'avait rien vu de
+        // ce trou parce qu'il remplacait TOUTES les occurrences, commentaire compris.
+        String provider = AlertingRulesTest.withoutComments(Files.readString(
                 repositoryRoot().resolve("infra/grafana/provisioning/dashboards/dashboards.yml"),
-                StandardCharsets.UTF_8);
+                StandardCharsets.UTF_8));
 
         // WHY cette assertion, qui a l'air d'epingler une preference : a `true`, Grafana cesse de
         // considerer le dashboard comme provisionne — pour ne pas ecraser les retouches faites a

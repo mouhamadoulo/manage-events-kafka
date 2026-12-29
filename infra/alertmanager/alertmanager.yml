@@ -1,0 +1,33 @@
+# Alertmanager du laboratoire (P11-T3).
+#
+# Aucun recepteur sortant : pas de courriel, pas de webhook vers l'exterieur depuis un poste de
+# developpement. Le recepteur `labo` n'a donc AUCUNE integration, ce qui est valide et signifie
+# « garder l'alerte, ne la router nulle part ». Elle reste lisible par l'API
+# (http://127.0.0.1:9093/api/v2/alerts) et par l'interface — ce qui suffit a verifier qu'une
+# regle part, qui est l'objet de la tache.
+
+global:
+  # Delai avant de considerer une alerte comme resolue quand Prometheus cesse de la renvoyer.
+  resolve_timeout: 1m
+
+route:
+  receiver: labo
+  # Regroupement par nom d'alerte ET par service : deux services en retard sont deux problemes,
+  # alors que trois topics du meme service n'en sont souvent qu'un.
+  group_by: [alertname, service]
+  # Court, pour un labo ou l'on veut voir l'alerte partir. En production ces trois delais sont
+  # la difference entre une alerte utile et une boite aux lettres saturee.
+  group_wait: 10s
+  group_interval: 30s
+  repeat_interval: 1h
+
+receivers:
+  - name: labo
+
+inhibit_rules:
+  # Un service a l'arret rend son lag invisible : inutile de garder en plus une alerte de lag
+  # qui ne peut etre que perimee. WHY `equal: [service]` : l'inhibition ne vaut que pour le
+  # service concerne, pas pour les cinq autres.
+  - source_matchers: [alertname = "EdaServiceDown"]
+    target_matchers: [alertname = "EdaConsumerLagHigh"]
+    equal: [service]
