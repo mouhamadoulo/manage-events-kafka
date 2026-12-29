@@ -2619,6 +2619,7 @@ Objectif : tester de l'asynchrone sans `Thread.sleep`.
       « les rangs du chemin nominal n'ont aucun doublon ». De même, l'ordre des constantes est
       épinglé **à la main** (`containsExactly`) et non dérivé d'`ordinal()`, sans quoi le test
       tirerait sa référence de ce qu'il contrôle.
+      Commit [57caf71].
 - [ ] **P10-T2** `@EmbeddedKafka` pour les tests producer/consumer rapides.
 - [ ] **P10-T3** Testcontainers 2.0.5 : broker + Schema Registry + Postgres, profil `integration`.
       *Vérif* : `./mvnw verify -Pintegration`.
