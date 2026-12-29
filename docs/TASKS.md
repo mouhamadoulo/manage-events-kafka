@@ -3112,7 +3112,7 @@ Objectif : savoir ce qui se passe quand ça ne marche pas.
 
       *Vérif* : `./mvnw verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules, 4 min 24,
       **587 tests unitaires** et **177 d'intégration**, 0 échec (âge des rapports relevé).
-      Commit [a renseigner].
+      Commit [6314a35].
 - [ ] **P11-T4** Tracing distribué OpenTelemetry : un trace unique couvrant toute la saga.
       *Vérif* : trace complète visible dans Jaeger/Tempo.
 - [ ] **P11-T5** Logs structurés JSON avec `correlationId` en MDC, propagé depuis les headers Kafka.
