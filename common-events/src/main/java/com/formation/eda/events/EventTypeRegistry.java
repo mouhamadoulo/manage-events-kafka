@@ -1,11 +1,13 @@
 package com.formation.eda.events;
 
+import com.formation.eda.events.fraud.FraudSuspected;
 import com.formation.eda.events.order.OrderCancelled;
 import com.formation.eda.events.order.OrderCompleted;
 import com.formation.eda.events.order.OrderPlaced;
 import com.formation.eda.events.shipping.ShipmentCreated;
 import com.formation.eda.events.inventory.StockReleased;
 import com.formation.eda.events.inventory.StockReserved;
+import com.formation.eda.events.inventory.StockStateChanged;
 import com.formation.eda.events.inventory.StockUnavailable;
 import com.formation.eda.events.payment.PaymentAuthorized;
 import com.formation.eda.events.payment.PaymentDeclined;
@@ -51,17 +53,22 @@ public final class EventTypeRegistry {
      * oubli local et plus difficile a voir ; un registre commun le rend visible par un test.
      */
     public static EventTypeRegistry standard() {
-        return new EventTypeRegistry(Map.of(
-                OrderPlaced.TYPE, OrderPlaced.class,
-                PaymentAuthorized.TYPE, PaymentAuthorized.class,
-                PaymentDeclined.TYPE, PaymentDeclined.class,
-                StockReserved.TYPE, StockReserved.class,
-                StockUnavailable.TYPE, StockUnavailable.class,
-                ShipmentCreated.TYPE, ShipmentCreated.class,
-                OrderCompleted.TYPE, OrderCompleted.class,
-                OrderCancelled.TYPE, OrderCancelled.class,
-                PaymentRefunded.TYPE, PaymentRefunded.class,
-                StockReleased.TYPE, StockReleased.class));
+        // WHY ofEntries et non Map.of : ce dernier plafonne a DIX paires, et le registre y
+        // etait exactement. Ajouter FraudSuspected (P9-T5) ne compilait plus, sur une erreur de
+        // resolution de surcharge qui ne nomme pas la limite.
+        return new EventTypeRegistry(Map.ofEntries(
+                Map.entry(OrderPlaced.TYPE, OrderPlaced.class),
+                Map.entry(PaymentAuthorized.TYPE, PaymentAuthorized.class),
+                Map.entry(PaymentDeclined.TYPE, PaymentDeclined.class),
+                Map.entry(StockReserved.TYPE, StockReserved.class),
+                Map.entry(StockUnavailable.TYPE, StockUnavailable.class),
+                Map.entry(ShipmentCreated.TYPE, ShipmentCreated.class),
+                Map.entry(OrderCompleted.TYPE, OrderCompleted.class),
+                Map.entry(OrderCancelled.TYPE, OrderCancelled.class),
+                Map.entry(PaymentRefunded.TYPE, PaymentRefunded.class),
+                Map.entry(StockReleased.TYPE, StockReleased.class),
+                Map.entry(FraudSuspected.TYPE, FraudSuspected.class),
+                Map.entry(StockStateChanged.TYPE, StockStateChanged.class)));
     }
 
     public static EventTypeRegistry of(Map<String, Class<? extends DomainEvent>> types) {

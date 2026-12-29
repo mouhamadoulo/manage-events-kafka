@@ -25,10 +25,18 @@ public record OrderPlaced(
         String customerId,
         List<OrderLine> lines,
         BigDecimal totalAmount,
-        String currency) implements DomainEvent {
+        String currency,
+        OrderChannel channel) implements DomainEvent {
 
-    /** Version du contrat. Passera a 2 en phase 8 (upcasting d'evenements). */
-    public static final int VERSION = 1;
+    /**
+     * Version du contrat. Passee a 2 en P8-T8 : ajout de {@link #channel}.
+     *
+     * <p>C'est cette valeur, portee par l'enveloppe de chaque evenement <b>deja ecrit</b>, qui
+     * permet a l'upcasting de savoir quelle forme il relit. Elle n'est donc pas decorative : sans
+     * elle, distinguer un payload v1 d'un payload v2 reviendrait a deviner d'apres les champs
+     * presents — ce qui marche jusqu'a la premiere v3 qui en retire un.
+     */
+    public static final int VERSION = 2;
 
     /** Nom logique, utilise par les consumers pour router. Decorrele du nom de classe. */
     public static final String TYPE = "OrderPlaced";
@@ -49,6 +57,18 @@ public record OrderPlaced(
         if (totalAmount.signum() <= 0) {
             throw new IllegalArgumentException("totalAmount doit etre > 0, recu : " + totalAmount);
         }
+        // channel N'EST PAS exige, et c'est le seul composant de ce record a ne pas l'etre.
+        //
+        // WHY : ce record est deserialise depuis DEUX sources, et l'une des deux contient
+        // deja des messages sans ce champ. Les topics portent des OrderPlaced v1 pour toute la
+        // duree de retention, et les quatre consumers de la saga les relisent avec CETTE classe.
+        // Exiger le champ ferait echouer la deserialisation de chaque message v1 — c'est-a-dire
+        // casser quatre services sans qu'une ligne de leur code ne change, le piege deja paye en
+        // P6-T5 avec l'ajout d'un TYPE sur un topic.
+        //
+        // La rigueur est donc deplacee la ou elle ne casse rien : le DOMAINE refuse null
+        // (Order.create), et l'upcasting garantit qu'une histoire v1 y arrive en UNKNOWN. Ici,
+        // null se lit « payload v1, canal pas encore upcaste » — jamais « pas de canal ».
     }
 
     /**
@@ -58,8 +78,10 @@ public record OrderPlaced(
      * consumer : si la regle de calcul change (remise, taxe), les evenements deja publies
      * doivent garder le montant sur lequel le client s'est engage.
      */
-    public static OrderPlaced of(String orderId, String customerId, List<OrderLine> lines, String currency) {
+    public static OrderPlaced of(String orderId, String customerId, List<OrderLine> lines,
+                                 String currency, OrderChannel channel) {
         Objects.requireNonNull(lines, "lines");
+        Objects.requireNonNull(channel, "channel");
         BigDecimal total = lines.stream()
                 .map(OrderLine::lineTotal)
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
@@ -69,7 +91,20 @@ public record OrderPlaced(
                 customerId,
                 lines,
                 total,
-                currency);
+                currency,
+                channel);
+    }
+
+    /**
+     * Fabrique un evenement dont le canal n'est pas connu de l'appelant.
+     *
+     * <p>Reservee aux chemins qui n'ont <b>reellement</b> pas l'information : le laboratoire, la
+     * demonstration de double ecriture, et les tests. {@link OrderChannel#UNKNOWN} y est un constat
+     * exact, pas une commodite — le chemin de production
+     * ({@code PlaceOrderService}) passe le canal recu dans la requete.
+     */
+    public static OrderPlaced of(String orderId, String customerId, List<OrderLine> lines, String currency) {
+        return of(orderId, customerId, lines, currency, OrderChannel.UNKNOWN);
     }
 
     /**

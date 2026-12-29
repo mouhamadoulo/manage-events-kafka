@@ -28,10 +28,16 @@ spring:
           # offsets de l'autre, et donc comparer sur la meme matiere.
           group: notification-service-cs
           consumer:
-            # Equivalent de auto-offset-reset: earliest. Nomme autrement : le binder a son
-            # propre vocabulaire par-dessus celui de Kafka, ce qui est precisement le cout
-            # de l'abstraction.
-            start-offset: earliest
+            # A true, le binder laisse le Deserializer Kafka faire la conversion et ne tente
+            # pas la sienne. C'est la difference de fond entre les deux modeles (cf. ADR-002) :
+            # ici il faut desactiver celle du binder pour que le format Confluent passe.
+            #
+            # DEPLACEE EN P9-T2, depuis spring.cloud.stream.KAFKA.bindings ou elle etait
+            # INERTE. useNativeDecoding vit sur ConsumerProperties, la classe GENERIQUE liee a
+            # spring.cloud.stream.bindings.<nom>.consumer ; KafkaConsumerProperties ne la porte
+            # pas (verifie par javap : 2 occurrences cote generique, 0 cote Kafka). Une cle
+            # posee dans la mauvaise branche n'est ni lue ni signalee.
+            use-native-decoding: true
       kafka:
         binder:
           brokers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
@@ -44,15 +50,28 @@ spring:
             # Depuis la phase 2, le payload est precede de l'octet 0 et de l'id du schema.
             # C'est donc un deserialiseur Kafka qui doit lire le message, pas un
             # MessageConverter de Spring Messaging : celui-ci verrait 5 octets parasites.
-            value.deserializer: io.confluent.kafka.serializers.json.KafkaJsonSchemaDeserializer
-            json.value.type: com.formation.eda.events.order.OrderPlaced
+            #
+            # CHANGE EN P9-T2, pour la meme raison qu'en P6-T6 cote profil principal, et avec
+            # trois mois de retard : ce profil epinglait json.value.type a OrderPlaced, alors
+            # que shop.order.events.v1 porte trois types depuis P6-T5. Il aurait echoue sur le
+            # premier OrderCancelled venu, et un evenement parfaitement valide serait parti en
+            # DLT EN SE FAISANT PASSER POUR UNE PANNE. Le defaut a survecu si longtemps parce
+            # que ce profil est un banc de comparaison (ADR-002) que personne ne lance, et qu'une
+            # configuration ne se compile pas : rien ne pouvait le signaler. D'ou le test qui
+            # garde desormais ce fichier.
+            value.deserializer: com.formation.eda.kafka.json.EventTypeRoutingDeserializer
             json.fail.invalid.schema: true
             json.fail.unknown.properties: false
         bindings:
           onOrderPlaced-in-0:
             consumer:
-              # A true, le binder laisse le Deserializer Kafka faire la conversion et ne
-              # tente pas la sienne. C'est la difference de fond entre les deux modeles
-              # (cf. ADR-002) : ici il faut la desactiver explicitement pour que le format
-              # Confluent passe.
-              use-native-decoding: true
+              # Equivalent de auto-offset-reset: earliest. Nomme autrement : le binder a son
+              # propre vocabulaire par-dessus celui de Kafka, ce qui est precisement le cout
+              # de l'abstraction.
+              #
+              # DEPLACEE EN P9-T2, depuis spring.cloud.stream.bindings ou elle etait INERTE.
+              # startOffset vit sur KafkaConsumerProperties, liee a
+              # spring.cloud.stream.kafka.bindings.<nom>.consumer, et non sur la classe
+              # generique (javap : 0 occurrence cote generique, 2 cote Kafka). Les deux cles de
+              # ce fichier etaient donc exactement PERMUTEES, et toutes deux sans effet.
+              start-offset: earliest

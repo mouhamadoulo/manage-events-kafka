@@ -10,6 +10,7 @@ import com.formation.eda.order.domain.OrderSaga;
 import com.formation.eda.order.domain.OrderSagaStore;
 import com.formation.eda.order.domain.OrderStatus;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -34,15 +35,17 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * toujours — le client est peut-etre debite, le stock peut-etre reserve, et rien dans le systeme
  * ne le dira jamais. C'est le prix exact de l'absence d'orchestrateur.
  */
+@ExtendWith(InTransaction.class)
 class SagaTimeoutServiceTest {
 
     private final JsonMapper mapper = JsonMapper.builder().build();
     private final SweepableStore store = new SweepableStore();
     private final RecordingOutboxRepository outboxRepository = new RecordingOutboxRepository();
     private final OutboxWriter outbox = new OutboxWriter(outboxRepository, mapper);
+    private final InMemoryOrderHistory history = new InMemoryOrderHistory();
 
     private SagaTimeoutService service(Duration timeout, int batchSize) {
-        return new SagaTimeoutService(store, outbox, timeout, batchSize);
+        return new SagaTimeoutService(store, outbox, history.appender(), timeout, batchSize);
     }
 
     private static ExpiredSaga expired(String orderId, OrderStatus status, Duration stuckFor) {

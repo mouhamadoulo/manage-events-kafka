@@ -7,16 +7,187 @@ spring:
     consumer:
       # earliest en dev : un nouveau consumer group rejoue tout l'historique du topic.
       # Defaut Kafka = latest, qui masquerait les messages deja publies.
+      #
+      # ATTENTION : cette propriete ne regle PAS Kafka Streams. Le moteur Streams a sa propre
+      # configuration, sous spring.cloud.stream.kafka.streams.binder.configuration ci-dessous.
+      # Elle ne sert plus qu'aux consumers spring-kafka de ce service, s'il en acquiert.
       auto-offset-reset: earliest
+  cloud:
+    function:
+      # Sans cette ligne, un contexte portant plusieurs beans fonctionnels ne sait pas lequel
+      # brancher. Le nom est celui de la METHODE @Bean, pas celui de la classe.
+      # Plusieurs fonctions : separateur point-virgule, et non virgule — la virgule compose
+      # des fonctions en CHAINE (f|g), le point-virgule les declare cote a cote. Se tromper
+      # ici donnerait une seule topologie ou la sortie de l'une alimenterait l'autre.
+      definition: orderEventsAnalytics;stockEnrichment;fraudDetection;stockState
+    stream:
+      bindings:
+        # Convention imposee : <fonction>-in-<index>. Aucun rapport avec le nom du topic, qui
+        # est donne par "destination".
+        orderEventsAnalytics-in-0:
+          destination: shop.order.events.v1
+        # P9-T3 et P9-T4, dans une seule fonction a DEUX entrees (BiConsumer).
+        #
+        # WHY les deux ensemble : une KTable appartient au StreamsBuilder qui l'a construite, et
+        # ne se joint que dans sa propre topologie. Depuis P9-T3 chaque fonction est une instance
+        # KafkaStreams distincte, donc la table ne peut pas etre jointe depuis la fonction du CA.
+        # L'alternative aurait ete de reconstruire la table dans une seconde fonction, au prix
+        # d'une agregation et d'un changelog en double.
+        #
+        # -in-0 alimente la table ; -in-1 est enrichi par elle. L'ordre suit les parametres du
+        # BiConsumer, et l'inverser brancherait chaque topic sur le mauvais traitement sans
+        # qu'aucune verification ne proteste : les deux entrees ont le meme type.
+        stockEnrichment-in-0:
+          destination: shop.inventory.events.v1
+        stockEnrichment-in-1:
+          destination: shop.order.events.v1
+        # P9-T5. PREMIERE fonction du depot qui produit : une Function, donc un -out-0. Les
+        # trois topologies precedentes finissaient en peek, dans un journal.
+        fraudDetection-in-0:
+          destination: shop.order.events.v1
+        fraudDetection-out-0:
+          destination: shop.fraud.events.v1
+        # P9-T10. L'entree est declaree KTable dans la signature du bean, et c'est la SEULE chose
+        # qui le dit : le binding est identique a celui d'un KStream. C'est le binder qui appelle
+        # builder.table() en voyant le type du parametre — donc changer ce type change la
+        # semantique de toute la topologie sans qu'une ligne d'ici ne bouge.
+        #
+        # WHY un topic a part et non shop.inventory.events.v1 : celui-ci est COMPACTE et porte des
+        # etats ("il en reste 3"), l'autre est en retention par duree et porte des deltas ("3 ont
+        # ete reserves"). Compacter des deltas fausserait la somme ; une table d'etats sur un topic
+        # non compacte perdrait ses cles a l'expiration.
+        stockState-in-0:
+          destination: shop.inventory.state.v1
+      kafka:
+        streams:
+          binder:
+            brokers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+            # L'application.id de Kafka Streams. C'est a la fois le group.id du consumer et le
+            # PREFIXE des topics internes (-changelog, -repartition). Le changer revient donc a
+            # repartir de zero : nouveau groupe, donc rejeu complet, et nouveaux state stores.
+            application-id: analytics-service
+            # UN application.id PAR FONCTION, et c'est obligatoire des la deuxieme.
+            #
+            # WHY: avec le binder Kafka Streams, chaque fonction de
+            # spring.cloud.function.definition devient sa PROPRE instance KafkaStreams — deux
+            # clients distincts, verifies dans la trace. Leur faire partager un application.id
+            # les met dans le meme groupe de consumers avec des topologies differentes : le
+            # second a s'abonner reecrit la souscription du groupe, et le premier perd ses
+            # partitions. Constate en P9-T3 — la table de stock marchait, l'agregation du CA ne
+            # recevait plus rien, zero ligne [CA], et AUCUNE erreur nulle part. Le groupe ne
+            # listait que shop.inventory.events.v1.
+            #
+            # Le prefixe commun garde la parente lisible ; ce sont deux applications Streams,
+            # donc deux jeux de topics internes et deux rejeux independants.
+            functions:
+              orderEventsAnalytics:
+                application-id: analytics-service-revenue
+              stockEnrichment:
+                application-id: analytics-service-stock
+              fraudDetection:
+                application-id: analytics-service-fraud
+              stockState:
+                application-id: analytics-service-stock-state
+            # Topics declares dans infra/topics, et le broker refuse la creation implicite
+            # (auto.create.topics.enable=false). A noter pour la suite : cela n'empeche pas
+            # Streams de creer ses topics INTERNES, qu'il cree par l'AdminClient et non par
+            # creation implicite a la publication (P9-T7).
+            auto-create-topics: false
+            configuration:
+              schema.registry.url: ${SCHEMA_REGISTRY_URL:http://localhost:8081}
+              # State stores EN MEMOIRE, et non RocksDB (le defaut).
+              #
+              # WHY: ce poste est en Windows ARM64 (os.arch=aarch64) et rocksdbjni-10.1.3 ne
+              # contient qu'un natif x64 (librocksdbjni-win64.dll). Le chargement echoue donc sur
+              # UnsatisfiedLinkError « Can't load AMD 64-bit .dll on a ARM 64-bit platform », le
+              # gestionnaire d'exception du binder choisit SHUTDOWN_CLIENT, et le moteur passe en
+              # ERROR. Le symptome est traitre : le service repond toujours UP, la repartition se
+              # remplit, et seul le changelog reste a zero (constate en P9-T2).
+              #
+              # Ce que cela change, et ce que cela ne change pas : la semantique est identique
+              # (memes fenetres, meme changelog, memes garanties), seule la DURABILITE LOCALE
+              # disparait. Au redemarrage, l'etat est reconstruit depuis le changelog au lieu
+              # d'etre relu sur le disque — plus lent a chaud, rigoureusement aussi correct. Ce
+              # qui devient un vrai risque en production, c'est la MEMOIRE : une fenetre de 5 min
+              # qui avance d'une minute garde 5 fenetres par cle, et rien ne borne la taille d'un
+              # store en memoire.
+              dsl.store.suppliers.class: org.apache.kafka.streams.state.BuiltInDslStoreSuppliers$InMemoryDslStoreSuppliers
+              # Cle = orderId, une chaine (CLAUDE.md §2).
+              default.key.serde: org.apache.kafka.common.serialization.Serdes$StringSerde
+              # WHY un serde maison et non KafkaJsonSchemaSerde : le topic porte OrderPlaced,
+              # OrderCancelled ET OrderCompleted depuis la phase 6, alors que json.value.type ne
+              # designe qu'UNE classe. Un evenement valide du mauvais type leverait et se ferait
+              # passer pour une panne (CLAUDE.md §5). DomainEventSerde aiguille sur l'en-tete
+              # eventType, comme les cinq services de la saga.
+              default.value.serde: com.formation.eda.analytics.infrastructure.stream.DomainEventSerde
+              # Validation a la lecture. Defaut false : un message hors contrat passerait sans
+              # un mot.
+              json.fail.invalid.schema: true
+              # Defaut true : un champ ajoute par un producteur plus recent ferait echouer la
+              # lecture. A false, l'evolution BACKWARD reste supportable (cf. P2-T5).
+              json.fail.unknown.properties: false
+              # Le temps des fenetres vient de envelope.occurredAt, pas du timestamp du record.
+              #
+              # WHY: le defaut (timestamp du record) est l'heure de PUBLICATION — et dans ce
+              # depot un evenement nait en base (outbox) puis part au tour de polling suivant,
+              # donc l'ecart n'est pas theorique. Agreger la-dessus mesurerait le debit du
+              # publisher, pas l'activite commerciale.
+              #
+              # ATTENTION a ne pas en conclure que le rejeu devient reproductible : c'est FAUX,
+              # et mesure (P9-T2). Le stream time avance par le maximum vu et ne recule jamais,
+              # donc rejouer un historique etale sur une semaine fait fermer les fenetres des
+              # evenements anciens : 83 records ecartes, changelog a zero. Voir
+              # OccurredAtExtractor, qui porte le detail.
+              default.timestamp.extractor: com.formation.eda.analytics.infrastructure.stream.OccurredAtExtractor
+              # L'equivalent Streams de auto-offset-reset. Defaut Streams = earliest deja, mais
+              # on l'ecrit : la valeur par defaut de Kafka nu est latest, et la difference entre
+              # les deux est exactement ce qu'on oublie en relisant.
+              auto.offset.reset: earliest
+
+eda:
+  analytics:
+    fraud:
+      # Commandes d'un meme client dans la fenetre au-dela desquelles on alerte.
+      # Defaut 3 et non 2 : 2 est le plus petit nombre qui fasse une « rafale », mais deux
+      # commandes rapprochees sont courantes et legitimes (une correction, un article oublie).
+      # Le seuil voyage DANS l'evenement : sans lui, une alerte relue plus tard ne dit pas si
+      # ce compte etait beaucoup.
+      threshold: ${FRAUD_THRESHOLD:3}
+      # Retard tolere avant qu'un record soit jete en silence. Le reglage le plus
+      # consequent de la topologie : a 5 minutes, deux rejeux du MEME historique ont donne
+      # 17 rejets et 4 alertes, puis 110 rejets et 0 alerte. Pour rejouer un historique,
+      # le pousser au-dela de l'etendue des donnees (FRAUD_GRACE=PT720H).
+      grace: ${FRAUD_GRACE:PT5M}
 
 server:
-  port: 8096
+  # Lie au LOOPBACK, pas a toutes les interfaces.
+  #
+  # WHY: Spring Boot ecoute par defaut sur 0.0.0.0. CLAUDE.md §1 impose que tout port du labo
+  # soit lie a 127.0.0.1. Ce service etait le SEUL des six sans cette ligne — il n'avait aucun
+  # endpoint quand la regle a ete posee en P4-T7, et un module sans endpoint ne se remarque pas
+  # dans une revue. P9-T6 va lui en donner (Interactive Queries en REST), donc la ligne arrive
+  # avant les endpoints, pas apres.
+  address: ${SERVER_ADDRESS:127.0.0.1}
+  port: ${SERVER_PORT:8096}
 
 management:
   endpoints:
     web:
       exposure:
-        include: health,info,metrics
+        # prometheus : le point de collecte, au format texte d'exposition. Il n'est PAS actif du
+        # seul fait d'etre liste ici — il n'existe que si un PrometheusMeterRegistry est sur le
+        # classpath (micrometer-registry-prometheus, declare par common-kafka). Lister un endpoint
+        # absent ne provoque aucune erreur : 404 a la premiere collecte, des mois plus tard.
+        include: health,info,metrics,prometheus
   endpoint:
     health:
       show-details: always
+  metrics:
+    tags:
+      # WHY un tag par service : les six services exposent les MEMES noms de metriques
+      # (kafka_consumer_fetch_manager_records_lag, etc.). Sans etiquette d'origine, une somme
+      # Prometheus melange les six, et un lag qui explose chez un seul devient invisible dans la
+      # moyenne. Verifie dans les metadonnees de spring-boot-micrometer-metrics 4.2.0 : la cle
+      # management.metrics.tags existe toujours sous Boot 4, donc un MeterRegistryCustomizer qui
+      # poserait le meme tag serait une declaration parallele de plus.
+      application: ${spring.application.name}

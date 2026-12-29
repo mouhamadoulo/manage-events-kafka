@@ -107,7 +107,8 @@ class OutboxWriterTest {
                 com.formation.eda.events.EventEnvelope.root("OrderPlaced", orderId, 1),
                 orderId, "customer-1",
                 List.of(new OrderLine("SKU-1", 1, new BigDecimal("9.90"))),
-                new BigDecimal("9.90"), "EUR");
+                new BigDecimal("9.90"), "EUR",
+                com.formation.eda.events.order.OrderChannel.WEB);
     }
 
     /** Le vrai repository est teste contre Postgres par OutboxSchemaIT et SingleTransactionIT. */

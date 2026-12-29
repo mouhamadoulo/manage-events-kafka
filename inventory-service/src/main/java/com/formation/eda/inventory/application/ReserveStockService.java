@@ -1,13 +1,16 @@
 package com.formation.eda.inventory.application;
 
+import com.formation.eda.events.EventEnvelope;
 import com.formation.eda.events.Topics;
 import com.formation.eda.events.inventory.StockReserved;
+import com.formation.eda.events.inventory.StockStateChanged;
 import com.formation.eda.events.inventory.StockUnavailable;
 import com.formation.eda.events.payment.PaymentAuthorized;
 import com.formation.eda.inventory.domain.InventoryLedger;
 import com.formation.eda.inventory.domain.OrderLineSnapshot;
 import com.formation.eda.inventory.domain.OrderLinesProjection;
 import com.formation.eda.inventory.domain.Reservation;
+import com.formation.eda.inventory.domain.StockState;
 import com.formation.eda.kafka.outbox.OutboxWriter;
 import com.formation.eda.kafka.reliability.TransientProcessingException;
 import org.slf4j.Logger;
@@ -132,13 +135,32 @@ public class ReserveStockService {
 
         // Toutes les lignes, ou aucune : a ce point la decision est prise et le verrou tenu.
         for (OrderLineSnapshot line : ordered(orderLines)) {
-            ledger.reserve(line.sku(), line.quantity());
+            StockState state = ledger.reserve(line.sku(), line.quantity());
             outbox.write(Topics.INVENTORY_EVENTS, StockReserved.causedBy(
                     payment.envelope(), orderId, line.sku(), line.quantity()));
+            // Le DELTA ci-dessus et l'ETAT ci-dessous, pour le meme mouvement et dans la meme
+            // transaction. Ce ne sont pas deux ecritures du meme fait : « 3 ont ete reserves » ne
+            // se lit qu'en ayant tous les records qui precedent, « il en reste 3 » se suffit. Les
+            // deux topics different donc jusque dans leur politique de nettoyage — duree d'un
+            // cote, compaction de l'autre (P9-T10).
+            publishState(payment.envelope(), state);
         }
 
         log.info("stock reserve commande={} lignes={}", orderId, orderLines.size());
         return Outcome.RESERVED;
+    }
+
+    /**
+     * Publie l'etat de l'article apres le mouvement, sur le topic compacte.
+     *
+     * <p><b>Rien n'est publie sur le chemin de la rupture</b>, et c'est volontaire : un
+     * {@code StockUnavailable} ne modifie aucun stock (la reservation est tout ou rien), donc il
+     * n'y a pas de nouvel etat a annoncer. Republier l'etat inchange mettrait sur un topic
+     * compacte un record qui n'apprend rien, et ferait croire a un mouvement.
+     */
+    private void publishState(EventEnvelope cause, StockState state) {
+        outbox.write(Topics.INVENTORY_STATE, StockStateChanged.causedBy(
+                cause, state.sku(), state.available(), state.reserved()));
     }
 
     private Outcome alreadyDecided(String orderId) {

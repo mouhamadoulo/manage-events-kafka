@@ -111,6 +111,19 @@
             <artifactId>spring-boot-testcontainers</artifactId>
             <scope>test</scope>
         </dependency>
+        <!--
+          MockMvc n'est PAS dans spring-boot-starter-test sous Boot 4 : les auto-configurations de
+          test sont decoupees en modules, comme Flyway (CLAUDE.md §5). @AutoConfigureMockMvc vit
+          dans org.springframework.boot.webmvc.test.autoconfigure, apporte par ce starter. Sans
+          lui, le code ne compile meme pas — « package ... does not exist » — mais le reflexe de
+          chercher la classe dans spring-boot-test-autoconfigure fait perdre du temps : elle n'y
+          est pas, et le nom du paquet a change en meme temps que le module.
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-webmvc-test</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>

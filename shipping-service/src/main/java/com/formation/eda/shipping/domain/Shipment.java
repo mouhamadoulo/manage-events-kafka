@@ -1,6 +1,7 @@
 package com.formation.eda.shipping.domain;
 
 import java.time.Instant;
+import java.util.Locale;
 
 /**
  * L'expedition d'une commande. Une ligne par commande, definitive.
@@ -35,6 +36,12 @@ public record Shipment(String orderId, String shipmentId, String carrier,
      * accepter qu'un rejeu brule un numero. Ici, il est calcule, et la question est notee.
      */
     public static String trackingNumberFor(String orderId) {
-        return "TRK-" + orderId.replace("order-", "").toUpperCase();
+        // WHY Locale.ROOT et non toUpperCase() nu : la surcharge sans argument utilise la locale
+        // PAR DEFAUT DE LA JVM. En turc, 'i' devient 'I' pointe (U+0130), donc deux instances du
+        // service tournant avec des locales differentes deriveraient deux numeros de suivi
+        // differents POUR LA MEME COMMANDE — alors que la derivation existe exactement pour etre
+        // stable d'un rejeu et d'une instance a l'autre. Le defaut est latent tant que les
+        // identifiants sont hexadecimaux (aucun 'i') : il attend le premier qui en porte un.
+        return "TRK-" + orderId.replace("order-", "").toUpperCase(Locale.ROOT);
     }
 }

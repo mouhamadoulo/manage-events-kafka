@@ -42,13 +42,15 @@ public class SagaTimeoutService {
 
     private final OrderSagaStore orders;
     private final OutboxWriter outbox;
+    private final OrderEventAppender history;
     private final Duration timeout;
     private final int batchSize;
 
-    public SagaTimeoutService(OrderSagaStore orders, OutboxWriter outbox, Duration timeout,
-                              int batchSize) {
+    public SagaTimeoutService(OrderSagaStore orders, OutboxWriter outbox,
+                              OrderEventAppender history, Duration timeout, int batchSize) {
         this.orders = orders;
         this.outbox = outbox;
+        this.history = history;
         this.timeout = timeout;
         this.batchSize = batchSize;
     }
@@ -96,8 +98,17 @@ public class SagaTimeoutService {
         // manquerait serait le PIRE cas de toute la saga : le client est peut-etre debite, le
         // stock peut-etre reserve, et plus aucun evenement n'existe pour le defaire — car
         // l'expiration, elle, ne se reproduira pas : la commande n'est plus « non terminale ».
-        outbox.write(Topics.ORDER_EVENTS, OrderCancelled.byTimeout(
-                saga.correlationId(), saga.orderId(), saga.customerId(), detail));
+        OrderCancelled cancelled = OrderCancelled.byTimeout(
+                saga.correlationId(), saga.orderId(), saga.customerId(), detail);
+
+        // QUATRIEME site d'ecriture de l'histoire, et le plus facile a oublier : il ne ressemble
+        // pas aux trois autres (pas de cause, pas de verrou pris par lock(), un lot plutot qu'un
+        // evenement) et rien dans son code ne designe l'event store. Un grep sur
+        // « outbox.write(Topics.ORDER_EVENTS » est ce qui l'a fait trouver — la methode vaut pour
+        // tout ajout de ce genre, le depot ayant deja paye un header de contrat oublie a moitie.
+        history.record(saga.orderId(), cancelled);
+
+        outbox.write(Topics.ORDER_EVENTS, cancelled);
 
         log.warn("commande {} annulee par expiration : {} -> {}, OrderCancelled ecrit — {}",
                 saga.orderId(), saga.status(), OrderStatus.CANCELLED, detail);

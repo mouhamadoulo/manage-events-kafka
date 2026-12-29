@@ -1,5 +1,6 @@
 package com.formation.eda.order.application;
 
+import com.formation.eda.events.order.OrderChannel;
 import com.formation.eda.events.order.OrderLine;
 import com.formation.eda.kafka.outbox.OutboxRecord;
 import com.formation.eda.kafka.outbox.OutboxRepository;
@@ -7,6 +8,7 @@ import com.formation.eda.kafka.outbox.OutboxWriter;
 import com.formation.eda.order.infrastructure.persistence.OrderEntity;
 import com.formation.eda.order.infrastructure.persistence.OrderRepository;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -28,12 +30,14 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Cela demande un vrai gestionnaire de transactions et une vraie base — c'est
  * {@code SingleTransactionIT}.
  */
+@ExtendWith(InTransaction.class)
 class PlaceOrderServiceTest {
 
     private final CapturingOutbox outbox = new CapturingOutbox();
     private final CapturingOrders orders = new CapturingOrders();
+    private final InMemoryOrderHistory history = new InMemoryOrderHistory();
     private final PlaceOrderService service = new PlaceOrderService(
-            orders, new OutboxWriter(outbox, JsonMapper.builder().build()));
+            orders, new OutboxWriter(outbox, JsonMapper.builder().build()), history.appender());
 
     @Test
     @DisplayName("ecrit la commande et son evenement, cle = orderId")
@@ -41,7 +45,8 @@ class PlaceOrderServiceTest {
         var placed = service.placeOrder(
                 "customer-7",
                 List.of(new OrderLine("SKU-1", 2, new BigDecimal("10.00"))),
-                "EUR");
+                "EUR",
+                OrderChannel.WEB);
 
         assertThat(orders.saved).hasSize(1);
         assertThat(orders.saved.get(0).getOrderId()).isEqualTo(placed.orderId());
@@ -62,8 +67,8 @@ class PlaceOrderServiceTest {
     void eachOrderGetsItsOwnIdentity() {
         List<OrderLine> lines = List.of(new OrderLine("SKU-1", 1, BigDecimal.ONE));
 
-        var first = service.placeOrder("customer-7", lines, "EUR");
-        var second = service.placeOrder("customer-7", lines, "EUR");
+        var first = service.placeOrder("customer-7", lines, "EUR", OrderChannel.WEB);
+        var second = service.placeOrder("customer-7", lines, "EUR", OrderChannel.WEB);
 
         assertThat(first.orderId()).isNotEqualTo(second.orderId());
         // Consequence : deux commandes du meme client sont deux agregats, donc chacune demarre

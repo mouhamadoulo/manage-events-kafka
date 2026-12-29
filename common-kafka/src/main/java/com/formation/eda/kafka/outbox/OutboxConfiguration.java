@@ -4,13 +4,18 @@ import com.formation.eda.events.EventTypeRegistry;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import com.formation.eda.kafka.observability.ProducerFactoryMetrics;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.kafka.core.DefaultKafkaProducerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.core.ProducerFactory;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import tools.jackson.databind.ObjectMapper;
@@ -18,6 +23,8 @@ import tools.jackson.databind.ObjectMapper;
 import jakarta.annotation.PreDestroy;
 import java.util.HashMap;
 import java.util.Map;
+
+import javax.sql.DataSource;
 
 /**
  * L'outbox transactionnel, pour les services qui ecrivent un etat en base.
@@ -167,7 +174,9 @@ public class OutboxConfiguration {
      * {@code producer-N} survivraient a la fermeture du contexte.
      */
     @Bean
-    KafkaTemplate<String, Object> outboxKafkaTemplate(ProducerFactory<?, ?> producerFactory) {
+    KafkaTemplate<String, Object> outboxKafkaTemplate(ProducerFactory<?, ?> producerFactory,
+            ObjectProvider<io.micrometer.core.instrument.MeterRegistry> meterRegistries,
+            @Value("${spring.application.name:eda}") String applicationName) {
         Map<String, Object> configs = new HashMap<>(producerFactory.getConfigurationProperties());
         // Temps d'attente quand le buffer est plein ou que les metadonnees manquent. Defaut 60 s.
         configs.put(ProducerConfig.MAX_BLOCK_MS_CONFIG, 2_000);
@@ -175,7 +184,14 @@ public class OutboxConfiguration {
         configs.put(ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG, 3_000);
         // Budget TOTAL, reessais compris. Defaut 120 s. C'est lui qui bornait la transaction.
         configs.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, 5_000);
+        // WHY nommer le client AVANT de construire la fabrique : sans client.id explicite, Kafka
+        // numerote producer-1, producer-2... dans l'ordre de creation, donc selon le trafic.
+        ProducerFactoryMetrics.nameClient(configs, applicationName + "-outbox");
         this.outboxProducerFactory = new DefaultKafkaProducerFactory<>(configs);
+        // WHY ici et pas par Boot : KafkaAutoConfiguration n'applique son
+        // DefaultKafkaProducerFactoryCustomizer qu'a SA fabrique. Mesure avant correction :
+        // zero famille kafka_producer_* exposee apres cinq publications reelles.
+        ProducerFactoryMetrics.instrument(this.outboxProducerFactory, meterRegistries);
         return new KafkaTemplate<>(typed(this.outboxProducerFactory));
     }
 
@@ -242,5 +258,25 @@ public class OutboxConfiguration {
         public void purge() {
             maintenance.purgePublished();
         }
+    }
+
+    /**
+     * Le garde-fou de P7-T1 : un {@code @Transactional} non qualifie doit ouvrir une transaction de
+     * BASE, pas de producteur Kafka.
+     *
+     * <p>Declare ici parce que c'est l'outbox que le defaut detruit : sans transaction de base, le
+     * changement d'etat et sa ligne d'outbox ne sont plus ecrits ensemble, et le pattern ne garantit
+     * plus rien — sans un mot dans les traces.
+     *
+     * <p>WHY des {@link ObjectProvider} convertis en {@code Supplier} : la resolution se fait dans
+     * {@code start()}, donc le garde-fou ne depend d'aucun des deux beans, et ne force pas leur
+     * demarrage avant le sien (cf. le javadoc du validateur).
+     */
+    @Bean
+    DatabaseTransactionManagerValidator databaseTransactionManagerValidator(
+            ObjectProvider<DataSource> dataSource,
+            ObjectProvider<PlatformTransactionManager> transactionManagers) {
+        return new DatabaseTransactionManagerValidator(
+                dataSource::getIfAvailable, transactionManagers::getIfUnique);
     }
 }

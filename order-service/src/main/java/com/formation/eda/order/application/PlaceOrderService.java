@@ -1,6 +1,7 @@
 package com.formation.eda.order.application;
 
 import com.formation.eda.events.Topics;
+import com.formation.eda.events.order.OrderChannel;
 import com.formation.eda.events.order.OrderLine;
 import com.formation.eda.events.order.OrderPlaced;
 import com.formation.eda.kafka.outbox.OutboxWriter;
@@ -50,19 +51,23 @@ public class PlaceOrderService {
 
     private final OrderRepository orders;
     private final OutboxWriter outbox;
+    private final OrderEventAppender history;
 
-    public PlaceOrderService(OrderRepository orders, OutboxWriter outbox) {
+    public PlaceOrderService(OrderRepository orders, OutboxWriter outbox,
+                             OrderEventAppender history) {
         this.orders = orders;
         this.outbox = outbox;
+        this.history = history;
     }
 
     @Transactional
-    public PlacedOrder placeOrder(String customerId, List<OrderLine> lines, String currency) {
+    public PlacedOrder placeOrder(String customerId, List<OrderLine> lines, String currency,
+                                  OrderChannel channel) {
         // L'identite est generee cote serveur : elle devient la cle de partition, donc elle
         // doit exister AVANT l'ecriture. Un identifiant attribue par la base obligerait a
         // publier sans cle — donc a perdre l'ordre — ou a attendre l'insert.
         String orderId = "order-" + UUID.randomUUID();
-        OrderPlaced event = OrderPlaced.of(orderId, customerId, lines, currency);
+        OrderPlaced event = OrderPlaced.of(orderId, customerId, lines, currency, channel);
 
         orders.save(new OrderEntity(
                 orderId,
@@ -82,6 +87,11 @@ public class PlaceOrderService {
                         .map(line -> new OrderLineEmbeddable(
                                 line.sku(), line.quantity(), line.unitPrice()))
                         .toList()));
+
+        // L'histoire de l'agregat, et la projection qu'elle alimente. C'est ici que order_events
+        // recoit son premier evenement : la sequence 1 d'une commande, et donc le seul endroit du
+        // depot ou un agregat nait.
+        history.record(orderId, event);
 
         long sequence = outbox.write(Topics.ORDER_EVENTS, event);
 

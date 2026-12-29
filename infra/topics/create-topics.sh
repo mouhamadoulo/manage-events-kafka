@@ -37,6 +37,7 @@ create_topic() {
     "${cfg[@]}" > /dev/null
 }
 
+ONE_DAY=86400000
 SEVEN_DAYS=604800000
 THIRTY_DAYS=2592000000
 
@@ -48,9 +49,37 @@ create_topic "shop.payment.events.v1"   3 delete "${SEVEN_DAYS}"
 create_topic "shop.inventory.events.v1" 3 delete "${SEVEN_DAYS}"
 create_topic "shop.shipping.events.v1"  3 delete "${SEVEN_DAYS}"
 
+# Cle = customerId : une alerte appartient au client, et deux alertes du meme client doivent
+# rester ordonnees. Alimente par une topologie Kafka Streams (P9-T5) et non par l'outbox d'un
+# service : il n'y a aucun changement d'etat en base a publier, seulement une derivation du flux.
+echo "Detection d'anomalie (phase 9) :"
+create_topic "shop.fraud.events.v1"     3 delete "${THIRTY_DAYS}"
+
+# Cle = sku, et ici la cle est aussi celle de la COMPACTION. Ce topic porte des ETATS
+# ("il en reste 3"), la ou shop.inventory.events.v1 porte des DELTAS ("3 ont ete reserves") :
+# compacter des deltas fausserait la somme, compacter des etats est exactement ce qu'il faut.
+# Pas de retention par duree, pas d'etage de retry, pas de DLT — il se lit comme une table.
+echo "Etat du stock, compacte (phase 9, P9-T10) :"
+create_topic "shop.inventory.state.v1"  3 compact
+
 echo "Event store (phase 8) :"
 # Compacte : la derniere valeur par cle est conservee indefiniment.
 create_topic "shop.order.store.v1"      3 compact
+
+# Laboratoire des transactions (phase 7). 1 partition : l'experience P7-T4 observe le dernier
+# offset stable (LSO) d'une partition, donc il faut pouvoir la designer sans ambiguite. Retention
+# courte : on y abandonne des records et on y laisse des transactions pendantes expres.
+echo "Laboratoire transactions (phase 7) :"
+create_topic "shop.lab.transactions.v1" 1 delete "${SEVEN_DAYS}"
+
+# Banc de mesure du cout de l'exactly-once (phase 7, P7-T5). 3 partitions, comme les topics
+# metier : le commit d'une transaction ecrit un marqueur PAR PARTITION touchee, donc mesurer sur
+# une seule partition sous-estimerait le cout qu'on cherche a chiffrer. Topic SEPARE du
+# laboratoire P7-T4 : le banc y ecrit des centaines de milliers de records, ce qui rendrait
+# illisible un topic ou l'on va compter des offsets a la main. Retention 1 jour : ces records
+# n'ont aucune valeur passe la mesure.
+echo "Banc de mesure EOS (phase 7) :"
+create_topic "shop.lab.throughput.v1" 3 delete "${ONE_DAY}"
 
 echo "Retry + DLT (phase 4) :"
 for base in shop.order.events.v1 shop.payment.events.v1 shop.inventory.events.v1 shop.shipping.events.v1; do

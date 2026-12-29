@@ -20,6 +20,7 @@ import com.formation.eda.order.domain.OrderSaga;
 import com.formation.eda.order.domain.OrderSagaStore;
 import com.formation.eda.order.domain.OrderStatus;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -53,6 +54,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  *   <li>une commande inconnue est un echec <b>definitif</b>, pas un desordre.
  * </ul>
  */
+@ExtendWith(InTransaction.class)
 class AdvanceOrderServiceTest {
 
     private final JsonMapper mapper = JsonMapper.builder().build();
@@ -60,7 +62,9 @@ class AdvanceOrderServiceTest {
     private final RecordingOutboxRepository outboxRepository = new RecordingOutboxRepository();
     private final OutboxWriter outbox = new OutboxWriter(outboxRepository, mapper);
 
-    private final AdvanceOrderService service = new AdvanceOrderService(store, outbox);
+    private final InMemoryOrderHistory history = new InMemoryOrderHistory();
+
+    private final AdvanceOrderService service = new AdvanceOrderService(store, outbox, history.appender());
 
     // --- fabriques d'evenements, avec la causalite reelle de la saga ----------------------
 
@@ -138,6 +142,33 @@ class AdvanceOrderServiceTest {
         assertThat(service.onStockReserved(reserved(payment, "SKU-B")))
                 .isEqualTo(AdvanceOrderService.Outcome.ADVANCED);
         assertThat(store.statusOf("order-2")).isEqualTo(OrderStatus.PENDING_SHIPMENT);
+    }
+
+    @Test
+    @DisplayName("une commande QUI A une histoire la voit grandir : OrderCompleted en sequence 2")
+    void thehistoryGrowsWhenTheAggregateHasOne() {
+        // Les autres tests de cette classe amorcent l'ETAT sans amorcer l'HISTOIRE : leur
+        // evenement terminal est donc ignore par l'appender (SKIPPED_WITHOUT_HISTORY), ce qui est
+        // le bon comportement pour une commande d'avant le branchement — mais ne couvre pas
+        // l'ecriture. Celui-ci amorce les deux, et c'est le seul qui prouve que la saga alimente
+        // bien l'event store.
+        givenOrder("order-history", OrderStatus.PENDING_SHIPMENT, "SKU-A");
+        OrderPlaced placed = placed("order-history", "SKU-A");
+        history.appender().record("order-history", placed);
+
+        ShipmentCreated shipment = shipped(reserved(authorized(placed), "SKU-A"));
+        assertThat(service.onShipmentCreated(shipment))
+                .isEqualTo(AdvanceOrderService.Outcome.ADVANCED);
+
+        assertThat(history.eventTypesOf("order-history"))
+                .containsExactly(OrderPlaced.TYPE, OrderCompleted.TYPE);
+        assertThat(history.historyOf("order-history").getLast().sequence()).isEqualTo(2);
+
+        // Et la projection suit dans le meme appel : la lecture voit la commande achevee.
+        assertThat(history.summaryOf("order-history")).isPresent().get().satisfies(summary -> {
+            assertThat(summary.status()).isEqualTo(OrderStatus.COMPLETED);
+            assertThat(summary.version()).isEqualTo(2);
+        });
     }
 
     @Test

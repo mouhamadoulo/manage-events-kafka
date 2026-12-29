@@ -19,6 +19,23 @@
             <groupId>com.formation.eda</groupId>
             <artifactId>common-kafka</artifactId>
         </dependency>
+        <!--
+          Binder Kafka Streams de Spring Cloud Stream.
+
+          WHY ce binder ici, alors que les cinq services de la saga sont en spring-kafka
+          (ADR-002) : ces cinq-la traitent des messages UN PAR UN, et un @KafkaListener
+          suffit. analytics-service traite des FLUX — agregations fenetrees, jointures
+          stream-table, state stores interrogeables — et c'est Kafka Streams qui apporte
+          cela. Le binder le cable sur une simple java.util.function, sans avoir a tenir
+          un StreamsBuilder ni un KafkaStreams a la main.
+
+          Pas de version : geree par le BOM spring-cloud-dependencies 2026.0.0 declare
+          dans le parent (CLAUDE.md §1). kafka-streams vient avec, en ${kafka.version}.
+        -->
+        <dependency>
+            <groupId>org.springframework.cloud</groupId>
+            <artifactId>spring-cloud-stream-binder-kafka-streams</artifactId>
+        </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-web</artifactId>

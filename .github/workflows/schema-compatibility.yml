@@ -1,0 +1,50 @@
+# Le garde-fou des contrats, sur chaque pull request qui touche un schema.
+#
+# WHY ce workflow, alors que le test tourne deja en local : une regle qui n'est appliquee que
+# lorsqu'on pense a la lancer n'est pas appliquee. Les schemas de common-events sont le seul
+# artefact du depot que des consumers tiers relisent apres coup ; une rupture y est la seule
+# modification qui ne se rattrape pas par un correctif, puisque les messages deja ecrits portent
+# l'identifiant de l'ancien schema pour toute la duree de retention.
+#
+# WHY fetch-depth: 0 — le test compare le schema de la copie de travail a sa version sur la
+# branche d'ARRIVEE. Un clone superficiel n'a pas ce commit, et le test echoue alors franchement
+# sur « point de base git introuvable » plutot que de passer a vide.
+#
+# AVERTISSEMENT : ce fichier n'a jamais ete execute par un runner GitHub — ce depot n'a pas de
+# remote GitHub. Ce qui EST verifie, c'est la commande qu'il lance, a l'identique, en local
+# (cf. docs/TASKS.md, P10-T6).
+
+name: compatibilite des schemas
+
+on:
+  pull_request:
+    paths:
+      - 'common-events/src/main/resources/schemas/**'
+      - 'common-kafka/src/test/java/com/formation/eda/kafka/containers/**'
+      - '.github/workflows/schema-compatibility.yml'
+  workflow_dispatch:
+
+jobs:
+  compatibilite:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+
+      # Le profil integration monte un vrai broker, un vrai Schema Registry et un vrai Postgres
+      # par Testcontainers : le docker du runner suffit, aucun service a declarer.
+      - name: schemas compatibles avec la branche d'arrivee
+        run: >
+          ./mvnw -B -pl common-kafka -am verify -Pintegration
+          -Dit.test=SchemaEvolutionIT
+          -Dtest=SchemaCoherenceTest
+          -Dsurefire.failIfNoSpecifiedTests=false
+          -Dfailsafe.failIfNoSpecifiedTests=false
+          -Deda.schema.baseline=origin/${{ github.base_ref }}

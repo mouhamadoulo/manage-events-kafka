@@ -9,6 +9,8 @@ import com.formation.eda.payment.domain.PaymentLedger;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
+import org.springframework.kafka.transaction.KafkaTransactionManager;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.ApplicationContext;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
@@ -206,5 +208,24 @@ class PaymentServiceApplicationTest {
     @DisplayName("la compensation est cablee")
     void theCompensationIsWiredIn() {
         assertThat(refundPaymentService).isNotNull();
+    }
+
+    @Test
+    @DisplayName("ce service n'etant pas transactionnel, ses conteneurs ne le sont pas non plus")
+    void theListenerContainersStayNonTransactional() {
+        // P7-T2, cote NEGATIF. Le cablage transactionnel vit dans common-kafka, donc dans une
+        // classe que les CINQ services importent, alors qu'un seul pose transaction-id-prefix. Si
+        // le gestionnaire etait pose inconditionnellement, ce service-ci n'aurait meme pas le bean
+        // a injecter ; et s'il l'avait, chaque listener ouvrirait une transaction de producteur
+        // sans qu'aucune production ne la justifie. Ce test fige la condition.
+        assertThat(context.getBeansOfType(KafkaTransactionManager.class))
+                .as("aucun transaction-id-prefix dans ce service, donc aucun gestionnaire Kafka")
+                .isEmpty();
+
+        assertThat(context.getBeansOfType(ConcurrentKafkaListenerContainerFactory.class).values())
+                .isNotEmpty()
+                .allSatisfy(factory -> assertThat(
+                        factory.getContainerProperties().getKafkaAwareTransactionManager())
+                        .isNull());
     }
 }

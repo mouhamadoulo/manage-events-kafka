@@ -9,6 +9,7 @@ $Container = if ($env:KAFKA_CONTAINER) { $env:KAFKA_CONTAINER } else { 'kafka' }
 $Bootstrap = if ($env:KAFKA_BOOTSTRAP) { $env:KAFKA_BOOTSTRAP } else { 'localhost:19092' }
 $Kt = '/opt/kafka/bin/kafka-topics.sh'
 
+$OneDay = 86400000
 $SevenDays = 604800000
 $ThirtyDays = 2592000000
 
@@ -47,9 +48,42 @@ New-KafkaTopic 'shop.payment.events.v1'   3 'delete' $SevenDays
 New-KafkaTopic 'shop.inventory.events.v1' 3 'delete' $SevenDays
 New-KafkaTopic 'shop.shipping.events.v1'  3 'delete' $SevenDays
 
+# Cle = customerId : une alerte appartient au client, et deux alertes du meme client doivent
+# rester ordonnees. Alimente par une topologie Kafka Streams (P9-T5) et non par l'outbox d'un
+# service : il n'y a aucun changement d'etat en base a publier, seulement une derivation du flux.
+#
+# NOTE : ce topic manquait a CE script alors qu'il etait dans create-topics.sh depuis P9-T5. Les
+# deux scripts sont deux declarations paralleles de la meme chose, et c'est le script PowerShell
+# que les commandes de CLAUDE.md §3 font lancer : un poste amorce par lui n'aurait pas eu le
+# topic, et la publication aurait echoue (auto.create.topics.enable=false). Ajoute en P9-T10.
+Write-Host 'Detection d''anomalie (phase 9) :'
+New-KafkaTopic 'shop.fraud.events.v1'     3 'delete' $ThirtyDays
+
+# Cle = sku, et ici la cle est aussi celle de la COMPACTION. Ce topic porte des ETATS
+# ("il en reste 3"), la ou shop.inventory.events.v1 porte des DELTAS ("3 ont ete reserves") :
+# compacter des deltas fausserait la somme, compacter des etats est exactement ce qu'il faut.
+# Pas de retention par duree, pas d'etage de retry, pas de DLT — il se lit comme une table.
+Write-Host 'Etat du stock, compacte (phase 9, P9-T10) :'
+New-KafkaTopic 'shop.inventory.state.v1'  3 'compact'
+
 Write-Host 'Event store (phase 8) :'
 # Compacte : la derniere valeur par cle est conservee indefiniment.
 New-KafkaTopic 'shop.order.store.v1'      3 'compact'
+
+# Laboratoire des transactions (phase 7). 1 partition : l'experience P7-T4 observe le dernier
+# offset stable (LSO) d'une partition, donc il faut pouvoir la designer sans ambiguite. On y
+# abandonne des records et on y laisse des transactions pendantes expres.
+Write-Host 'Laboratoire transactions (phase 7) :'
+New-KafkaTopic 'shop.lab.transactions.v1' 1 'delete' $SevenDays
+
+# Banc de mesure du cout de l'exactly-once (phase 7, P7-T5). 3 partitions, comme les topics
+# metier : le commit d'une transaction ecrit un marqueur PAR PARTITION touchee, donc mesurer sur
+# une seule partition sous-estimerait le cout qu'on cherche a chiffrer. Topic SEPARE du
+# laboratoire P7-T4 : le banc y ecrit des centaines de milliers de records, ce qui rendrait
+# illisible un topic ou l'on va compter des offsets a la main. Retention 1 jour : ces records
+# n'ont aucune valeur passe la mesure.
+Write-Host 'Banc de mesure EOS (phase 7) :'
+New-KafkaTopic 'shop.lab.throughput.v1' 3 'delete' $OneDay
 
 Write-Host 'Retry + DLT (phase 4) :'
 foreach ($base in @('shop.order.events.v1', 'shop.payment.events.v1', 'shop.inventory.events.v1', 'shop.shipping.events.v1')) {

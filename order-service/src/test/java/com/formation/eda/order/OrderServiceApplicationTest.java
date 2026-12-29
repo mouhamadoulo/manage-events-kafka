@@ -4,9 +4,17 @@ import com.formation.eda.events.Topics;
 import com.formation.eda.kafka.outbox.EventPublisher;
 import com.formation.eda.kafka.reliability.IdempotentRecordInterceptor;
 import com.formation.eda.kafka.reliability.ProcessedEventStore;
+import com.formation.eda.order.api.OrderQueryController;
+import com.formation.eda.order.api.ProjectionAdminController;
 import com.formation.eda.order.application.AdvanceOrderService;
+import com.formation.eda.order.application.OrderEventAppender;
+import com.formation.eda.order.application.ProjectionRebuildService;
+import com.formation.eda.order.application.EventSourcedOrders;
+import com.formation.eda.order.application.OrderProjector;
 import com.formation.eda.order.application.PlaceOrderService;
+import com.formation.eda.order.domain.OrderEventStore;
 import com.formation.eda.order.domain.OrderSagaStore;
+import com.formation.eda.order.domain.OrderSummaryStore;
 import com.formation.eda.order.infrastructure.persistence.OrderRepository;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -99,6 +107,25 @@ class OrderServiceApplicationTest {
         // Vient de common-kafka par @Import, pas d'un scan de composants : un @Component y
         // serait invisible depuis com.formation.eda.order (constate en deplacant la classe).
         assertThat(eventPublisher).isNotNull();
+    }
+
+    @Test
+    @DisplayName("les deux cotes de la phase 8 sont cables, et le cote lecture est SEUL sur le GET")
+    void bothSidesOfPhaseEightAreWiredIn() {
+        // L'event store et le repli (P8-T1 a P8-T3), la projection et son projecteur (P8-T4), et
+        // le controleur de lecture (P8-T5). Une configuration ne se compile pas : sans cette
+        // assertion, retirer un @Bean ne casserait rien avant le premier appel.
+        assertThat(context.getBean(OrderEventStore.class)).isNotNull();
+        assertThat(context.getBean(EventSourcedOrders.class)).isNotNull();
+        assertThat(context.getBean(OrderSummaryStore.class)).isNotNull();
+        assertThat(context.getBean(OrderProjector.class)).isNotNull();
+        assertThat(context.getBean(OrderQueryController.class)).isNotNull();
+        assertThat(context.getBean(ProjectionRebuildService.class)).isNotNull();
+        assertThat(context.getBean(ProjectionAdminController.class)).isNotNull();
+        // Le point unique par lequel l'histoire se remplit. Une configuration ne se compile pas :
+        // sans cette assertion, retirer son @Bean laisserait le contexte demarrer, et l'event
+        // store se vider de tout evenement a venir sans qu'un seul test ne change de couleur.
+        assertThat(context.getBean(OrderEventAppender.class)).isNotNull();
     }
 
     @Test

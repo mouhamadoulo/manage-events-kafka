@@ -22,11 +22,13 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 /**
  * L'etat de la saga contre un vrai Postgres.
@@ -118,9 +120,14 @@ class JdbcOrderSagaStoreIT {
                 .sql("select script from flyway_schema_history order by installed_rank")
                 .query(String.class).list();
 
+        // Liste EXACTE, et non `contains` : c'est ce qui fait que l'ajout d'une migration passe par
+        // une decision. V103 (P8-T1) a bien fait echouer ce test, ce qui est son travail — une
+        // migration apparue sans qu'on la remarque est exactement ce qu'on ne veut pas.
         assertThat(applied).containsExactly(
                 "V1__processed_event.sql", "V2__outbox.sql",
-                "V100__orders.sql", "V101__order_saga.sql", "V102__order_correlation.sql");
+                "V100__orders.sql", "V101__order_saga.sql", "V102__order_correlation.sql",
+                "V103__order_events.sql", "V104__order_summary.sql",
+                "V105__order_snapshot.sql");
     }
 
     @Test
@@ -204,13 +211,16 @@ class JdbcOrderSagaStoreIT {
         // BLOQUE jusqu'au commit du premier. Une doublure en memoire n'a aucun moyen de bloquer.
         givenOrder("order-5", OrderStatus.PENDING_STOCK, "SKU-A");
 
-        // Le premier tient le verrou pendant cette duree avant de committer. Elle est ce qui rend
-        // le test DETERMINISTE : sans elle, le premier pourrait committer avant que le second ne
-        // demande le verrou, et le test passerait sans avoir rien prouve.
-        long holdMillis = 600;
-
+        // Le premier garde le verrou jusqu'a ce que le second soit OBSERVE bloque dessus. Il y
+        // avait ici une duree fixe de 600 ms, et deux assertions batiees sur elle : la premiere
+        // exigeait que le second ait attendu plus de 300 ms. Les deux mesuraient la machine. Sur
+        // un poste charge, le second peut mettre 500 ms a demander son verrou et n'attendre que
+        // 100 ms — le test echoue alors sur une propriete parfaitement respectee ; a l'inverse,
+        // allonger la duree ne fait que rendre l'echec plus rare, jamais impossible. Postgres
+        // publie le fait cherche : un backend bloque porte wait_event_type = 'Lock'.
         CountDownLatch firstHoldsTheLock = new CountDownLatch(1);
         AtomicReference<OrderStatus> seenBySecond = new AtomicReference<>();
+        AtomicBoolean secondWasReallyBlocked = new AtomicBoolean();
         AtomicLong secondWaitedMillis = new AtomicLong();
         AtomicInteger advanced = new AtomicInteger();
         AtomicReference<Exception> failure = new AtomicReference<>();
@@ -225,7 +235,8 @@ class JdbcOrderSagaStoreIT {
                 assertThat(saga).isPresent();
                 firstHoldsTheLock.countDown();
 
-                Thread.sleep(holdMillis);
+                await().atMost(Duration.ofSeconds(10)).until(() -> backendsBlockedOnALock() >= 1);
+                secondWasReallyBlocked.set(true);
                 if (locking.advance("order-5", OrderStatus.PENDING_STOCK,
                         OrderStatus.PENDING_SHIPMENT)) {
                     advanced.incrementAndGet();
@@ -268,9 +279,13 @@ class JdbcOrderSagaStoreIT {
         t2.join(20_000);
 
         assertThat(failure.get()).isNull();
-        assertThat(secondWaitedMillis.get())
-                .as("le second doit avoir ATTENDU le verrou, pas lu un instantane obsolete")
-                .isGreaterThan(holdMillis / 2);
+        assertThat(secondWasReallyBlocked.get())
+                .as("le second doit avoir ETE BLOQUE sur le verrou, pas lu un instantane obsolete")
+                .isTrue();
+        // La duree n'est plus une assertion : elle reste journalisee, parce qu'elle renseigne sur
+        // la machine, et sur rien d'autre.
+        assertThat(secondWaitedMillis.get()).as("duree d'attente mesuree, a titre indicatif")
+                .isNotNegative();
         assertThat(seenBySecond.get())
                 .as("il voit l'etat APRES le commit du premier")
                 .isEqualTo(OrderStatus.PENDING_SHIPMENT);
@@ -278,6 +293,22 @@ class JdbcOrderSagaStoreIT {
                 .as("une seule transition appliquee")
                 .isEqualTo(1);
         assertThat(statusOf("order-5")).isEqualTo(OrderStatus.PENDING_SHIPMENT);
+    }
+
+    /**
+     * Le nombre de backends de cette base qui attendent un verrou, le notre exclu.
+     *
+     * <p>Une duree d'attente mesure la machine ; {@code pg_stat_activity} mesure le verrou. C'est
+     * la difference entre un test qui espere sa premisse et un test qui l'etablit.
+     */
+    private long backendsBlockedOnALock() {
+        return jdbc.sql("""
+                        select count(*) from pg_stat_activity
+                         where datname = current_database()
+                           and pid <> pg_backend_pid()
+                           and wait_event_type = 'Lock'
+                        """)
+                .query(Long.class).single();
     }
 
     @Test

@@ -1,0 +1,85 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "StockStateChanged",
+  "description": "L'etat du stock d'un article apres un mouvement : un ETAT absolu, et non un delta. Circule sur un topic COMPACTE, ou le dernier record d'un SKU est son stock courant.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "envelope",
+    "sku",
+    "available",
+    "reserved"
+  ],
+  "properties": {
+    "envelope": {
+      "$ref": "#/definitions/EventEnvelope"
+    },
+    "sku": {
+      "description": "Article concerne. Cle de partition ET cle de COMPACTION : c'est elle qui decide quels records s'effacent les uns les autres.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "available": {
+      "description": "Ce qu'on peut encore promettre, apres le mouvement. Zero est un etat normal, pas une absence.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "reserved": {
+      "description": "Ce qui est promis mais pas encore expedie, apres le mouvement.",
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "definitions": {
+    "EventEnvelope": {
+      "description": "Enveloppe technique commune a tous les evenements (cf. CLAUDE.md §4).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "eventId",
+        "eventType",
+        "occurredAt",
+        "correlationId",
+        "aggregateId",
+        "version"
+      ],
+      "properties": {
+        "eventId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "eventType": {
+          "type": "string",
+          "minLength": 1
+        },
+        "occurredAt": {
+          "description": "Instant du fait metier, en ISO-8601 UTC. Distinct du timestamp Kafka du record.",
+          "type": "string",
+          "format": "date-time"
+        },
+        "correlationId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "causationId": {
+          "description": "eventId de la cause. NULL sur un amorcage du topic : une photographie de la base ne prolonge aucune affaire. Renseigne quand l'etat suit un mouvement de la saga.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "aggregateId": {
+          "description": "Le SKU, et non la commande : l'agregat de cet evenement est l'article.",
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "description": "Version du CONTRAT de l'evenement, pas la sequence de l'agregat.",
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    }
+  }
+}

@@ -18,15 +18,18 @@ import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
@@ -278,6 +281,7 @@ class JdbcInventoryLedgerIT {
         CountDownLatch firstHoldsTheLock = new CountDownLatch(1);
         CountDownLatch firstCommitted = new CountDownLatch(1);
         AtomicInteger availableSeenBySecond = new AtomicInteger(-1);
+        AtomicBoolean secondWasReallyBlocked = new AtomicBoolean();
         AtomicReference<Exception> failure = new AtomicReference<>();
 
         Thread first = new Thread(() -> {
@@ -287,8 +291,18 @@ class JdbcInventoryLedgerIT {
                 new JdbcInventoryLedger(scoped).lockAvailable(List.of("SKU-RARE"));
                 new JdbcInventoryLedger(scoped).reserve("SKU-RARE", 1);
                 firstHoldsTheLock.countDown();
-                // On garde le verrou le temps que l'autre tente sa lecture.
-                Thread.sleep(600);
+
+                // WHY attendre l'etat de verrou plutot que dormir. Il y avait ici un
+                // Thread.sleep(600), cense « garder le verrou le temps que l'autre tente sa
+                // lecture ». Son defaut n'etait pas la lenteur : c'est que le test passait AUSSI
+                // quand la seconde transaction arrivait APRES le commit — elle lisait alors zero
+                // pour une tout autre raison, et l'assertion finale restait vraie. Autrement dit
+                // la premisse du test, « la seconde a attendu », n'etait jamais verifiee, et
+                // aucune duree ne peut la verifier : elle mesure la machine, pas le verrou.
+                // Postgres, lui, publie le fait — un backend bloque porte
+                // wait_event_type = 'Lock'. On attend donc ce fait, puis on commite.
+                await().atMost(Duration.ofSeconds(10)).until(() -> backendsBlockedOnALock() >= 1);
+                secondWasReallyBlocked.set(true);
                 connection.commit();
                 firstCommitted.countDown();
             } catch (Exception e) {
@@ -322,6 +336,9 @@ class JdbcInventoryLedgerIT {
         second.join(15_000);
 
         assertThat(failure.get()).isNull();
+        assertThat(secondWasReallyBlocked.get())
+                .as("la seconde doit avoir ETE BLOQUEE sur le verrou, pas arrivee apres le commit")
+                .isTrue();
         // La seconde a attendu, et a vu le stock APRES la premiere : zero. Elle publiera donc un
         // StockUnavailable, ce qui est la verite.
         assertThat(availableSeenBySecond.get())
@@ -329,6 +346,22 @@ class JdbcInventoryLedgerIT {
                 .isZero();
         assertThat(jdbc.sql("select available from stock where sku = 'SKU-RARE'")
                 .query(Integer.class).single()).isZero();
+    }
+
+    /**
+     * Le nombre de backends de cette base qui attendent un verrou, le notre exclu.
+     *
+     * <p>C'est la seule facon d'observer « l'autre transaction est bloquee » sans la deviner : une
+     * duree d'attente mesure la machine, {@code pg_stat_activity} mesure le verrou.
+     */
+    private long backendsBlockedOnALock() {
+        return jdbc.sql("""
+                        select count(*) from pg_stat_activity
+                         where datname = current_database()
+                           and pid <> pg_backend_pid()
+                           and wait_event_type = 'Lock'
+                        """)
+                .query(Long.class).single();
     }
 
     @Test

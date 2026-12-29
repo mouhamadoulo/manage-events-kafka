@@ -12,10 +12,13 @@ import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.kafka.core.ConsumerFactory;
+import com.formation.eda.kafka.observability.ProducerFactoryMetrics;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.kafka.core.DefaultKafkaProducerFactory;
 import org.springframework.kafka.core.KafkaOperations;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.core.ProducerFactory;
+import org.springframework.kafka.transaction.KafkaTransactionManager;
 import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
 import org.springframework.kafka.listener.ConsumerRecordRecoverer;
 import org.springframework.kafka.listener.DefaultErrorHandler;
@@ -223,7 +226,26 @@ public class ConsumerReliabilityConfiguration {
      */
     @Bean
     KafkaTemplate<String, Object> eventDltTemplate(ProducerFactory<?, ?> producerFactory) {
-        return new KafkaTemplate<>(typedProducer(producerFactory));
+        KafkaTemplate<String, Object> template = new KafkaTemplate<>(typedProducer(producerFactory));
+        // WHY allowNonTransactional, ajoute en P7-T1. Ce template est le SEUL a recevoir la
+        // fabrique de Boot elle-meme ; les deux autres (byteArrayDltTemplate ici,
+        // outboxKafkaTemplate dans OutboxConfiguration) en recopient les proprietes par
+        // getConfigurationProperties(), qui ne contient PAS transactional.id — seul
+        // copyWithConfigurationOverride le reporte (verifie par javap -c). Des qu'un service pose
+        // spring.kafka.producer.transaction-id-prefix, ce template devient donc transactionnel
+        // (KafkaTemplate lit producerFactory.transactionCapable() au constructeur) et toute
+        // publication en DLT hors transaction leve « No transaction is in process ». La mecanique
+        // de fiabilite de la phase 4 s'arreterait, et sur le chemin meme qui doit sauver les
+        // messages.
+        //
+        // WHY cela plutot qu'une fabrique non transactionnelle a part, comme byteArrayDltTemplate :
+        // allowNonTransactional ne fait que lever l'exigence d'une transaction, il n'empeche pas
+        // d'en REJOINDRE une. Un envoi en DLT depuis un listener transactionnel rejoint donc la
+        // transaction du conteneur — le record de DLT et le commit de l'offset deviennent
+        // atomiques, ce qui est exactement ce que la phase 7 cherche. Une fabrique a part
+        // l'interdirait, et un abandon republierait un doublon en DLT au reessai.
+        template.setAllowNonTransactional(true);
+        return template;
     }
 
     @SuppressWarnings("unchecked")
@@ -243,14 +265,49 @@ public class ConsumerReliabilityConfiguration {
      * reglages de fiabilite), en remplacant les seuls serialiseurs.
      */
     @Bean
-    KafkaTemplate<String, byte[]> byteArrayDltTemplate(ProducerFactory<?, ?> producerFactory) {
+    KafkaTemplate<String, byte[]> byteArrayDltTemplate(ProducerFactory<?, ?> producerFactory,
+            ObjectProvider<io.micrometer.core.instrument.MeterRegistry> meterRegistries,
+            @Value("${spring.application.name:eda}") String applicationName) {
         Map<String, Object> configs = new HashMap<>(producerFactory.getConfigurationProperties());
         configs.put(org.apache.kafka.clients.producer.ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG,
                 StringSerializer.class);
         configs.put(org.apache.kafka.clients.producer.ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG,
                 ByteArraySerializer.class);
+        ProducerFactoryMetrics.nameClient(configs, applicationName + "-dlt-bytes");
         this.byteArrayProducerFactory = new DefaultKafkaProducerFactory<>(configs);
-        return new KafkaTemplate<>(this.byteArrayProducerFactory);
+        // Meme raison que pour l'outbox : fabrique construite a la main, donc hors de portee du
+        // customizer de Boot. Celle-ci ne publie que sur echec de DESERIALISATION, donc ses
+        // metriques restent a zero en fonctionnement normal — et c'est la l'information utile.
+        ProducerFactoryMetrics.instrument(this.byteArrayProducerFactory, meterRegistries);
+
+        // WHY ce template doit suivre eventDltTemplate, ajoute en P7-T1 : le recoverer recoit une
+        // MAP des deux, et spring-kafka exige qu'ils s'accordent — sinon le contexte ne demarre
+        // plus du tout, sur « All templates must have the same setting for transactional ».
+        // Constate : des que le service pose transaction-id-prefix, eventDltTemplate devient
+        // transactionnel (il partage la fabrique de Boot) et celui-ci ne l'est pas, puisque
+        // getConfigurationProperties() ne contient pas transactional.id.
+        //
+        // WHY un prefixe DISTINCT et non celui du service : le suffixe est un compteur PAR
+        // fabrique (DefaultTransactionIdSuffixStrategy en declare un chacune). Deux fabriques du
+        // meme prefixe mintent donc toutes deux le suffixe 0, donc le MEME transactional.id, et se
+        // barrierent mutuellement — c'est la collision decrite dans l'application.yml du service,
+        // mais a l'interieur d'une seule JVM.
+        //
+        // WHY AVANT de construire le template : KafkaTemplate lit transactionCapable() dans son
+        // CONSTRUCTEUR et le fige (javap : getfield transactionIdPrefix, putfield transactional).
+        // Poser le prefixe apres laisse donc un template non transactionnel sur une fabrique
+        // transactionnelle — et l'erreur qu'on recoit est celle du recoverer, qui ne designe ni
+        // ce bean ni l'ordre des deux lignes.
+        String prefix = producerFactory.getTransactionIdPrefix();
+        if (prefix != null) {
+            this.byteArrayProducerFactory.setTransactionIdPrefix(prefix + "dlt-");
+        }
+
+        KafkaTemplate<String, byte[]> template = new KafkaTemplate<>(this.byteArrayProducerFactory);
+        if (prefix != null) {
+            template.setAllowNonTransactional(true);
+        }
+        return template;
     }
 
     /**
@@ -345,6 +402,19 @@ public class ConsumerReliabilityConfiguration {
     }
 
     /**
+     * Garde-fou de lecture transactionnelle (P7-T3).
+     *
+     * <p>Declare dans cette configuration, donc present dans les cinq services de la saga : un
+     * record abandonne par le producteur transactionnel d'un service est ecrit dans un topic que
+     * d'AUTRES services consomment, et seul leur {@code isolation.level} decide s'ils le voient.
+     */
+    @Bean
+    ConsumerIsolationLevelValidator consumerIsolationLevelValidator(
+            ObjectProvider<ConsumerFactory<?, ?>> consumerFactory) {
+        return new ConsumerIsolationLevelValidator(consumerFactory::getObject);
+    }
+
+    /**
      * Ordonnanceur dedie a la reprise des partitions mises en pause.
      *
      * <p>WHY un bean a nous et non le {@code TaskScheduler} de Boot : Boot n'en configure un que
@@ -428,14 +498,58 @@ public class ConsumerReliabilityConfiguration {
     ConcurrentKafkaListenerContainerFactory<String, Object> retryContainerFactory(
             ConsumerFactory<?, ?> consumerFactory,
             @Qualifier("retryErrorHandler") DefaultErrorHandler retryErrorHandler,
-            IdempotentRecordInterceptor idempotentRecordInterceptor) {
+            IdempotentRecordInterceptor idempotentRecordInterceptor,
+            ObjectProvider<KafkaTransactionManager<?, ?>> kafkaTransactionManager) {
 
         ConcurrentKafkaListenerContainerFactory<String, Object> factory =
                 new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(typed(consumerFactory));
         factory.setCommonErrorHandler(retryErrorHandler);
         factory.setRecordInterceptor(idempotentRecordInterceptor);
+        // Les etages de retry republient vers l'etage suivant ou la DLT : ils produisent, donc ils
+        // ont la meme raison que le topic principal d'etre transactionnels.
+        applyProducerTransaction(factory, kafkaTransactionManager);
         return factory;
+    }
+
+    /**
+     * Fait executer le listener <b>dans</b> une transaction de producteur, quand le service en a un.
+     *
+     * <p>C'est ce reglage, et lui seul, qui met les <b>offsets</b> dans la transaction : le
+     * conteneur appelle {@code sendOffsetsToTransaction()} a chaque acquittement, garde par un
+     * {@code ifnull} sur son champ {@code producer} (verifie par {@code javap -c} sur
+     * {@code KafkaMessageListenerContainer$ListenerConsumer}), et ce producteur vient du
+     * gestionnaire Kafka-aware. « Consommer » et « produire » deviennent alors un seul acte : un
+     * abandon laisse l'offset non commite, donc le record est redistribue, et le record republie
+     * en DLT n'est jamais livre a un lecteur {@code read_committed}.
+     *
+     * <p><b>WHY {@code setKafkaAwareTransactionManager} et non {@code setTransactionManager}</b> :
+     * les deux setters existent sur {@code ContainerProperties}, et le second accepte n'importe
+     * quel {@code PlatformTransactionManager}. Y poser le gestionnaire JDBC compile, demarre, et
+     * donne un tout AUTRE pattern — une transaction de base autour du listener, les offsets
+     * commites normalement a cote, sans aucune atomicite entre les deux. Aucune erreur ne le
+     * signale.
+     *
+     * <p><b>WHY conditionnel</b> : cette classe est importee par les CINQ services de la saga, et
+     * un seul pose {@code transaction-id-prefix}. Ailleurs le bean n'existe meme pas (il est
+     * {@code @ConditionalOnProperty}), et l'exiger empecherait ces services de demarrer.
+     *
+     * <p><b>Ce qui n'est PAS couvert, et ne peut pas l'etre.</b> L'ecriture en base du listener
+     * reste dans sa propre transaction JDBC, imbriquee dans celle-ci : elle commite <b>avant</b> la
+     * transaction Kafka. Entre les deux commits, une panne laisse la base ecrite et l'offset non
+     * commite, donc le record est redistribue — c'est la table {@code processed_event}, et elle
+     * seule, qui empeche l'effet de se reproduire. L'« exactly-once » de Kafka ne couvre que Kafka ;
+     * la couture avec une autre ressource reste un « best effort 1PC », et c'est pourquoi l'outbox
+     * ne disparait pas pour autant.
+     */
+    private static void applyProducerTransaction(
+            ConcurrentKafkaListenerContainerFactory<String, Object> factory,
+            ObjectProvider<KafkaTransactionManager<?, ?>> kafkaTransactionManager) {
+
+        KafkaTransactionManager<?, ?> manager = kafkaTransactionManager.getIfAvailable();
+        if (manager != null) {
+            factory.getContainerProperties().setKafkaAwareTransactionManager(manager);
+        }
     }
 
     /**
@@ -466,13 +580,17 @@ public class ConsumerReliabilityConfiguration {
     ConcurrentKafkaListenerContainerFactory<String, Object> mainContainerFactory(
             ConsumerFactory<?, ?> consumerFactory,
             DefaultErrorHandler mainErrorHandler,
-            IdempotentRecordInterceptor idempotentRecordInterceptor) {
+            IdempotentRecordInterceptor idempotentRecordInterceptor,
+            ObjectProvider<KafkaTransactionManager<?, ?>> kafkaTransactionManager) {
 
         ConcurrentKafkaListenerContainerFactory<String, Object> factory =
                 new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(typed(consumerFactory));
         factory.setCommonErrorHandler(mainErrorHandler);
         factory.setRecordInterceptor(idempotentRecordInterceptor);
+        // P7-T2 : le listener tourne dans une transaction de producteur, donc son offset est
+        // commite PAR cette transaction (cf. applyProducerTransaction).
+        applyProducerTransaction(factory, kafkaTransactionManager);
         return factory;
     }
 

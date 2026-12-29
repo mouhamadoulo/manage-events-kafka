@@ -2,11 +2,13 @@ package com.formation.eda.inventory.application;
 
 import com.formation.eda.events.Topics;
 import com.formation.eda.events.inventory.StockReleased;
+import com.formation.eda.events.inventory.StockStateChanged;
 import com.formation.eda.events.order.OrderCancelled;
 import com.formation.eda.inventory.domain.InventoryLedger;
 import com.formation.eda.inventory.domain.OrderLineSnapshot;
 import com.formation.eda.inventory.domain.OrderLinesProjection;
 import com.formation.eda.inventory.domain.Reservation;
+import com.formation.eda.inventory.domain.StockState;
 import com.formation.eda.kafka.outbox.OutboxWriter;
 import com.formation.eda.kafka.reliability.TransientProcessingException;
 import org.slf4j.Logger;
@@ -121,11 +123,17 @@ public class ReleaseStockService {
         }
 
         for (OrderLineSnapshot line : ordered(orderLines)) {
-            ledger.release(line.sku(), line.quantity());
+            StockState state = ledger.release(line.sku(), line.quantity());
             // Meme transaction que le mouvement de stock : un stock rendu dont l'evenement
             // manquerait serait une compensation que personne ne pourrait constater.
             outbox.write(Topics.INVENTORY_EVENTS, StockReleased.causedBy(
                     cancelled.envelope(), orderId, line.sku(), line.quantity()));
+            // Et l'ETAT d'apres, sur le topic compacte (P9-T10). Une liberation est le cas ou la
+            // difference se voit le mieux : le delta seul ne vaut que si l'on a vu la reservation
+            // qu'il annule, et sept jours de retention ne le garantissent pas — la position de
+            // P9-T3 passe sous zero exactement la.
+            outbox.write(Topics.INVENTORY_STATE, StockStateChanged.causedBy(
+                    cancelled.envelope(), state.sku(), state.available(), state.reserved()));
         }
 
         // WARN et non INFO : rendre du stock est un mouvement d'inventaire. Il est normal, mais

@@ -4,6 +4,7 @@ import com.formation.eda.notification.application.EventCounters;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.env.Environment;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.Map;
@@ -46,7 +47,19 @@ public class StatsController {
         return new Stats(model, groupId, port, counters.receivedCount(), counters.countsByPartition());
     }
 
-    @GetMapping("/stats/reset")
+    /**
+     * WHY {@code POST} et non {@code GET} : cette methode <b>change un etat</b>. Un GET qui mute
+     * n'est pas seulement incorrect au sens de HTTP — il est declenchable par une simple balise
+     * {@code <img src="http://localhost:8095/stats/reset">} sur n'importe quelle page ouverte dans
+     * un navigateur de cette machine. Aucun formulaire, aucun script, et aucune protection CSRF
+     * classique ne couvre un GET : c'est la methode qui est fausse, pas le jeton qui manque.
+     * Le service est lie au loopback (CLAUDE.md §1), ce qui limite la portee sans supprimer le
+     * defaut, puisque le navigateur du developpeur est precisement sur cette machine.
+     *
+     * <p>Les appelants sont a mettre a jour avec : {@code infra/experiments/p1-t7-deux-modeles.ps1}
+     * est le seul du depot.
+     */
+    @PostMapping("/stats/reset")
     public Map<String, String> reset() {
         counters.reset();
         return Map.of("status", "compteurs remis a zero");

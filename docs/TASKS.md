@@ -2,7 +2,7 @@
 
 **Source de vérité de l'avancement du projet.** Toute tâche terminée est cochée ici, datée, avec sa commande de vérification exécutée.
 
-Dernière mise à jour : **2026-12-19**
+Dernière mise à jour : **2026-12-29**
 
 ## Légende
 
@@ -27,15 +27,15 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 3 | Fiabilité producer | 6 | 6 | **terminée** |
 | 4 | Fiabilité consumer : retry, DLQ, idempotence | 8 | 8 | **terminée** |
 | 5 | Outbox transactionnel | 6 | 6 | **terminée** |
-| 6 | Saga chorégraphiée & compensation | 9 | 3 | **en cours** |
-| 7 | Transactions Kafka & exactly-once | 6 | 0 | à faire |
-| 8 | Event sourcing & CQRS | 9 | 0 | à faire |
-| 9 | Kafka Streams | 9 | 0 | à faire |
-| 10 | Stratégie de test | 7 | 0 | à faire |
-| 11 | Observabilité & exploitation | 8 | 0 | à faire |
-| 12 | Prod-readiness & sécurité | 8 | 0 | à faire |
+| 6 | Saga chorégraphiée & compensation | 9 | 9 | **terminée** |
+| 7 | Transactions Kafka & exactly-once | 6 | 6 | **terminée** |
+| 8 | Event sourcing & CQRS | 10 | 10 | **terminée** |
+| 9 | Kafka Streams | 10 | 10 | **terminée** |
+| 10 | Stratégie de test | 7 | 7 | **terminée** |
+| 11 | Observabilité & exploitation | 8 | 1 | **en cours** |
+| 12 | Prod-readiness & sécurité | 9 | 0 | à faire |
 | 13 | Synthèse & restitution | 5 | 0 | à faire |
-| | **Total** | **105** | **47** | |
+| | **Total** | **108** | **87** | |
 
 ---
 
@@ -867,12 +867,357 @@ Objectif : le cœur du fil rouge. Une transaction métier répartie sur 4 servic
 
 Objectif : comprendre ce que l'EOS couvre vraiment, et ce qu'il coûte.
 
-- [ ] **P7-T1** `KafkaTransactionManager` + `transactional.id` sur `inventory-service`.
-- [ ] **P7-T2** Pattern consume-process-produce atomique (offsets commités dans la transaction).
-- [ ] **P7-T3** `isolation.level=read_committed` côté consumers aval.
-- [ ] **P7-T4** **Expérience** : crash au milieu d'une transaction → vérifier qu'aucun aval ne voit le message abandonné.
-- [ ] **P7-T5** Mesurer le coût : débit avec et sans transactions.
-- [ ] **P7-T6** `docs/patterns/07-transactions-exactly-once.md` : pourquoi l'EOS ne couvre pas les effets de bord externes (mail, appel HTTP).
+- [x] **P7-T1** `KafkaTransactionManager` + `transactional.id` sur `inventory-service`. — 2026-12-22, commit [`fb5444a`](../../../commit/fb5444aa60e05adb1d211f792ce1861ffe6aae12)
+      **Une seule propriété, et cinq pièges** — dont le plus grave relevé par la revue de sécurité *après* le premier commit. `spring.kafka.producer.transaction-id-prefix` suffit à tout : Boot
+      auto-configure alors un `KafkaTransactionManager`, son bean étant `@ConditionalOnProperty` sur cette clé exacte
+      (vérifié par `javap -v` sur `KafkaAutoConfiguration`). Les deux livrables de la tâche sont donc **une ligne** —
+      et c'est tout ce qui est simple dans cette tâche.
+
+      **Piège 1 — le contexte ne démarre plus.** `eventDltTemplate` reçoit la fabrique de Boot *elle-même*, donc il
+      devient transactionnel avec elle ; `byteArrayDltTemplate` et `outboxKafkaTemplate` recopient par
+      `getConfigurationProperties()`, qui ne rend **pas** `transactional.id` (seul `copyWithConfigurationOverride` le
+      reporte, et c'est le *constructeur* de `DefaultKafkaProducerFactory` qui lit la clé, appelle
+      `setTransactionIdPrefix`, puis la retire de la map). Le `DeadLetterPublishingRecoverer` reçoit une map des deux
+      templates et refuse le désaccord : `IllegalArgumentException: All templates must have the same setting for
+      transactional`, levée à la création du bean — **aucun** test du service ne passait plus. Le framework attrape donc
+      le défaut, franchement, ce qui vaut mieux qu'une DLT muette en production.
+
+      **Piège 2 — le remède évident est le mauvais.** Rendre `eventDltTemplate` non transactionnel à son tour (une
+      fabrique à part, comme la binaire) ferait démarrer le contexte et interdirait à la publication en DLT de
+      **rejoindre** une transaction de conteneur : en P7-T2, un abandon republierait un doublon en DLT au réessai. Retenu
+      à la place : les deux templates transactionnels, `setAllowNonTransactional(true)` des deux côtés — cela ne lève que
+      l'*exigence* d'une transaction, pas la possibilité d'en rejoindre une, donc le rejeu depuis `/admin/dlt/replay`
+      continue de fonctionner hors transaction.
+
+      **Piège 3 — même préfixe, barrièrement mutuel, dans une seule JVM.** Le suffixe de `transactional.id` est tiré par
+      un `DefaultTransactionIdSuffixStrategy` **par fabrique**, donc deux fabriques du même préfixe mintent toutes deux
+      `prefix-0` : la seconde à appeler `initTransactions()` barrière la première. D'où `inventory-tx-dlt-` pour la DLT
+      binaire, distinct de `inventory-tx-` du service, et un test qui l'assert.
+
+      **Piège 4 — l'ordre de deux lignes.** `KafkaTemplate` lit `transactionCapable()` dans son **constructeur** et le
+      fige. Poser le préfixe sur la fabrique *après* avoir construit le template laisse un template non transactionnel
+      sur une fabrique transactionnelle — et le message reçu est celui du recoverer, qui ne désigne ni ce bean ni l'ordre.
+      Payé une fois ici.
+
+      **Piège 5 — le plus grave, et le seul que le framework ne signale pas.**
+      `DataSourceTransactionManagerAutoConfiguration` est `@ConditionalOnMissingBean(TransactionManager.class)` :
+      l'apparition du `KafkaTransactionManager` l'avait **désactivée**. Le contexte ne contenait plus **qu'un seul**
+      gestionnaire, celui de Kafka, et `context.getBean(PlatformTransactionManager.class)` le rendait. Or tous les
+      `@Transactional` du dépôt sont non qualifiés : chaque instruction SQL de `reserve()` serait partie en
+      **auto-commit** à l'intérieur d'une transaction de producteur Kafka. Le mouvement de stock et sa ligne d'outbox
+      n'auraient plus été écrits ensemble — la propriété même pour laquelle le pattern existe — et les verrous
+      `for update` auraient été relâchés à chaque instruction. Aucune erreur, aucun log, et **aucun test ne pouvait le
+      voir** : les tests unitaires appellent les services sans proxy Spring, donc sans transaction du tout, et les tests
+      d'intégration de l'outbox vivent dans `order-service`, qui n'est pas transactionnel. Le javadoc de
+      `PersistenceConfiguration` continuait pendant ce temps d'affirmer que les quatre tables sont écrites dans une
+      seule transaction : la documentation est devenue fausse sans qu'une ligne ne change. Remède :
+      `@Bean @Primary JdbcTransactionManager transactionManager(DataSource)` dans le service — le
+      `KafkaTransactionManager` reste présent et injectable par son nom pour P7-T2. Et comme le défaut se représentera
+      **à chaque service** qui deviendra transactionnel, `DatabaseTransactionManagerValidator` (`SmartLifecycle`
+      phase 0, dans `common-kafka`) lève au démarrage si le gestionnaire par défaut est celui de Kafka alors qu'une
+      `DataSource` existe, ou si plusieurs coexistent sans `@Primary` — ce dernier cas échouerait sinon au premier
+      événement consommé, sur `NoUniqueBeanDefinitionException`. Commit `1645b41`.
+
+      **Ce que le test de comportement a coûté, et appris.** `KafkaTransactionTest` (broker embarqué) a produit **deux
+      conclusions fausses sur Kafka** avant d'être juste. Le lecteur ne faisait qu'un `poll()`, donc ne rendait que le
+      premier lot : le record abandonné semblait absent, ce qui a d'abord fait conclure que `abortTransaction()` jette
+      le lot avant l'envoi, puis qu'un `flush()` est nécessaire — et ajouter ce `flush()` faisait **passer** le test,
+      donc confirmait la mauvaise explication. Le lecteur boucle maintenant jusqu'à `endOffsets`. Fait vérifié : un
+      record abandonné **est écrit**, sans aucun `flush`, et seul `isolation.level` du consumer le cache. Observation
+      non expliquée, laissée telle quelle : avec une transaction commitée qui le précède dans le même test, le record
+      abandonné n'était toujours pas visible en `read_uncommitted` après 20 s — ce test reste donc seul dans son test et
+      n'assert comme *garantie* que l'absence en `read_committed`.
+
+      **Tension d'architecture à trancher en P7-T2.** `inventory-service` publie par l'**outbox**, donc une transaction
+      Kafka ne peut pas englober son écriture Postgres, et son listener ne produit rien directement. Le seul vrai
+      consume-process-produce de ce dépôt est le chemin de **republication** (étages de retry, DLT). Le périmètre de
+      P7-T2 est donc un choix à faire explicitement, pas une évidence — et découvrir que cette architecture laisse à
+      l'EOS très peu à couvrir est précisément la leçon de P7-T6.
+
+      *Vérif* : `./mvnw clean verify` → **BUILD SUCCESS**, `Total time: 02:45 min`,
+      **337 tests, 0 échec** sur les 9 modules (common-events 71, common-kafka 121, order 38, payment 27, inventory 31,
+      shipping 11, notification 37, analytics 1). Deux sabotages, chacun rejoué sur le code final. Propriété
+      `transaction-id-prefix` commentée → **4 échecs**
+      de câblage (`theProducerIsTransactionalWithTheConfiguredPrefix`,
+      `bootAutoConfiguresTheTransactionManagerOnTheServiceFactory`,
+      `theDeadLetterTemplateToleratesNonTransactionalSends`,
+      `bothDeadLetterTemplatesAgreeOnTransactionalWithDistinctPrefixes`) **+ 3** sur `KafkaTransactionTest`. Bean
+      `@Primary JdbcTransactionManager` retiré → `ApplicationContextException: Failed to start bean
+      'databaseTransactionManagerValidator'`, **les 12 tests** du service en erreur, message nommant l'auto-commit et
+      `transaction-id-prefix`. Restaurations vérifiées après chacun. **Non vérifié** : les tests d'intégration Testcontainers et la vérification sur l'infra
+      réelle — le moteur Docker local répond `500 Internal Server Error` sur chaque appel de son API depuis le milieu de
+      cette tâche (`docker ps` ne rend plus la main), panne indépendante de ce changement.
+- [x] **P7-T2** Pattern consume-process-produce atomique (offsets commités dans la transaction). — 2026-12-24, commit [`fac68a9`](../../../commit/fac68a9bc6b43b93f1db6a03bb6cd95481eb5bca)
+      **Le périmètre est le vrai sujet de cette tâche.** Dans ce dépôt, un listener de la saga ne produit
+      *presque* rien : l'événement métier part par l'**outbox**, donc par une tâche ordonnancée, sur un autre
+      thread, hors de toute transaction du listener. La seule production qui vive réellement dans le cycle
+      consommer-traiter-produire est la **republication** — étage de retry suivant, ou DLT. C'est donc elle,
+      plus le commit d'offset, que cette tâche rend atomiques. Découvrir que cette architecture laisse à l'EOS
+      si peu à couvrir n'est pas un contretemps : c'est la leçon que P7-T6 doit écrire.
+
+      **Le câblage tient en un setter**, posé sur les deux fabriques de conteneurs
+      (`mainContainerFactory` et `retryContainerFactory`, les étages de retry republiant eux aussi) :
+      `getContainerProperties().setKafkaAwareTransactionManager(...)`. C'est ce réglage, et lui seul, qui met les
+      offsets dans la transaction — le conteneur appelle `sendOffsetsToTransaction()` à chaque acquittement,
+      gardé par un `ifnull` sur son champ `producer` (vérifié par `javap -c` sur
+      `KafkaMessageListenerContainer$ListenerConsumer`), et ce producteur vient du gestionnaire Kafka-aware.
+      Conséquence : un abandon laisse l'offset non commité, donc le record est redistribué, et le record
+      republié en DLT n'est jamais livré à un lecteur `read_committed`.
+
+      **Piège — les deux setters.** `ContainerProperties` expose aussi
+      `setTransactionManager(PlatformTransactionManager)`, qui accepte n'importe quel gestionnaire. Y poser celui
+      de la base compile, démarre et fonctionne, mais donne un **tout autre pattern** : une transaction de base
+      autour du listener, les offsets commités normalement à côté, aucune atomicité entre les deux. Rien ne
+      distingue les deux lignes à la lecture.
+
+      **Câblage conditionnel, et c'est structurel.** `ConsumerReliabilityConfiguration` est importée par les
+      **cinq** services de la saga, et un seul pose `transaction-id-prefix` ; ailleurs le bean
+      `kafkaTransactionManager` n'existe même pas, étant `@ConditionalOnProperty`. L'exiger empêcherait les quatre
+      autres de démarrer. D'où l'`ObjectProvider`, et un test **négatif** sur `payment-service` qui fige la
+      condition — sans lui, la prochaine main qui « simplifie » en injection directe casse quatre services.
+
+      **La limite, écrite noir sur blanc.** L'écriture en base du listener reste dans sa propre transaction JDBC,
+      imbriquée dans celle de Kafka : elle commite **avant** elle. Entre les deux commits, une panne laisse la base
+      écrite et l'offset non commité, donc le record redistribué — et c'est `processed_event`, elle seule, qui
+      empêche l'effet de se reproduire. L'exactly-once de Kafka ne couvre que Kafka ; la couture avec une autre
+      ressource reste un *best effort 1PC*. C'est précisément pourquoi l'outbox ne disparaît pas.
+
+      *Vérif* : `./mvnw clean verify` → **BUILD SUCCESS**, `Total time: 02:39 min`, **339 tests, 0 échec**
+      (common-events 71, common-kafka 121, order 38, payment 28, inventory 32, shipping 11, notification 37,
+      analytics 1). Test écrit avant l'implémentation : il échouait sur `expected ... to be same as` tant que le
+      setter n'était pas posé. Sabotage des deux appels à `applyProducerTransaction` → `inventory-service` en
+      échec sur `theListenerContainersRunInsideAProducerTransaction`, `payment-service` toujours vert — la
+      dissymétrie attendue. Restauration vérifiée (2 sites). **Non vérifié** : le comportement sur un vrai broker.
+      C'est l'objet de **P7-T4** (crash au milieu d'une transaction), et l'infra locale reste indisponible — le
+      moteur Docker répond `500` sur `_ping`, y compris à `docker compose up`.
+- [x] **P7-T3** `isolation.level=read_committed` côté consumers aval. — 2026-12-24, commit [`512f5fe`](../../../commit/512f5fe81cc5dcd1116ef2709f48d3b6a6bf5983)
+      **« Aval » ne veut pas dire ce qu'on croit.** `inventory-service` republie transactionnellement vers
+      `shop.order.events.v1.retry-N` et `shop.payment.events.v1.retry-N` — des topics qui ne sont pas à lui :
+      `shop.order.events.v1.retry-1` est consommé par **quatre** services (inventory, notification, payment,
+      shipping), chacun dans son groupe. Un service qui ne produit rien de transactionnel est donc quand même
+      lecteur d'un producteur transactionnel, et il le devient **sans qu'une ligne de son code ne change**. Le
+      raisonnement « ce service n'a pas de transactions, donc pas besoin de `read_committed` » est faux par
+      construction. D'où : les **cinq** services de la saga, pas le seul producteur.
+
+      **Pourquoi c'est la seule chose qui rende P7-T1 et P7-T2 observables.** Un record abandonné n'est pas effacé
+      du log : il y est écrit, et un marqueur d'abandon le cache — aux seuls lecteurs `read_committed`. Le défaut
+      de Kafka, et de Boot, est `read_uncommitted` : sans ce réglage, tout le travail des deux tâches précédentes
+      ne produit **aucune garantie observable**, et l'échec est parfaitement muet, rien ne distinguant un record
+      abandonné d'un record normal une fois passé au listener.
+
+      **Garde-fou plutôt que cinq assertions.** `ConsumerIsolationLevelValidator` (`SmartLifecycle` phase 0, dans
+      `common-kafka`, donc présent dans les cinq services) lit
+      `ConsumerFactory.getConfigurationProperties()` et refuse le démarrage si la valeur n'est pas
+      `read_committed`. Il lit la **fabrique**, pas le fichier : vérifier que la ligne est dans l'`application.yml`
+      ne prouverait que l'existence de la ligne, alors que ce qui compte est ce que le consumer reçoit après
+      liaison relâchée de Boot et après tout `spring.kafka.consumer.properties.*`. Comme pour
+      `RetryStageWiringValidator`, la fabrique est résolue **dans** `start()` via un `Supplier` et non injectée —
+      `DefaultLifecycleProcessor.doStart` démarre d'abord les dépendances déclarées, quelle que soit leur phase.
+
+      **Découverte au passage** : Boot émet **toujours** la clé `isolation.level`
+      (`KafkaProperties$IsolationLevel`, défaut `read-uncommitted`). Dans une application Boot, le défaut arrive
+      donc *explicitement* — un garde-fou qui n'aurait testé que l'absence de la clé n'aurait jamais rien vu.
+
+      **Portée assumée** : `analytics-service` est laissé de côté, n'étant encore qu'une coquille sans consumer ;
+      Kafka Streams règle cela par `processing.guarantee`, et c'est l'affaire de la phase 9. La preuve
+      *comportementale* de la garantie existe déjà depuis P7-T1 —
+      `KafkaTransactionTest.anAbortedRecordIsNeverDeliveredToCommittedReaders`, avec sa sentinelle commitée après
+      l'abandon pour que « ne contient pas » ne soit pas vrai d'une lecture qui n'a rien lu.
+
+      *Vérif* : phase **rouge** obtenue avant l'implémentation — le garde-fou posé, les services sans la propriété
+      refusent de démarrer (`order-service` : 8 tests, 8 erreurs,
+      `IllegalStateException: isolation.level vaut 'read_uncommitted', et doit valoir read_committed`), puis verts
+      une fois la propriété posée. `./mvnw clean verify` → **BUILD SUCCESS**, `Total time: 02:29 min`,
+      **344 tests, 0 échec** (common-events 71, common-kafka 126, order 38, payment 28, inventory 32, shipping 11,
+      notification 37, analytics 1). Sabotage sur `notification-service`, celui qui ne produit **rien** de
+      transactionnel et qu'on serait tenté d'exempter → 5 tests, 5 erreurs,
+      `Failed to start bean 'consumerIsolationLevelValidator'`, `shipping-service` resté vert dans le même run.
+      Restauration vérifiée. **Non vérifié** : le comportement sur un vrai broker (P7-T4), le moteur Docker
+      répondant toujours `500` sur `_ping`.
+- [x] **P7-T4** **Expérience** : crash au milieu d'une transaction → vérifier qu'aucun aval ne voit le message abandonné. — 2026-12-24, commit [`95cdb39`](../../../commit/95cdb39193eb53145fc3b99d4c35b83b63813948)
+      **Il y a DEUX façons de ne pas commiter, et les tutoriels n'en montrent qu'une.** C'est le résultat
+      principal de cette expérience, et il n'était pas prévu au départ.
+
+      - **L'abandon propre** (`abortTransaction`) écrit un *marqueur d'abandon*. Le dernier offset stable (LSO)
+        avance aussitôt, et un lecteur `read_committed` saute les records sans attendre une seconde.
+      - **Le vrai crash** laisse la transaction **ouverte**. Aucun marqueur n'est écrit. Le LSO reste collé
+        **avant** les records, et le lecteur `read_committed` n'est pas seulement privé d'eux : il est privé de
+        **tout ce qui les suit**, y compris d'un record **non transactionnel** écrit après par un autre
+        producteur. Ce dernier point est le plus parlant — un record commité par nature, invisible à cause de la
+        transaction ouverte d'un processus mort.
+
+      **Mesures, infra réelle** (`shop.lab.transactions.v1`, 1 partition, `transaction.timeout.ms` = 30 000) :
+
+      | Ce qui est écrit | `read_uncommitted` | `read_committed` |
+      |---|---|---|
+      | 3 records abandonnés proprement | visibles | **absents** |
+      | 1 sentinelle commitée juste après l'abandon | visible | **visible** — la lecture a bien dépassé leur offset |
+      | 3 records d'une transaction laissée ouverte, processus tué | visibles tout de suite | **absents, pour toujours** |
+      | 1 record **non transactionnel** écrit après ce crash | visible tout de suite | **retenu 23 s**, puis livré |
+
+      Les 3 records de la transaction ouverte restent invisibles **pour toujours** : le broker a écrit le marqueur
+      d'abandon à la place du producteur disparu. **Un crash ne fait pas perdre la garantie, il la fait
+      attendre** — et cette attente est le coût réel de l'EOS, celui que P7-T5 doit chiffrer.
+
+      **La sentinelle n'est pas un détail de confort.** « `read_committed` ne contient pas les records
+      abandonnés » serait vrai aussi d'une lecture qui n'a rien lu du tout. Un record commité *après* l'abandon,
+      et vu, est ce qui prouve que la lecture a dépassé leur offset. Même raisonnement que dans
+      `KafkaTransactionTest` depuis P7-T1.
+
+      **Outillage** : `LabTransactionController` (`@Profile("lab")`) produit les trois fins possibles d'une
+      transaction — `/commit`, `/abort`, et `/hang` qui la laisse ouverte et rend son propre PID pour qu'on
+      puisse tuer le processus pendant ce temps. Préfixe transactionnel distinct (deux fabriques qui partagent un
+      préfixe se barrièrent dans la même JVM) et topic de laboratoire à part : abandonner des records et laisser
+      une transaction pendante sur un topic métier y figerait le LSO et bloquerait les consumers
+      `read_committed` de la saga. Script : `infra/experiments/p7-t4-crash-transaction.ps1`.
+
+      **Deux pièges payés en chemin**, tous deux consignés dans `CLAUDE.md` §5.
+      `DefaultKafkaProducerFactory.createProducer()` appelle **déjà** `initTransactions()` quand la fabrique a un
+      préfixe transactionnel : le second appel levait, et l'endpoint répondait `500` avec un corps de réponse
+      **vide** — rien à lire ni dans la réponse ni dans un test, seuls la trace du service ou le bytecode
+      répondent. Et le processus **fils** de `spring-boot:run` ne peut pas être trouvé par le nom du module : le
+      plugin passe le classpath par un fichier `@argfile`, donc `inventory-service` n'apparaît nulle part dans sa
+      ligne de commande. Un « arrêt » déclaré réussi (`restants : 0`) a laissé le service répondre sur
+      `/actuator/health` — troisième occurrence de ce piège, et sa forme exacte cette fois.
+
+      *Vérif* : expérience menée sur l'infra réelle, **8 verdicts sur 8 au vert** (3 pour l'abandon propre,
+      5 pour le crash), déblocage mesuré à **23 s** pour un `transaction.timeout.ms` de 30 s.
+      `./mvnw clean verify` → **BUILD SUCCESS**, **346 tests, 0 échec**, et
+      `./mvnw clean verify -Pintegration` → **BUILD SUCCESS**, `Total time: 02:26 min`, **89 tests d'intégration
+      Testcontainers, 0 échec** sur 10 classes (inventory 16, payment 17, order 38 sur 6 classes, notification 10,
+      shipping 8) — ce qui **lève la réserve** ouverte en P7-T1 et P7-T2, où le moteur Docker rendait ces tests
+      impossibles. L'infra a d'abord dû être réparée : le
+      moteur Docker était mort depuis P7-T1, d'abord parce que le service WSL répondait
+      `RPC_S_CALL_FAILED`, puis parce que les arrêts forcés avaient laissé des sockets AF_UNIX orphelines que
+      plus rien ne pouvait supprimer (piège §5).
+- [x] **P7-T5** Mesurer le coût : débit avec et sans transactions. — 2026-12-25, commit [`6f99830`](../../../commit/6f9983056d9f02587df5dec89b161e3443d8d521)
+      **Une transaction coûte environ 2 ms, et ce coût ne dépend pas du nombre de records qu'elle
+      contient.** Tout le reste du tableau découle de cette seule phrase. Le coût est **fixe par
+      transaction** — un `AddPartitionsToTxn`, un `EndTxn`, et un marqueur de contrôle écrit par le
+      coordinateur **pour chaque partition touchée** — donc le coût *par record* est
+      `2 ms / txSize`. Citer « le débit avec transactions » sans dire combien de records il y a dans
+      une transaction, c'est citer un nombre au hasard entre 507 et 256 410.
+
+      **Mesures, infra réelle** (`shop.lab.throughput.v1`, 3 partitions, 20 000 records par essai,
+      valeur de 200 octets, compression désactivée, 1 essai d'échauffement + 3 essais mesurés) :
+
+      | Scénario | `acks` | idempotence | tx / essai | médiane msg/s | dispersion | coût vs témoin |
+      |---|---|---|---|---|---|---|
+      | `PLAIN` | `1` | non | — | **250 000** | 37 % | — |
+      | `IDEMPOTENT` *(témoin)* | `all` | oui | — | **253 164** | 10 % | — |
+      | `TRANSACTIONAL` txSize=1 | `all` | oui | 20 000 | **507** | 14 % | **−99,8 %** |
+      | `TRANSACTIONAL` txSize=10 | `all` | oui | 2 000 | **4 903** | 19 % | **−98 %** |
+      | `TRANSACTIONAL` txSize=100 | `all` | oui | 200 | **46 838** | 2 % | **−81 %** |
+      | `TRANSACTIONAL` txSize=1000 | `all` | oui | 20 | **256 410** | 45 % | **0 %**, dans le bruit |
+
+      Le coût par transaction déduit de la pente est remarquablement plat : **1,85 ms** (txSize=1,
+      20 000 transactions en 36 999 ms), **1,90 ms** (txSize=10), **2,13 ms** (txSize=100). À
+      txSize=1000 il n'est plus mesurable : 20 transactions × 2 ms = 40 ms à comparer aux ~79 ms que
+      coûtent déjà les 20 000 records eux-mêmes.
+
+      **Le point d'équilibre se calcule.** Un record coûte `1 / 253 164 s` = **3,95 µs** ; l'en-tête
+      d'une transaction coûte `2 000 µs / txSize` par record. Les deux s'égalisent à
+      **txSize ≈ 500**. Au-delà, les transactions sont gratuites ; en deçà, elles dominent tout.
+      Ce seuil n'est pas une curiosité : la saga commite **une transaction par lot de poll**, et
+      `max.poll.records` vaut **500** par défaut — personne ne l'a réglé dans ce dépôt. Le pattern
+      consume-process-produce de P7-T2 tombe donc, par accident de configuration, exactement au
+      point où l'EOS cesse de se payer. **Une transaction par événement** — le réflexe naturel quand
+      on veut « être sûr » — plafonnerait le service à **507 msg/s**, soit 500 fois moins.
+
+      **« Sans transactions » ne désigne pas un scénario, mais deux, et c'est la décision de méthode
+      la plus importante de cette tâche.** Un producteur transactionnel **force**
+      `enable.idempotence=true`, donc `acks=all`, `retries>0` et `max.in.flight<=5`. Comparer un
+      producteur transactionnel à un producteur par défaut aurait donc mis sur le dos des
+      transactions le coût de la **durabilité** et de la **déduplication**. D'où un témoin
+      (`IDEMPOTENT`) qui ne diffère de `TRANSACTIONAL` que par les transactions, et un plancher
+      (`PLAIN`) pour voir ce que la durabilité coûte séparément. Réponse : **rien de mesurable ici**
+      — 250 000 contre 253 164 msg/s, soit moins que la dispersion de `PLAIN` lui-même. **C'est un
+      résultat local, pas une vérité** : avec `replication.factor=1` sur un broker unique en
+      loopback, `acks=all` n'attend qu'un seul fsync sans aucun réseau. Sur un cluster à 3
+      réplicas, cet écart serait le premier à réapparaître.
+
+      **Côté consumer, `read_committed` ne coûte rien — tant que rien n'est en cours.** Relecture
+      complète du même log (483 500 records, 3 partitions), deux fois chaque niveau :
+
+      | Niveau d'isolation | Records livrés | Durée | Débit |
+      |---|---|---|---|
+      | `read_uncommitted` | 483 500 | 1 299 / 1 143 ms | 372 209 / 423 009 rec/s |
+      | `read_committed` | 483 500 | 1 108 / 1 110 ms | 436 371 / 435 585 rec/s |
+
+      Comptes **identiques**, débits identiques au bruit près — et l'ordre est même inversé, ce qui
+      dit seulement que l'écart est nul. Les marqueurs de contrôle occupent le log mais ne sont
+      jamais livrés au client. **Le coût de `read_committed` n'est pas un coût de débit, c'est un
+      coût d'attente, et il est conditionnel** : il n'apparaît qu'au moment où une transaction est
+      ouverte — les 23 s mesurées en P7-T4. Un banc de débit ne peut pas le voir ; c'est pour cela
+      que les deux tâches étaient nécessaires.
+
+      **Outillage** : `LabEosBenchmarkController` (`@Profile("lab")`), `/lab/eos/{produce,sweep,read}`,
+      et `ThroughputStats`, qui rend la **dispersion** obligatoire à lire. Le piège de la phase 3 est
+      une erreur de conclusion, pas de calcul — « la dispersion entre essais d'un même scénario
+      dépasse souvent l'écart entre scénarios » — et il s'est vérifié ici : la pire dispersion
+      interne est de **45 %**, donc l'écart `PLAIN` → `IDEMPOTENT` (1 %) ne veut **rien dire**, alors
+      que celui vers txSize=100 (81 %) en veut un. La réponse de `/sweep` porte cet avertissement
+      dans son propre corps. Échauffement obligatoire par défaut (`warmup=1`), médiane et non
+      moyenne, et producteur créé **hors** de la zone chronométrée puisque `createProducer()` appelle
+      déjà `initTransactions()`. Topic de banc **séparé** de celui de P7-T4 : 483 500 records y
+      rendraient illisible le topic où l'on compte des offsets à la main. 3 partitions et non 1,
+      sinon un commit n'écrirait qu'un marqueur au lieu de trois et sous-estimerait ce qu'on mesure.
+      Script : `infra/experiments/p7-t5-eos-debit.ps1`.
+
+      **Infra réparée d'abord**, et le remède de la phase 7 n'a pas suffi : `cmd /c rmdir /s /q` sur
+      les dossiers de sockets AF_UNIX orphelines a échoué à son tour, Docker pourtant arrêté et WSL
+      éteint. Ce qui marche est de **renommer le dossier parent** — le renommage d'un dossier
+      réussit là où la suppression de la socket qu'il contient échoue, et renommer la socket
+      elle-même échoue aussi. Complété dans `CLAUDE.md` §5.
+
+      *Vérif* : `./mvnw clean verify` → **BUILD SUCCESS**, `Total time: 01:28 min`, **356 tests,
+      0 échec** (346 en P7-T4, plus les 10 de cette tâche : 8 sur `ThroughputStats`, et les deux
+      gardes de profil du banc).
+      Mesures menées sur l'infra réelle, 24 essais de production (6 scénarios × 4) et 4 relectures
+      complètes du log ; chiffres ci-dessus repris tels quels de la sortie de `/lab/eos/sweep`.
+- [x] **P7-T6** `docs/patterns/07-transactions-exactly-once.md` : pourquoi l'EOS ne couvre pas les effets de bord externes (mail, appel HTTP). — 2026-12-25, commit [`f7d3ce5`](../../../commit/f7d3ce5dead84b8e8293bd969017375262f52f7e)
+      **Le mot promet une chose et en livre une autre**, et c'est la fiche entière. Ce qu'« exactly-once »
+      fait entendre : *l'effet se produit exactement une fois*. Ce que Kafka garantit : *les records d'une
+      transaction sont visibles en tout-ou-rien pour un lecteur qui le demande, et les offsets consommés se
+      déplacent avec eux*. La première est une propriété du **monde**, la seconde une propriété de **records
+      dans un cluster** — et Kafka n'a aucune prise sur la première.
+
+      **Trois frontières**, structurées par ce que la transaction ne franchit pas :
+
+      1. **La base de données.** Deux gestionnaires, deux commits successifs, une fenêtre entre les deux, et
+         pas de 2PC possible. La seule sortie reste l'outbox. C'est aussi là que vit la panne la plus
+         silencieuse de la phase : poser `transaction-id-prefix` **supprime** le gestionnaire de transaction
+         de la base, et tout part en auto-commit sans une erreur.
+      2. **Les effets de bord externes** — la frontière que la tâche nomme. `abortTransaction()` ne rappelle
+         pas un mail. Un record est annulable, rejouable sans effet et atomique avec le reste ; un mail n'est
+         aucun des trois. La seule parade est **à l'autre bout** (clé d'idempotence reconnue par le
+         destinataire), ou une table d'effets relue par un processus séparé — soit une outbox appliquée à
+         autre chose que Kafka.
+      3. **La chaîne de lecture.** L'atomicité est une propriété de *lecture* : un seul consumer resté en
+         `read_uncommitted` et la garantie tombe. Elle se configure donc chez des services qui ne produisent
+         rien de transactionnel, et que rien dans leur code ne désigne.
+
+      **Ce qu'il reste à l'EOS dans cette architecture : presque rien, et c'est le résultat.** Les quatre
+      services qui publient le font par l'outbox, qui règle déjà l'atomicité base ↔ Kafka ; il reste la jambe
+      *consommer → republier* (étages de retry, DLT) et les offsets qui vont avec. La fiche l'écrit tel quel,
+      avec le tableau qui montre que outbox, transactions Kafka et idempotence consumer couvrent **trois
+      périmètres adjacents, jamais le même** — aucun ne remplace l'autre, aucun ne peut être retiré. Arriver
+      en phase 7 avec peu à gagner est le signe que le choix de la phase 5 était le bon, et cette phase est ce
+      qui permet de le dire **avec un chiffre** plutôt qu'avec une intuition.
+
+      **Le dénominateur commun des huit pièges de la phase**, mis en tableau : une transaction mal câblée **ne
+      lève pas, elle dégrade**. Le système continue de fonctionner, simplement sans la propriété pour laquelle
+      on a payé — `setTransactionManager` au lieu de `setKafkaAwareTransactionManager` compile, démarre et
+      fonctionne ; le gestionnaire de base évincé laisse les écritures réussir une par une. D'où trois
+      garde-fous qui lèvent au démarrage (`DatabaseTransactionManagerValidator`,
+      `ConsumerIsolationLevelValidator`, `RetryStageWiringValidator`) plutôt que trois paragraphes de
+      documentation — et la fiche rappelle qu'un garde-fou qu'on n'a jamais vu lever est une hypothèse, pas
+      une vérification.
+
+      *Vérif* : `./mvnw clean verify` → **BUILD SUCCESS**, **359 tests, 0 échec**. Affirmations de la fiche
+      vérifiées contre le code et non contre la mémoire : `inventory-service` est bien le **seul** service à
+      poser `transaction-id-prefix`, et les **quatre** services producteurs importent bien
+      `OutboxConfiguration`.
 
 ---
 
@@ -880,17 +1225,711 @@ Objectif : comprendre ce que l'EOS couvre vraiment, et ce qu'il coûte.
 
 Objectif : `order-service` ne stocke plus un état, mais son histoire.
 
-- [ ] **P8-T1** Event store : table `order_events` (`aggregate_id`, `sequence`, `event_type`, `payload`), contrainte d'unicité `(aggregate_id, sequence)`.
-- [ ] **P8-T2** Agrégat `Order` reconstruit par `apply()` sur la suite de ses événements.
-- [ ] **P8-T3** Contrôle de concurrence optimiste par numéro de séquence attendu.
+- [x] **P8-T1** Event store : table `order_events` (`aggregate_id`, `sequence`, `event_type`, `payload`), contrainte d'unicité `(aggregate_id, sequence)`. — 2026-12-25, commit [`c4c69cb`](../../../commit/c4c69cbe829c17cc4756d10a9214c1da1c2b5c8d)
+      **La contrainte d'unicité demandée est la CLÉ PRIMAIRE, et c'est une décision, pas un raccourci.**
+      Le réflexe aurait été un `id bigserial primary key` plus un `unique (aggregate_id, sequence)` à
+      côté — c'est exactement la forme qui a cassé `shipment` en phase 6 : `on conflict (x) do nothing`
+      ne désigne qu'**un** arbitre, et une seconde contrainte unique fait **lever** l'instruction au
+      lieu de ne rien faire. Le défaut n'apparaît que sous **concurrence** — en séquentiel la
+      pré-vérification trouve la ligne et ne fait rien, donc tous les tests restent verts. D'où une
+      seule contrainte, et un test qui compte les index `UNIQUE` de la table (`pg_indexes`) pour que
+      l'invariant soit vérifié et non commenté.
+
+      **Pas de compteur global, et le raisonnement est déjà écrit dans `V2__outbox.sql`.** Un
+      `bigserial` partagé serait un point de contention entre toutes les commandes, et surtout il
+      n'ordonnerait rien : il est attribué à l'**INSERT**, pas au **COMMIT**. Deux transactions
+      concurrentes (T1 prend 1, T2 prend 2, T2 committe d'abord) et un lecteur qui tombe entre les
+      deux commits voit 2 sans 1 — la ligne 1 n'est pas verrouillée, elle est **invisible**. La seule
+      séquence qui ordonne vraiment est celle attribuée dans la transaction métier, **par agrégat**.
+
+      **Le payload reste une chaîne, et le store ignore les types d'événements.** Désérialiser au
+      chargement obligerait l'event store à connaître le catalogue des types, donc à changer à chaque
+      événement ajouté — et rendrait impossible de relire une histoire écrite par une version
+      antérieure du code, qui est précisément ce que P8-T8 (upcasting) devra faire. `jsonb` et non
+      `text` : Postgres valide que c'est du JSON et on peut interroger dedans. Piège déjà payé sur
+      l'outbox, reposé ici : tout `INSERT` porte `?::jsonb`, sinon « column is of type jsonb but
+      expression is of type character varying ».
+
+      **`occurred_at` et `recorded_at` sont deux colonnes, pas une.** Quand le fait a eu lieu n'est
+      pas quand on l'a rangé, et les deux divergent dès qu'un rejeu ou un retard s'en mêle. Les
+      confondre ferait raconter à l'histoire une chronologie qui n'est pas la sienne.
+
+      **`lastSequence` rend `0` et non un `Optional` vide** : « la prochaine séquence à écrire vaut
+      `lastSequence + 1` » reste alors vrai sans cas particulier pour un agrégat neuf. Côté SQL c'est
+      le `coalesce(max(sequence), 0)` qui fait le travail — `max()` sur un ensemble vide rend `null`,
+      et l'oublier donnerait un `NullPointerException` au **premier** événement d'une commande, donc
+      sur le chemin le plus fréquent.
+
+      **`append` rend un booléen, pas une exception.** Au rejeu — le cas **normal** dans ce dépôt —
+      réécrire un événement déjà stocké n'est pas une panne, et une exception annulerait la
+      transaction de l'appelant pour une situation ordinaire. C'est la même distinction que sur
+      `shipment` : « quelqu'un d'autre a gagné » n'est pas un échec à faire remonter aux étages de
+      retry.
+
+      **Le port n'offre ni modification ni suppression**, et c'est l'invariant du pattern : un event
+      store ne se corrige pas, il s'allonge. Une décision erronée se répare par un événement de
+      compensation, jamais par un `UPDATE`. C'est ce qui distingue cette table de `orders` (V100), qui
+      reste en place — la saga de la phase 6 s'appuie dessus, et la remplacer est l'objet de P8-T4
+      (projection) et P8-T5 (lecture).
+
+      **Un test existant a échoué, et il avait raison.** `JdbcOrderSagaStoreIT.allMigrationsCoexist`
+      assert la liste **exacte** des migrations appliquées : V103 l'a fait échouer. L'assertion a été
+      complétée, pas relâchée — une migration apparue sans qu'on la remarque est exactement ce que ce
+      test existe pour empêcher.
+
+      **Ce que cette tâche ne fait PAS** : rien n'alimente encore la table. P8-T1 pose le stockage ;
+      le repli en agrégat est P8-T2, le contrôle de concurrence optimiste par séquence attendue est
+      P8-T3 — la clé primaire en est déjà le mécanisme, il lui manque l'API.
+
+      *Vérif* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS**, `Total time: 03:05 min`,
+      **359 tests unitaires + 99 tests d'intégration, 0 échec** (89 auparavant, plus les 10
+      d'`OrderEventStoreIT`). Dont **le test concurrent à 8 threads** : une seule écriture de la même
+      séquence passe, les sept autres reçoivent `false` **sans exception** — seul un test concurrent
+      sur une vraie base voit ce défaut.
+- [x] **P8-T2** Agrégat `Order` reconstruit par `apply()` sur la suite de ses événements. — 2026-12-25, commit [`1f45b78`](../../../commit/1f45b7859ea60b5a4869d19137fbba29edf6129c)
+      **Ce que cette tâche garde, ce sont les REFUS, et c'est tout l'intérêt.** Le repli lui-même
+      tient en dix lignes ; ce qui est difficile, c'est tout ce que l'agrégat doit refuser de
+      replier. Le mode de panne propre à l'event sourcing est qu'un repli permissif rend un état
+      **plausible et faux** — une commande livrée depuis une heure s'affiche « en attente de
+      paiement » — **sans une erreur et sans un log**. Un modèle qui stocke un état n'a pas ce
+      problème, parce qu'il n'a rien à reconstruire. D'où quatre refus, chacun avec son test :
+      séquences non contiguës à partir de 1, histoire ne commençant pas par un `OrderPlaced`,
+      événement suivant un état terminal, type inconnu.
+
+      **Le refus du type inconnu est le plus important, et c'est le plus tentant à ne pas écrire.**
+      Un `default -> this` dans le `switch`, ou un décodeur qui rend `null` sur un type qu'il ne
+      connaît pas, se lit comme de la tolérance. C'est en réalité le scénario du **déploiement en
+      retard** : une version plus récente écrit un type que l'ancienne ignore, et l'ancienne répond
+      alors des états calculés **sans** cet événement. Mieux vaut ne pas répondre que répondre faux.
+      Le décodeur lève donc, et l'agrégat lève aussi — les deux, parce qu'ils peuvent diverger.
+
+      **Un trou de séquence ne se voit pas, et c'est pour cela qu'il est vérifié ici.** Le store
+      rend ce qu'il a ; rien, à l'étage du dessous, ne sait qu'il manque quelque chose. La
+      contiguïté est une propriété de l'**histoire**, pas d'une ligne : seul le repli est en
+      position de la constater.
+
+      **`version` est la séquence du dernier événement appliqué, pas la taille de l'histoire.** Les
+      deux coïncident tant que l'histoire est contiguë — donc toujours, puisque le contraire est
+      refusé — mais les confondre casserait au premier snapshot (P8-T7), qui fera commencer une
+      histoire ailleurs qu'à 1. C'est ce champ que P8-T3 comparera.
+
+      **Un décodeur derrière un port, et non un appel direct à Jackson depuis l'agrégat.** C'est ce
+      qui permet à `OrderTest` de n'éprouver que les règles de transition, sans sérialisation ni
+      Spring. C'est aussi là que vivra l'upcasting de P8-T8 : relire une histoire écrite par une
+      version antérieure est une affaire de **décodage**, et l'agrégat n'a pas à le savoir.
+
+      **Le catalogue associe un nom LOGIQUE à une classe, jamais un nom de classe.** Stocker
+      `com.formation.eda.events.order.OrderPlaced` dans `event_type` ferait de chaque renommage et
+      de chaque déplacement de paquet une migration de données — et d'un refactoring anodin une
+      histoire illisible. `common-events` a déjà découplé `TYPE` du nom de classe pour la même
+      raison.
+
+      **Le décodeur reçoit le mapper de l'application, pas un mapper à lui.** Un second mapper réglé
+      autrement relirait autrement, et ce dépôt a déjà payé deux fois qu'un détail de mapper change
+      silencieusement la valeur d'un champ (l'échelle d'un `BigDecimal`, le format d'un `Instant`).
+      Les tests comparent donc les montants avec `isEqualTo` et **non** `isEqualByComparingTo` :
+      pour de la monnaie, l'échelle fait partie de l'information, et comparer à l'arrondi près
+      laisserait repasser exactement la perte de P6.
+
+      **Pourquoi un test d'intégration EN PLUS des tests unitaires.** `OrderTest` éprouve les règles
+      avec un décodeur de test, `JacksonOrderEventDecoderTest` l'aller-retour Jackson en mémoire.
+      Ni l'un ni l'autre ne vérifie ce qui **relie** les deux couches : que le format écrit dans la
+      colonne `jsonb` est celui que le décodeur sait relire. Deux couches justes séparément peuvent
+      ne pas se parler, et la panne apparaîtrait au premier rejeu d'une vraie commande, pas au build.
+
+      **Limite assumée, et elle est structurelle.** Les états `PENDING_STOCK` et `PENDING_SHIPMENT`
+      sont **inatteignables** par ce repli : `order-service` ne publie que trois faits sur la
+      commande (`OrderPlaced`, `OrderCompleted`, `OrderCancelled`). Les transitions intermédiaires
+      sont aujourd'hui des réactions à des événements d'**autres** services (`PaymentAuthorized`,
+      `StockReserved`) écrites directement dans la table `orders` sans jamais devenir des faits de
+      la commande. Les rendre visibles suppose d'en faire des événements à part entière — ce qui
+      touche ce que la saga **publie**, pas la façon de replier. La table `orders` reste donc la
+      vérité de la saga jusqu'à P8-T4. Le dire ici plutôt que de bricoler un état intermédiaire
+      déduit : un agrégat qui devine n'est plus une source de vérité.
+
+      **Un test existant a échoué, et il avait raison** — `JdbcOrderSagaStoreIT.allMigrationsCoexist`
+      assert la liste **exacte** des migrations, et V103 (P8-T1) l'a fait tomber. L'assertion a été
+      complétée, pas relâchée.
+
+      **Ce que cette tâche ne fait PAS** : rien n'écrit encore dans l'event store, et
+      `EventSourcedOrders` n'a aucun appelant. Rejouer toute l'histoire à chaque `GET` est d'ailleurs
+      exactement ce que P8-T4 (projection) et P8-T7 (snapshots) existent pour éviter : ce service
+      sert au chemin d'**écriture** (P8-T3 en aura besoin pour décider) et au diagnostic.
+
+      *Vérif* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS**, `Total time: 02:28 min`,
+      **376 tests unitaires + 107 tests d'intégration, 0 échec** (+17 unitaires : 11 de repli,
+      6 de décodage ; +8 d'intégration pour la chaîne complète).
+- [x] **P8-T3** Contrôle de concurrence optimiste par numéro de séquence attendu. — 2026-12-25, commit [`8c780f3`](../../../commit/8c780f3ee02b230f80f5609a1a34b10d0ae8cc5b)
+      **Le mécanisme existait déjà : la clé primaire `(aggregate_id, sequence)`. Ce que cette tâche
+      ajoute n'est pas une protection, c'est une réponse exploitable.** `append` rendait `false`
+      pour deux situations que rien ne distinguait, et dont les suites n'ont rien de commun : le
+      **même** événement réécrit (rejeu, redélivrance — il n'y a rien à faire) ou un **autre**
+      événement qui a pris la place (l'état sur lequel on a décidé est périmé — il faut relire et
+      redécider). Les confondre coûte dans les deux sens, et les deux sont des pièges déjà payés
+      ici : traiter un rejeu en conflit envoie en DLT un événement parfaitement valide **en se
+      faisant passer pour une panne** ; traiter un conflit en rejeu **perd une décision en
+      silence**, l'appelant croyant son travail fait.
+
+      D'où `appendOrConflict` : `APPENDED` / `DUPLICATE` en valeur de retour,
+      `OptimisticConcurrencyException` en exception. **Asymétrie voulue** — un doublon laisse
+      l'appelant continuer, un conflit l'interrompt ; les rendre comme deux valeurs du même enum
+      rendrait trop facile de traiter le conflit comme un cas « déjà fait ».
+
+      **La séquence attendue est portée par le record, et n'est pas passée une seconde fois en
+      paramètre.** Un appelant qui a lu l'agrégat en version `v` écrit en `v + 1` — c'est le champ
+      `version` de P8-T2 qui sert ici. Deux façons de dire la même chose finissent toujours par se
+      contredire.
+
+      **Le refus du trou protège la LECTURE, pas l'écriture.** P8-T2 refuse de replier une histoire
+      discontinue : laisser passer une séquence 3 après une séquence 1 rendrait l'agrégat
+      **illisible**. L'écriture réussirait, et c'est la prochaine lecture qui échouerait — loin
+      d'ici, en accusant le repli, qui n'y est pour rien. Point subtil : ce contrôle fait une
+      lecture **non atomique**, et cela suffit, parce qu'il n'attrape pas une course mais un
+      **défaut d'appelant**. Deux écrivains qui visent tous deux `v+1` passent tous deux ce
+      contrôle — c'est la clé primaire qui tranche ensuite, et c'est son travail. Un écrivain en
+      retard vise une séquence **plus petite** que la borne à jour : il passe aussi, et bute sur la
+      clé. Ce contrôle ne peut donc **jamais** refuser à tort.
+
+      **Ce que la mesure a corrigé, et c'est le vrai apport de la tâche.** J'avais écrit, en
+      commentaire de production, que `on conflict do nothing` *saute* une insertion concurrente non
+      commitée. **C'est faux** : le test écrit pour l'éprouver s'est **bloqué** (`EXIT=124` après
+      420 s). Postgres **attend** que l'autre transaction se termine, pour savoir si le conflit est
+      réel. Deux conséquences, et aucune ne se devinait :
+
+      1. La relecture de contrôle est **fiable par construction**. Quand on y arrive, plus aucune
+         écriture concurrente sur cette clé n'est en vol : si l'instruction n'a rien fait, la ligne
+         en place est commitée et visible. Un `event_id` nul y est donc, en principe, impossible —
+         la branche reste, concluant au conflit, parce que le coût de l'erreur n'est pas symétrique.
+      2. **Le contrôle « optimiste » ne l'est pas au niveau de la ligne.** Deux écrivains du *même*
+         agrégat se sérialisent dans la base, et le chemin d'écriture étant transactionnel, le
+         second attend la **transaction** du premier, pas une instruction.
+
+      Les deux tests à 8 threads **n'atteignent jamais** ce chemin : mesuré, en auto-commit le
+      gagnant a committé avant que les perdants ne relisent (`{DUPLICATE=7, APPENDED=1}`, trois fois
+      sur trois). Une transaction ouverte et jamais commitée le reproduit de façon
+      **déterministe** — l'écrivain est encore bloqué après une seconde, puis conclut au doublon si
+      le gagnant committe, et obtient la place s'il annule. Ce qu'aucune course ne saurait montrer.
+
+      **Ce que cette tâche ne fait PAS** : rien n'appelle encore `appendOrConflict`. Le chemin
+      d'écriture — l'événement et sa ligne d'outbox dans une seule transaction — reste à brancher.
+
+      *Vérif* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS**, `Total time: 02:42 min`,
+      **376 tests unitaires + 119 tests d'intégration, 0 échec** (+12 d'intégration, dont les deux
+      tests déterministes de transaction non commitée).
       *Vérif* : test de deux écritures concurrentes → une seule passe.
-- [ ] **P8-T4** Projection read-model `order_summary` alimentée par les événements.
-- [ ] **P8-T5** `GET /orders/{id}` lit la projection, jamais l'event store.
-- [ ] **P8-T6** Endpoint de reconstruction de projection : purge + rejeu depuis l'offset 0.
-      *Vérif* : supprimer la table de projection, rejouer, retrouver le même état.
-- [ ] **P8-T7** Snapshots tous les N événements, pour éviter le rejeu intégral.
-- [ ] **P8-T8** Versionnement d'événements : `OrderPlaced` v1 → v2 avec upcasting au chargement.
-- [ ] **P8-T9** `docs/patterns/08-event-sourcing-cqrs.md` : cohérence à terme, lag de projection, quand ne PAS faire d'event sourcing.
+- [x] **P8-T4** Projection read-model `order_summary` alimentée par les événements. — 2026-12-25, commit [`5ecceb2`](../../../commit/5ecceb253e2015526f1fe78ac4d6e4be45243691)
+      **La décision structurante de cette tâche est celle qu'on ne voit pas dans la table : il n'y a
+      PAS de curseur global.** Le réflexe est de retenir « jusqu'où la projection a lu » dans
+      `order_events`, par un `recorded_at` ou un identifiant global. C'est faux ici, et pour la
+      raison déjà écrite dans `V103` à propos du `bigserial` : `recorded_at` vaut `now()`, soit
+      l'heure de **début de transaction** — pas celle de l'insert, pas celle du commit. Une
+      transaction longue écrit donc une ligne dont l'horodatage est **antérieur** à des lignes déjà
+      commitées, et un projecteur qui retient « dernière `recorded_at` vue » la saute pour toujours :
+      trou silencieux dans le modèle de lecture. Ce read-model étant **par commande**, il n'a besoin
+      d'aucun ordre global — celui des séquences d'un agrégat suffit, et la clé primaire de
+      `order_events` le garantit déjà. Une projection qui agrégerait *plusieurs* agrégats (totaux,
+      comptages) poserait la question autrement, et exigerait soit une séquence sans trou, soit une
+      borne reculée d'une marge de sécurité.
+
+      **L'idempotence vient d'une garde monotone, pas d'une table de déduplication.** La colonne
+      `version` porte la version d'agrégat que la ligne reflète, et l'écriture est un
+      `on conflict (order_id) do update ... where order_summary.version < excluded.version`. Sans
+      cette clause, un `do update` laisse gagner le **dernier arrivé** et non le plus récent : un
+      événement rejoué hors d'ordre — ce qui arrive dès qu'un étage de retry s'en mêle — remettrait
+      la commande « en attente de paiement » alors qu'elle est livrée, **sans une erreur et sans un
+      log**, jusqu'au prochain événement. Une table `processed_event` aurait été la réponse
+      habituelle ; elle serait ici une seconde source de vérité à tenir à jour, là où une
+      comparaison d'entiers suffit. Piège de syntaxe au passage : `version` nu dans ce `where`
+      désigne la ligne **existante** et `excluded.version` la ligne proposée — assez proches pour
+      qu'on les inverse, et une garde inversée ne fait rien d'autre que… toujours écraser.
+
+      **Le projecteur replie l'histoire ENTIÈRE à chaque passage, et c'est un choix.** Appliquer un
+      événement « en incrémental » sur la ligne en place supposerait que cette ligne soit exacte et
+      que l'événement arrive dans l'ordre — deux hypothèses qu'un système à redélivrance ne donne
+      pas. Replier depuis la source rend le résultat indépendant de l'ordre d'arrivée et du nombre
+      de livraisons. Le coût est réel et assumé : c'est exactement ce que P8-T7 (snapshots) viendra
+      réduire.
+
+      **Peu de contraintes dans la table, et c'est délibéré.** Une projection ne doit **jamais**
+      refuser ce que la source de vérité a accepté. Pas de `check` qui redirait les invariants de
+      l'agrégat (« COMPLETED implique un `shipment_id` ») : s'il les garantit, les répéter n'ajoute
+      rien ; s'il cesse de les garantir, la projection échouerait sur une histoire valide et le côté
+      lecture deviendrait une seconde autorité, divergente. C'est l'exact **inverse** du
+      raisonnement de la phase 6 sur `payment`, où il fallait re-exprimer les invariants dans la
+      contrainte — parce que cette table-là **portait** la décision.
+
+      **`OrderSummary` est un type distinct de `Order`, alors qu'il en dérive directement.** Les
+      deux répondent à des questions différentes : l'agrégat porte ce qu'il faut pour **décider**
+      (ses lignes, pour vérifier ce qui est servi), la projection ce qu'il faut pour **afficher** —
+      d'où `line_count` et non les lignes. Les fondre ferait porter au chemin d'écriture le poids de
+      l'affichage, et réciproquement : ce que CQRS existe pour séparer. Dupliquer les lignes ici
+      donnerait en plus deux représentations du même fait, et deux représentations du même fait
+      divergent toujours.
+
+      **Trois valeurs de retour et non un booléen**, comme pour `AppendOutcome` en P8-T3 :
+      `PROJECTED`, `UNCHANGED`, `NO_HISTORY`. « Rien n'a changé » recouvrait deux situations sans
+      rapport — la projection était déjà à jour (normal), ou l'agrégat n'a aucune histoire (suspect
+      à la suite d'un événement). Les confondre ferait passer le second pour le premier, et une
+      commande absente du modèle de lecture n'aurait alors aucune trace.
+
+      **Une histoire corrompue fait lever et laisse la projection en place INTACTE.** Une projection
+      périmée est moins trompeuse qu'une projection effacée — un écran vide se remarque, un écran
+      en retard se corrige au prochain passage — et bien moins qu'une projection à moitié écrite.
+
+      **`updated_at` n'avance que sur une écriture réelle.** Il sert à mesurer le lag de lecture
+      (P8-T9) : le faire avancer sur une écriture ignorée ferait croire que la projection a suivi un
+      événement qu'elle n'a pas appliqué, et le lag mesuré serait faux — toujours dans le sens
+      optimiste. Un test l'assert dans les deux sens.
+
+      **Le test qui compte le plus ne vérifie rien de positif** : `untilTheProjectorRunsTheReadSideSeesNothing`.
+      L'écriture est faite, l'histoire est complète, et la lecture ne le sait pas encore. C'est la
+      cohérence à terme en action, et ce n'est pas un défaut à corriger — c'est le prix de la
+      séparation. Le test existe pour que la supposition inverse ne s'installe pas dans le code.
+
+      **`JdbcOrderSagaStoreIT.allMigrationsCoexist` a de nouveau échoué** sur l'arrivée de V104, et
+      c'est la deuxième fois en trois tâches. Assertion complétée, pas relâchée : c'est précisément
+      ce qu'on lui demande.
+
+      **Ce que cette tâche ne fait PAS** : rien n'appelle encore `OrderProjector`, et `GET /orders/{id}`
+      lit toujours la table `orders` de la saga — c'est P8-T5. La reconstruction en masse est P8-T6.
+
+      *Vérif* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS**, `Total time: 02:45 min`,
+      **381 tests unitaires + 139 tests d'intégration, 0 échec** (+5 unitaires d'aplatissement,
+      +20 d'intégration : 10 pour la table et sa garde monotone, 10 pour la chaîne complète).
+- [x] **P8-T5** `GET /orders/{id}` lit la projection, jamais l'event store. — 2026-12-25, commit [`54805fd`](../../../commit/54805fd05f426459fc8a048af96ce49355791cda)
+      **Il n'existait aucun `GET /orders/{id}` avant cette tâche.** `order-service` n'exposait que
+      le `POST`. La tâche crée donc le endpoint, et elle le crée directement du bon côté — ce qui
+      évite au passage d'avoir à migrer un lecteur qui aurait lu la table `orders` de la saga.
+
+      **Le 404 ne tranche pas, et c'est le point le plus important de la tâche.** Le client vient
+      peut-être de recevoir un `202` sur son `POST` : sa commande existe, elle est durable, et la
+      lecture ne le sait pas encore. « Cette commande n'existe pas » et « la lecture n'a pas encore
+      rattrapé l'écriture » donnent la **même** réponse, et le côté lecture ne peut pas les
+      distinguer — par construction, puisqu'il ne consulte pas l'event store. Le `ProblemDetail`
+      énonce donc les **deux** possibilités au lieu d'en choisir une. Dire « je ne sais pas » est
+      plus utile au client qu'une certitude inventée : lui sait s'il vient de poster.
+
+      **Pourquoi ne pas lever l'ambiguïté en consultant l'event store**, ce qui serait trivial :
+      cela recouplerait les deux côtés que la phase sépare, ferait dépendre le chemin de lecture du
+      chemin d'écriture, et mettrait sur le `GET` le plus fréquent — celui qui ne trouve rien, donc
+      celui qu'on répète — la lecture la plus chère. Pas de `Retry-After` non plus : il promettrait
+      un délai au bout duquel la commande serait là, et une commande qui n'existe pas n'apparaîtra
+      jamais.
+
+      **Un contrôleur séparé de `OrderController`, qui sert pourtant le même chemin.** Les deux
+      côtés n'ont aucune dépendance commune : l'écriture connaît `PlaceOrderService`, la lecture ne
+      connaît que `OrderSummaryStore`. Les fondre réunirait les deux jeux de dépendances, et le
+      garde-fou ci-dessous n'aurait plus rien à garder — il suffirait qu'un champ existe pour qu'il
+      soit à portée de main. La séparation de CQRS se câble, elle n'est pas seulement conceptuelle.
+
+      **« La lecture ne touche jamais l'event store » est vérifié, pas commenté.** C'est l'exigence
+      même de la tâche, et elle a la forme exacte d'un invariant qui se perd : rien dans le
+      compilateur ne relie les deux côtés, donc rien n'empêche une prochaine tâche d'injecter
+      `EventSourcedOrders` « juste pour distinguer un 404 d'un retard ». Le dépôt a déjà payé qu'une
+      constante avec un commentaire « doit rester égale à » est un invariant **non** vérifié qui se
+      présente comme une vérification. Le fait est donc dérivé de la **classe compilée** : le test
+      lit le bytecode de `OrderQueryController` et assert qu'il ne **nomme** aucun type du côté
+      écriture. Cela couvre l'injection par constructeur, par champ, un appel statique ou une
+      variable locale. Ce que cela ne couvre pas, et c'est dit dans le test : un bean intermédiaire
+      qui, lui, lirait l'event store. Ce second point est tenu par un test distinct, qui vérifie
+      qu'un `GET` n'appelle **jamais** `save()` ni `clear()` — le réflexe « la projection manque,
+      projetons-la à la volée » ferait de la lecture un chemin d'écriture et rendrait le temps de
+      réponse proportionnel à la longueur de l'histoire.
+
+      **Un type de réponse distinct de `OrderSummary`**, alors qu'il en est la copie presque exacte :
+      la projection est libre de changer avec le domaine, le contrat HTTP ne l'est pas. Servir le
+      record du domaine ferait de chaque champ ajouté une modification silencieuse de l'API, et d'un
+      champ renommé une rupture pour tous les clients — sans qu'une ligne de la couche API ne change.
+      Même raisonnement que « jamais d'entité JPA dans un topic » (§4), appliqué à HTTP.
+
+      **`version` est exposé, `updated_at` ne l'est pas.** La version dit au client combien
+      d'événements la réponse reflète : c'est un fait du domaine, sur lequel il peut raisonner.
+      L'horodatage de la projection dit quand le projecteur est passé — une information
+      d'exploitation, qui mesure le lag (P8-T9) et a sa place dans les métriques, pas dans la
+      réponse d'un client qui n'en peut rien faire.
+
+      **Deux pièges payés en route.** (1) `@WebMvcTest` **ne tient pas** sur ce service : la tranche
+      web ne configure pas Kafka, et les configurations de `common-kafka` importées exigent un
+      `ProducerFactory` — contexte en échec sur `No qualifying bean of type ProducerFactory`. La
+      forme qui marche est le contexte complet avec les quatre propriétés d'`OrderServiceApplicationTest`,
+      dont les deux `initial-delay=1h` **sans lesquelles ce test publierait les lignes d'outbox en
+      attente de la base de développement et annulerait ses commandes en attente**. (2) Une
+      `ErrorResponseException` levée telle quelle donne bien le statut, mais son **corps** dépend
+      d'un `@ControllerAdvice` que ce service n'a pas : le client recevrait un 404 muet, soit
+      exactement l'ambiguïté que le détail existe pour lever à moitié. Le 404 passe donc par un
+      `@ExceptionHandler` local rendant un `ProblemDetail`, la forme déjà en place dans
+      `OrderController`.
+
+      **Le test d'échelle ne peut pas passer par `jsonPath`.** Un montant sérialisé en `120.0` reste
+      un JSON valide et un nombre juste, et `jsonPath` compare après conversion : il ne verrait pas
+      la différence. L'assertion porte donc sur la **chaîne** du corps (`"totalAmount":120.00`).
+
+      **Ce que cette tâche ne fait PAS** : rien n'alimente encore la projection en production, donc
+      ce endpoint rend 404 pour toutes les commandes existantes. C'est cohérent — et c'est
+      exactement ce que la reconstruction de P8-T6 servira à corriger pour le passé.
+
+      *Vérif* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS**, `Total time: 02:51 min`,
+      **389 tests unitaires + 139 tests d'intégration, 0 échec** (+8 unitaires : 5 pour le endpoint,
+      2 pour l'isolation du côté lecture, 1 pour le câblage des deux côtés).
+- [x] **P8-T6** Endpoint de reconstruction de projection : purge + rejeu depuis l'offset 0. — 2026-12-25, commit [`b799588`](../../../commit/b799588ca93f0e716e9b802dddde4a26cb3c1a13)
+      **POURQUOI PURGER, alors que reprojeter suffirait en apparence — et c'est la découverte de la
+      tâche.** La garde monotone de P8-T4 (`where order_summary.version < excluded.version`) est ce
+      qui rend la projection idempotente, et c'est **exactement** ce qui rend une réparation sur
+      place impossible : une ligne **fausse à la bonne version** n'est jamais réécrite. Reprojeter
+      ne la corrige pas, et ne signale rien — la lecture continue de mentir. C'est le cas d'un bug
+      de projecteur corrigé depuis, ou d'une colonne ajoutée après coup. La purge n'est donc pas de
+      la paresse : c'est le seul moyen de réparer ce que la garde protège. Un test le montre dans
+      les deux sens — la reprojection d'une ligne corrompue rend `false` et ne change rien, la
+      reconstruction la répare.
+
+      **Bénéfice secondaire, gratuit** : une projection **orpheline** — une ligne dont plus aucun
+      événement ne rend compte — disparaît à la purge, sans qu'aucun `delete` ciblé n'ait à être
+      écrit. Elle aurait survécu indéfiniment à une reprojection.
+
+      **Une seule transaction, et le revers est dit.** Purge et reconstruction sont atomiques : les
+      lecteurs voient l'ancienne projection jusqu'au commit, donc la reconstruction ne crée
+      **aucune fenêtre de 404**. Le revers est réel — transaction longue, verrous sur toutes les
+      lignes reconstruites, tout-ou-rien. Découper par agrégat donnerait l'inverse : progression
+      visible, et une fenêtre pendant laquelle le modèle de lecture est vide. Pour une table dont
+      chaque ligne se reconstruit en quelques millisecondes, l'absence de fenêtre vaut mieux que la
+      progression.
+
+      **La borne ne doit pas devenir le défaut.** Un appel reconstruit au plus 10 000 agrégats, même
+      discipline que `MAX_OFFSETS_PER_CALL` sur le replay de DLT. Mais une reconstruction bornée qui
+      **purge puis s'arrête à la borne** détruirait des projections qu'elle ne sait pas restaurer :
+      le garde-fou se transformerait en mécanisme de perte de données. Au-delà de la borne,
+      l'opération est donc **refusée sans rien purger**. Et c'est en demandant `limit + 1` qu'on
+      peut le savoir : une liste de 10 000 identifiants est autrement indiscernable d'un event store
+      qui en contient exactement 10 000, et la reconstruction serait silencieusement partielle.
+
+      **Une histoire illisible n'interrompt pas la reconstruction des autres.** L'agrégat fautif est
+      compté, listé dans le rapport et journalisé en **ERROR** — et non WARN : personne ne reviendra
+      le reconstruire tout seul. Tout annuler sur un seul agrégat abîmé ferait qu'une commande
+      illisible empêcherait à jamais de réparer les autres. Conséquence assumée : cette commande n'a
+      plus **aucune** projection, et c'est le rapport qui le dit. Un échec silencieux serait pire.
+
+      **`select distinct aggregate_id` est un parcours de toute la table, et il n'y a pas mieux** :
+      Postgres ne sait pas parcourir un index en sautant les doublons (pas de *loose index scan*),
+      donc l'index de rejeu `(recorded_at, aggregate_id, sequence)` **ne sert pas** cette requête.
+      C'est accepté — une reconstruction est par nature une opération qui lit tout.
+
+      **La borne est passée en paramètre du port, et non codée dans l'implémentation.** Un event
+      store ne se vide jamais : cette liste ne fait que grandir, pour toujours. Une signature sans
+      borne invite à tout charger en mémoire, et le défaut n'apparaîtrait qu'une fois l'histoire
+      assez longue — c'est-à-dire en production, et jamais en test.
+
+      **Le endpoint est en `POST`, et un test vérifie que le `GET` est refusé AVANT tout effet.**
+      Cet appel purge une table : un `GET` qui mute se déclenche par une balise `<img src="...">`,
+      sans formulaire et sans script, et aucune protection CSRF classique ne couvre le GET. Déjà
+      corrigé sur `/stats/reset` en P7 ; ici le test assert aussi que `rebuildAll()` n'a **pas** été
+      appelé — un 405 rendu après l'effet ne servirait à rien. Le endpoint a été inscrit à
+      l'inventaire de **P12-T9** dans le même commit (septième endpoint d'écriture non authentifié).
+
+      **409 et non 500 sur un refus** : le service va bien, rien n'a été purgé, c'est l'état du
+      système qui interdit l'opération. Un 500 dirait « mon service a un bug » et laisserait croire
+      à un état indéterminé.
+
+      **Correction après revue (2026-12-25, même journée)** : la première version considérait comme
+      *voulu* que reconstruire sur un event store **vide** vide la projection, au motif que « la
+      projection ne contient rien qui ne soit dérivé ». C'était faux **tant que rien n'alimente
+      l'event store** : les commandes de la base de développement n'ont aucun événement, donc purger
+      leur projection la détruirait pour de bon — la reconstruction n'aurait rien à rejouer. C'était,
+      en l'état, le **seul chemin de perte de données** de ce service, et il se présentait comme un
+      succès (`aggregates: 0`). Un test le consacrait même comme comportement attendu. La
+      reconstruction est désormais **refusée** quand l'event store est vide et la projection non
+      vide ; deux fois vide reste un succès, sans quoi le premier appel de toute installation neuve
+      échouerait. Le garde-fou disparaîtra de lui-même le jour où la saga écrira dans l'event store.
+
+      **Pourquoi la vérification a lieu AVANT la purge, et non par rollback.** Purger puis annuler
+      par exception aurait été plus court, et la transaction unique l'aurait permis — mais les tests
+      construisent le service au `new`, donc **sans proxy Spring et sans transaction du tout**
+      (CLAUDE.md §5). Le garde-fou aurait passé pour un garde-fou en étant un effacement, et le test
+      l'aurait prouvé « vert ». D'où `OrderSummaryStore.count()`, et la vérification en amont.
+
+      *Vérif* : `./mvnw clean verify -Pintegration` → **BUILD SUCCESS**, `Total time: 02:55 min`,
+      **392 tests unitaires + 146 tests d'intégration, 0 échec**. Dont la vérification demandée :
+      purger la projection, rejouer, et retrouver des lignes **égales** aux précédentes (+3
+      unitaires pour le endpoint, +7 d'intégration pour la reconstruction).
+- [x] **P8-T7** Snapshots tous les N événements, pour éviter le rejeu intégral. — 2026-12-26, commit [`6599ffd`](../../../commit/6599ffdf90c04e861e98716cdcd5972fad7a16e4)
+      **UNE PHOTOGRAPHIE EST UN CACHE, JAMAIS UNE VÉRITÉ**, et c'est la seule chose à retenir de
+      cette tâche. `order_snapshot` se vide à tout instant sans perdre un octet : chaque ligne est
+      recalculable depuis `order_events`. Le test central n'est donc pas « la photo accélère » mais
+      **« vider le cache ne change aucune réponse »** — si celui-là tombe, tout le reste du pattern
+      est sans valeur, parce qu'une photo serait devenue une donnée à sauvegarder.
+
+      **LE DÉFAUT CENTRAL : une photo fige la FORME de l'agrégat, pas seulement ses valeurs.**
+      Ajouter un champ à `Order` rend toutes les photos antérieures silencieusement fausses — le
+      champ arrive à `null`, et les événements qui l'auraient renseigné sont *précisément* ceux que
+      la photo fait sauter. **Une photo périmée est donc pire que pas de photo** : sans cache, le
+      repli intégral donne la bonne réponse ; avec un cache périmé, il donne une mauvaise réponse
+      sans une erreur et sans un log.
+
+      **Pourquoi une empreinte DÉRIVÉE, et non un numéro de version de snapshot.** La forme évidente
+      — `static final int SNAPSHOT_VERSION = 1` avec un commentaire « à incrémenter quand `Order`
+      change » — est exactement le piège `LISTENED_STAGES` déjà payé en phase 7 (CLAUDE.md §5) : une
+      constante accompagnée d'un commentaire « doit rester égale à » est un invariant **non vérifié**
+      qui se présente comme une vérification. Le jour où quelqu'un ajoute un champ sans incrémenter,
+      le contrôle passe au vert **et** les photos périmées sont servies — le pire des deux mondes.
+      `AggregateFingerprint` dérive donc l'empreinte **de la source de vérité** : les composants du
+      record, par réflexion. Ajouter, retirer, renommer ou retyper un champ la change tout seul, et
+      toutes les photos d'avant deviennent inutilisables sans que personne n'ait eu à y penser.
+
+      **La descente est récursive, et il le fallait.** Une empreinte de surface ne verrait pas
+      `OrderLine` gagner un champ : le texte `java.util.List<…OrderLine>` ne bouge pas. Elle entre
+      donc dans les arguments génériques et dans les records imbriqués, et inclut les **constantes
+      d'enum** — une constante renommée casse une photo aussi sûrement qu'un champ disparu. Limite
+      connue et écrite : un changement de *sens* à forme constante (décider que `totalAmount`
+      devient hors taxes) ne se voit pas, et se traite en vidant la table — sans risque, c'est un
+      cache.
+
+      **Trois dégradations, trois refus silencieux plutôt qu'une panne.** Une photo dont l'empreinte
+      ne correspond plus, une photo **en avance** sur l'histoire (l'event store purgé sous elle), une
+      photo illisible : toutes sont ignorées, et le repli intégral prend la main. Un cache n'a pas le
+      droit de faire échouer une lecture qu'il suffisait de ne pas utiliser. C'est la différence de
+      nature avec `JacksonOrderEventDecoder`, qui **lève** sur un payload illisible : là, le payload
+      est la vérité.
+
+      **Pourquoi `lastSequence` est interrogé en premier, soit une requête de plus.** C'est la seule
+      façon de distinguer « aucun événement après la photo » de « l'histoire a été purgée sous la
+      photo » : dans les deux cas `loadFrom` rend une liste vide. Sans cette borne, une photo en
+      avance serait servie comme un état valide pour un agrégat dont les événements n'existent plus.
+      La requête est un `max()` sur la clé primaire : elle se paie sur l'index.
+
+      **Le seuil porte sur les événements REPLIÉS pendant cette lecture, pas sur la version
+      absolue.** Une règle `version % N == 0` raterait toute version qui n'est pas un multiple
+      exact : un agrégat chargé en version 51 avec un seuil de 50 ne serait **jamais** photographié,
+      et replierait 51 événements à chaque lecture, pour toujours.
+
+      **L'échec d'écriture d'une photo est avalé** (WARN, pas ERROR) : la lecture a déjà réussi, et
+      la faire échouer maintenant transformerait une optimisation en panne.
+
+      **`EventSourcedOrders.find()` écrit désormais** — il remplit un cache. Ce serait inacceptable
+      sur le chemin de lecture HTTP ; ça ne l'est pas ici, parce que `GET /orders/{id}` passe par la
+      projection (P8-T5) et ne touche jamais cette classe. La distinction entre les deux chemins de
+      lecture, posée en P8-T4, est ce qui rend ce choix possible.
+
+      **Limite du domaine, assumée** : une commande de ce domaine a au plus deux événements
+      (`OrderPlaced` puis un état terminal), donc le seuil de production (50) n'est jamais atteint
+      en pratique. Les tests emploient des seuils de 1 à 5 : c'est le **mécanisme** qui est éprouvé,
+      pas la valeur. Le pattern prend son sens sur un agrégat à longue histoire — et il est en place
+      le jour où ce sera le cas.
+
+      *Vérif* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**, 9 modules,
+      **400 tests unitaires + 159 tests d'intégration, 0 échec** (+8 unitaires pour l'empreinte,
+      +12 d'intégration pour les photographies, +1 migration attendue dans `allMigrationsCoexist`).
+      Le `Total time: 09:20 h` affiché par Maven n'est **pas** une durée de calcul : la machine a
+      veillé pendant le build, qui a repris où il en était. Chiffre à ignorer.
+- [x] **P8-T8** Versionnement d'événements : `OrderPlaced` v1 → v2 avec upcasting au chargement. — 2026-12-26, commit [`0c89f09`](../../../commit/0c89f09)
+
+      **POURQUOI UPCASTER AU CHARGEMENT, ET NON MIGRER LA TABLE.** Le réflexe est d'écrire un
+      `update order_events set payload = …`. C'est exactement ce qu'un event store interdit : un
+      événement est un **fait passé**, et réécrire un fait détruit la seule propriété pour laquelle
+      on paie cette table. Trois conséquences concrètes au-delà du principe : le même payload est
+      déjà parti sur un topic où il restera tel quel pendant toute la rétention (la base et le topic
+      divergeraient) ; une migration doit s'exécuter **une seule fois** et rien ne garantit qu'elle
+      n'a pas déjà tourné à moitié, là où un upcaster est idempotent par construction puisqu'il est
+      choisi d'après la version **portée par le payload** ; une migration ratée est irréversible,
+      alors qu'un upcaster faux se corrige en redéployant.
+
+      **Le payload est transformé en JSON, pas en objet.** Désérialiser un payload v1 vers la classe
+      v2 pour le corriger ensuite suppose que la classe v2 sache représenter la forme v1 — vrai pour
+      un ajout de champ, faux dès le premier renommage ou retypage. Agir sur l'arbre JSON est la
+      seule forme qui tienne pour toutes les évolutions.
+
+      **LE DÉFAUT PAYÉ PENDANT CETTE TÂCHE : le passage par l'arbre JSON n'est PAS neutre.**
+      `readTree` puis `toString` transforme `20.00` en `20.0` — le JSON reste valide, le nombre reste
+      juste, et **l'échelle monétaire est perdue**. C'est le piège déjà payé deux fois dans ce dépôt
+      (`valueToTree` d'un `BigDecimal`), réapparu sur un chemin neuf, et il n'a été vu que parce
+      qu'un test assertait `20.00` et non `isEqualByComparingTo`. Remède : un mapper **dérivé** de
+      celui de l'application (`rebuild()`, pour garder tout le reste de la configuration) avec
+      `USE_BIG_DECIMAL_FOR_FLOATS` activé et `STRIP_TRAILING_BIGDECIMAL_ZEROES` désactivé.
+
+      **LE DÉFAUT EST UN MENSONGE QU'IL FAUT CHOISIR EN CONSCIENCE.** Une commande écrite avant la
+      v2 n'a pas « le canal web » : elle n'a **aucune information** de canal. Poser `WEB` serait
+      confortable — c'est le canal majoritaire, les tableaux de bord resteraient jolis — et
+      fabriquerait une donnée que personne n'a observée : tout le passé gonflerait le web sans
+      qu'aucune ligne de code ne mente visiblement. `UNKNOWN` dit la vérité, et un rapport qui
+      l'affiche pose la bonne question à celui qui le lit. La question à se poser pour chaque champ
+      ajouté est donc : *le défaut est-il ce qui était vrai, ou ce qui est commode ?* Quand les deux
+      diffèrent, il faut une valeur qui signale l'absence — et il faut que le modèle en ait une, ce
+      qui se décide **au moment d'ajouter le champ**, pas après.
+
+      **LA RÉPARTITION DE LA RIGUEUR, et c'est le point structurant.** `OrderPlaced` **tolère** un
+      `channel` null ; le domaine le **refuse**. Ce n'est pas une incohérence, c'est la conséquence
+      d'un fait : ce record est désérialisé depuis **deux** sources, et l'une des deux contient déjà
+      des messages sans ce champ. Les topics portent des `OrderPlaced` v1 pour toute la durée de
+      rétention, et les **quatre** consumers de la saga les relisent avec cette classe. Exiger le
+      champ dans le record casserait quatre services **sans qu'une ligne de leur code ne change** —
+      le piège exact de P6-T5 avec l'ajout d'un type sur un topic. La rigueur est donc déplacée là où
+      elle ne casse rien : `Order.create` refuse `null` avec le message « un upcaster manque pour la
+      version N », de sorte qu'oublier un upcaster est **bruyant** au lieu de produire un état
+      plausible et faux.
+
+      **La version vit dans l'enveloppe, et l'upcaster doit la mettre à jour.** Deviner la forme
+      d'après les champs présents marche jusqu'à la première version qui en **retire** un, et échoue
+      alors en silence en choisissant le mauvais upcaster. Un payload sans version d'enveloppe est
+      donc refusé. Et un upcaster qui transforme le payload en oubliant l'enveloppe ferait **boucler
+      le décodeur à l'infini** — ce qui, dans un décodeur, bloque la partition du consumer qui
+      l'appelle. Une borne (`MAX_UPCAST_STEPS`) transforme ce blocage en erreur lisible qui **nomme
+      la cause probable** ; un test l'éprouve avec un upcaster volontairement immobile.
+
+      **Les upcasters se chaînent, et deux upcasters pour la même marche sont refusés au câblage.**
+      Un v1 relu par du code v3 traverse v1→v2 puis v2→v3 ; écrire un saut direct v1→v3 double la
+      logique à chaque version et fait diverger les deux chemins. Et deux upcasters pour la même
+      marche rendraient le résultat dépendant de l'ordre de déclaration d'une configuration — une
+      histoire qui se relit différemment selon un détail de câblage. Le refus est au **démarrage**,
+      pas au premier événement.
+
+      **Le champ est optionnel SUR LE FIL, obligatoire dans le domaine.** `channel` n'est pas dans le
+      tableau `required` du schéma, et ce n'est pas un oubli : le rendre obligatoire ferait échouer
+      le contrôle de compatibilité **BACKWARD** du registre — un lecteur utilisant le nouveau schéma
+      doit pouvoir relire les messages déjà publiés. Le contrat de transport et le contrat du domaine
+      n'ont pas à être les mêmes, et l'upcasting est précisément l'adaptateur entre les deux.
+
+      **Effet de bord vérifié, et c'est le dividende de P8-T7** : `Order` gagnant un composant,
+      l'empreinte de forme dérivée **change toute seule**, donc toutes les photographies prises avant
+      cette tâche sont automatiquement inutilisables. Aucune intervention, aucun numéro à
+      incrémenter — exactement ce pour quoi l'empreinte est dérivée et non saisie.
+
+      **Le registre a validé la décision, et c'est la vérification qui comptait le plus.** Avant tout
+      enregistrement, `POST /compatibility/subjects/shop.order.events.v1-OrderPlaced/versions/latest`
+      rend `is_compatible: true` : ajouter `channel` **hors de `required`** passe le contrôle
+      **BACKWARD**. L'avoir rendu obligatoire l'aurait fait échouer — un lecteur du nouveau schéma
+      n'aurait pas pu relire les messages déjà publiés. Le sujet est ensuite passé en
+      `versions=1,2` (id 14), ainsi que ses trois topics dérivés (`.retry-1`, `.retry-2`, `.dlt`),
+      dont le nom fait partie du sujet par `TopicRecordNameStrategy`.
+
+      **Piège d'outillage payé au passage** : `Invoke-RestMethod -Body <chaîne>` sérialise le corps
+      en **page ANSI** quand le `Content-Type` ne porte pas de charset. Le `§` d'un commentaire du
+      schéma est parti en `0xa7`, et le registre a répondu
+      `400 Invalid UTF-8 start byte 0xa7` — une erreur qui désigne le contenu du schéma alors que le
+      défaut est dans le transport. Remède : passer `[System.Text.Encoding]::UTF8.GetBytes($corps)`
+      comme corps. À rapprocher du piège `Get-Content` déjà consigné : les deux bouts de la chaîne
+      PowerShell → HTTP doivent être forcés en UTF-8, pas un seul.
+
+      *Vérif* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**, `Total time: 03:06 min`,
+      9 modules, **410 tests unitaires + 159 tests d'intégration, 0 échec** (+10 unitaires pour
+      l'upcasting et la v2 du contrat).
+
+      **Ce que cette vérification ne couvre PAS**, et il faut le dire : les tests d'intégration
+      montent leur propre Kafka par Testcontainers, donc **aucun n'a publié un `OrderPlaced` v2 à
+      travers le sérialiseur Confluent contre le registre réel**. Le schéma est enregistré et jugé
+      compatible, et le producteur lit exactement le fichier que le script a publié — mais le
+      chemin bout en bout (`POST /orders` → outbox → topic) reste à exercer à la main.
+- [x] **P8-T9** `docs/patterns/08-event-sourcing-cqrs.md` : cohérence à terme, lag de projection, quand ne PAS faire d'event sourcing. — 2026-12-26, commit [`c7e981a`](../../../commit/c7e981a17fe0db92b76c59f4a70793d168e12535)
+      **Le fil de la fiche : chaque mécanisme de cette phase protège contre un état PLAUSIBLE ET
+      FAUX, jamais contre un crash.** C'est ce qui les rend tous contre-intuitifs de la même façon.
+      Un crash est bruyant — la pile s'affiche, la transaction est annulée, quelqu'un vient s'en
+      plaindre. Un état plausible et faux traverse les tests, s'affiche dans l'interface, est recopié
+      dans des rapports, et n'est découvert que par un client qui ne reconnaît pas sa commande. Les
+      sept refus de la phase sont donc présentés avec, en face de chacun, l'état faux qu'il empêche.
+
+      **Le lag de projection, et pourquoi `updated_at` est délicat.** La colonne n'est posée que dans
+      le `do update`, jamais par une écriture **ignorée** par la garde monotone. L'inverse paraît plus
+      simple et il est faux dans un seul sens, le pire : le lag se mesurerait sur un événement jamais
+      appliqué, donc il serait **toujours optimiste** — un indicateur de retard qui se trompe en
+      annonçant moins de retard qu'il n'y en a est pire qu'absent, puisqu'il sert à décider qu'il n'y
+      a rien à faire. La fiche distingue les trois grandeurs qui se ressemblent (`occurred_at` →
+      `updated_at`, `recorded_at` → `updated_at`, versions comparées), dont **une seule** sépare « en
+      retard » de « à jour sur un agrégat inactif » : les deux autres confondent le retard avec l'âge,
+      ce qui rend un tableau de bord de lag trompeur sur un domaine à trafic irrégulier.
+
+      **« Quand ne PAS faire d'event sourcing » commence par un aveu** : `order-service` n'en avait
+      pas besoin. Deux événements par commande, aucun besoin de rejeu, et une table `orders` avec un
+      `status` répondait déjà à la seule question posée. Le pattern est ici pour être appris, et le
+      dire est plus instructif que de fabriquer après coup une justification métier. Le critère de
+      décision tient en une question — **sait-on nommer une question à laquelle l'état ne répond pas,
+      et que quelqu'un va réellement poser ?** — suivie des six signes qu'il ne faut pas y aller, dont
+      le moins visible : **ne pas avoir de chemin de versionnement**. L'event sourcing est confortable
+      jusqu'au *premier* changement de forme d'un événement, et à ce moment-là une base qu'on ne sait
+      pas faire évoluer se referme comme un piège — on ne peut ni réécrire les faits ni les lire.
+      P8-T8 n'était donc pas un raffinement tardif. Trois demi-mesures sont proposées, dont l'outbox
+      **déjà en place depuis la phase 5**, qui publie une histoire complète sans rien changer au
+      modèle de stockage : de l'event *streaming* sans event *sourcing*.
+
+      *Vérif* : toutes les citations contrôlées contre le code — DDL de `V103__order_events.sql`
+      exacte, constantes (`MAX_UPCAST_STEPS` 50, `MAX_AGGREGATES_PER_REBUILD` 10 000,
+      `DEFAULT_SNAPSHOT_EVERY` 50) exactes, garde `where order_summary.version < excluded.version`
+      exacte, et **chacun des treize tests nommés existe** (`readingNeverTriggersAProjection`,
+      `emptyingTheCacheChangesNoAnswer`, `rebuildingAfterAPurgeGivesTheSameState`,
+      `theRebuildRepairsAWrongRowAtTheRightVersion`, `anOrphanSummaryDisappears`,
+      `untilTheProjectorRunsTheReadSideSeesNothing`, …). Les dix-sept chemins de fichiers cités ont
+      été vérifiés un par un, et l'invariant « un seul index UNIQUE » est bien testé sur les **trois**
+      tables (`OrderEventStoreIT`, `OrderSummaryIT`, `OrderSnapshotIT`).
+
+      **Les neuf tâches sont faites.** La machinerie était encore branchée sur rien à la clôture de
+      cette tâche — c'est P8-T10 qui l'a greffée.
+
+- [x] **P8-T10** Brancher l'écriture : la saga alimente `order_events`, et la lecture devient vraie. — 2026-12-26, commit [`c66f597`](../../../commit/c66f597c2d58bcea599b3a3db2a3fef0ce3ef662)
+      **Toute la phase 8 existait sans qu'un seul événement n'y entre.** Append, repli, concurrence
+      optimiste, projection, reconstruction, photographies, upcasting : neuf tâches, trois tables,
+      et `order_events` restait vide, la saga écrivant dans la table d'état. `GET /orders/{orderId}`
+      rendait 404 pour **toutes** les commandes. Cette tâche est la greffe.
+
+      **Un point d'entrée unique**, `OrderEventAppender` : il calcule la séquence, écrit, puis
+      reprojette. Ses quatre appelants sont `PlaceOrderService`, les deux chemins d'annulation et
+      d'achèvement d'`AdvanceOrderService`, et `SagaTimeoutService`. **Le quatrième est celui qu'on
+      oublie** — il ne ressemble pas aux autres (pas de cause, pas de `lock()`, un lot plutôt qu'un
+      événement) et rien dans son code ne désigne l'event store. C'est un `grep
+      "outbox.write(Topics.ORDER_EVENTS"` qui l'a trouvé, pas une relecture.
+
+      **Ce qui n'a PAS changé, et c'est délibéré** : la table `orders` reste l'état de travail de la
+      saga (c'est elle que `lock()` verrouille, elle qui porte lignes et réservations), et l'outbox
+      reste le seul chemin de publication. L'histoire s'ajoute à côté et alimente le modèle de
+      lecture. Conséquence **visible** : les états intermédiaires de la saga (`PENDING_STOCK`,
+      `PENDING_SHIPMENT`) ne sont portés par aucun événement de la commande, donc la projection ne
+      les voit pas — une commande en cours de saga s'y lit `PENDING_PAYMENT` jusqu'à son événement
+      terminal. Ce n'est pas un retard de projection : ces états ne sont pas des faits de l'agrégat.
+
+      **LE défaut de conception, et ce sont les tests qui l'ont trouvé.** Calculer la séquence par
+      « dernière + 1 » paraît évident et comporte deux trous. (1) **Ce n'est pas idempotent** : un
+      rejeu ne repropose jamais la même séquence — l'histoire ayant grandi, il en vise une libre —
+      donc l'append **réussit** et ajoute une seconde copie du même événement plus loin. Rien
+      n'échoue à l'écriture ; c'est le **repli** qui refuse ensuite, pour toujours, sur « un second
+      OrderPlaced ». La commande devient illisible *après* avoir été écrite sans erreur. D'où
+      `OrderEventStore.contains(aggregateId, eventId)` : la déduplication à l'écriture doit porter
+      sur l'**identité** de l'événement, pas sur la place qu'on lui propose. (2) **Une commande sans
+      histoire** verrait son événement terminal écrit en séquence 1, et l'histoire dirait qu'elle a
+      commencé par s'achever. Les cinq tests de `AdvanceOrderServiceTest` ont échoué exactement
+      là-dessus — *« le premier evenement est OrderCompleted, un OrderPlaced etait attendu »* — et ce
+      n'était **pas** un artefact de test : la base de développement porte **26 commandes sans
+      histoire**, antérieures à ce branchement. Sans le refus, le premier `OrderCompleted` de l'une
+      d'elles serait parti en DLT **en se faisant passer pour une panne**. D'où
+      `HistoryOutcome.SKIPPED_WITHOUT_HISTORY` : on n'écrit rien, on journalise en WARN, la saga
+      continue. Reconstituer l'`OrderPlaced` manquant serait pire — une histoire fabriquée après
+      coup est précisément ce qu'un event store existe pour rendre impossible.
+
+      **Deux garde-fous.** `OrderEventAppender` refuse d'écrire **hors transaction**, en
+      interrogeant `TransactionSynchronizationManager` et non par
+      `@Transactional(propagation = MANDATORY)` : les tests unitaires de ce dépôt construisent les
+      services au `new`, donc sans proxy Spring, et cette annotation-là ne serait jamais évaluée —
+      elle se présenterait comme vérifiée sans l'être. Et `OrderServiceApplicationTest` assert la
+      présence du bean : une configuration ne se compile pas, donc retirer son `@Bean` laisserait le
+      contexte démarrer et l'event store se vider de tout événement à venir sans qu'un test ne
+      change de couleur.
+
+      *Vérif 1* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**,
+      `Total time: 02:49 min`, 9 modules, **421 tests unitaires + 161 tests d'intégration, 0 échec**
+      (+11 unitaires, +2 d'intégration). `SingleTransactionIT` couvre désormais **quatre** tables :
+      l'histoire et la projection sont commitées avec l'état et l'outbox, et annulées avec eux.
+
+      *Vérif 2, bout en bout sur l'infra réelle* : `POST /orders` →
+      `{"orderId":"order-1e4dc5ff-…","status":"ACCEPTED","outboxSequence":1}`, puis en base
+
+      ```
+      order_events  : 1 | OrderPlaced | e8d73199-… | v2 | 60.00 | MOBILE
+      order_summary : PENDING_PAYMENT | version 1 | 120.00 | 1 ligne
+      ```
+
+      et `GET /orders/{orderId}` rend **200** avec la projection, là où il rendait 404 pour toute
+      commande. Le `channel` et la version **2** d'enveloppe sont ceux de P8-T8, traversés par le
+      vrai chemin HTTP ; `60.00` prouve que l'échelle monétaire survit à l'encodage du payload. La
+      ligne d'outbox est publiée (`published_at` non nul) : l'histoire ne l'a pas remplacée.
+
+      **Ce que cette vérification ne couvre pas** : le chemin de la saga n'a pas été exercé en vrai,
+      les autres services n'étant pas lancés. `OrderCompleted` et `OrderCancelled` en séquence 2 sont
+      prouvés par `AdvanceOrderServiceTest.thehistoryGrowsWhenTheAggregateHasOne`, pas par une saga
+      réelle de bout en bout.
 
 ---
 
@@ -898,16 +1937,626 @@ Objectif : `order-service` ne stocke plus un état, mais son histoire.
 
 Objectif : traiter les flux, pas les messages un par un.
 
-- [ ] **P9-T1** `analytics-service` : binder Kafka Streams Spring Cloud Stream 5.1.0, topologie minimale.
-- [ ] **P9-T2** KStream → agrégation du chiffre d'affaires par fenêtre glissante de 5 min.
-- [ ] **P9-T3** KTable du stock courant par SKU, alimentée par `shop.inventory.events.v1` (topic compacté).
-- [ ] **P9-T4** Join stream-table : enrichir les commandes avec le stock disponible.
-- [ ] **P9-T5** Détection d'anomalie : plus de N commandes du même client en 1 min → `FraudSuspected`.
-- [ ] **P9-T6** State store + Interactive Queries exposées en REST.
-- [ ] **P9-T7** Comprendre les topics internes générés (`-changelog`, `-repartition`) et leur coût.
-      *Vérif* : `kafka-topics.sh --list` avant/après.
-- [ ] **P9-T8** `TopologyTestDriver` pour tester la topologie sans broker.
-- [ ] **P9-T9** `docs/patterns/09-kafka-streams.md` : event time vs processing time, grace period, messages en retard.
+- [x] **P9-T1** `analytics-service` : binder Kafka Streams Spring Cloud Stream 5.1.0, topologie minimale. *(2026-12-26)*
+      *Vérif* : `./mvnw -pl analytics-service test` → **8 tests, 0 échec**. Service lancé pour de
+      vrai contre le broker : `State transition from REBALANCING to RUNNING`, les 3 partitions
+      assignées, **LAG 0**, `SerializationException : 0`, `ERROR : 0`. Commit [`5c61c61`](../../../commit/5c61c61).
+      **57 événements ont traversé la topologie, de 3 types distincts** — 31 `OrderPlaced`,
+      24 `OrderCancelled`, 2 `OrderCompleted`. C'est la vérification qui compte : avec
+      `json.value.type` épinglé sur une classe, les 26 derniers seraient partis en erreur en se
+      faisant passer pour une panne (CLAUDE.md §5). `DomainEventSerde` réutilise
+      `EventTypeRoutingDeserializer`, donc l'aiguillage par en-tête `eventType` des cinq services
+      de la saga. Aucun topic interne créé : normal, une topologie sans agrégation ni
+      repartition n'en a pas besoin — c'est l'état « avant » de **P9-T7**.
+
+      **Le défaut trouvé en route, et le seul qui méritait de l'être.** Premier garde-fou hors-ligne
+      écrit : `setAutoStartup(false)` sur chaque `StreamsBuilderFactoryBean`, via un
+      `BeanPostProcessor`. Les tests passaient. **Ils consommaient quand même** : le groupe
+      `analytics-service` s'est retrouvé avec des offsets commités en fin de log sur deux partitions
+      d'un topic métier. `StreamsBuilderFactoryManager.start()` appelle
+      `StreamsBuilderFactoryBean.start()` **directement**, sans jamais lire `isAutoStartup()`
+      (`javap -c`). Un garde-fou qui ne garde rien tout en ayant l'air de garder — même famille que
+      `LISTENED_STAGES`. Remède : neutraliser le **manager** (`@MockitoBean`), et le prouver au
+      broker — groupe supprimé, `mvn test` relancé, `--list` ne montre **aucun** groupe
+      `analytics-service`. Consigné en CLAUDE.md §5.
+
+      **Corrigé au passage** : `analytics-service` était le **seul des six** sans
+      `server.address: ${SERVER_ADDRESS:127.0.0.1}`. Il n'avait aucun endpoint quand la règle a été
+      posée en P4-T7, et un module sans endpoint ne se remarque pas dans une revue. P9-T6 va lui en
+      donner, donc la ligne arrive avant les endpoints. Un test la garde désormais.
+
+      **À traiter, pas oublié** : le profil `cloud-stream` de `notification-service` (P1-T7) reste
+      épinglé à `json.value.type: com.formation.eda.events.order.OrderPlaced`. Ce profil est un banc
+      de comparaison, pas un chemin de production, mais il consomme `shop.order.events.v1` — qui
+      porte trois types depuis la phase 6. Il échouerait sur le premier `OrderCancelled`. → **P9-T2**.
+      **Traité en P9-T2**, et le fichier cachait pire (voir ci-dessous).
+- [x] **P9-T2** KStream → agrégation du chiffre d'affaires par fenêtre glissante de 5 min. *(2026-12-27)*
+      *Vérif* : `./mvnw -pl analytics-service test` → **23 tests, 0 échec**. Puis sur le vrai
+      broker, 4 commandes fraîches postées en deux devises :
+
+      ```
+      EUR [2026-12-27T11:14Z -> 11:19Z]  commandes=3  total=169.90  panier_moyen=56.63
+      USD [2026-12-27T11:14Z -> 11:19Z]  commandes=1  total=80.00   panier_moyen=80.00
+      ```
+
+      Conforme à l'attendu (60,00×2 + 19,90 + 10,00×3 = 169,90), et **les devises ne se mélangent
+      pas**. Chaque événement apparaît dans **5 fenêtres** qui se chevauchent (11:14 à 11:18) :
+      c'est le pas d'une minute sur une taille de cinq. 45 fenêtres émises, 2 topics internes créés
+      (`-repartition` et `-5m-changelog`) — l'état « après » de **P9-T7**.
+
+      **Choix de fenêtre, puisque « glissante » est ambigu.** Fenêtre **sautante**
+      (`TimeWindows.ofSizeAndGrace(5min, 1min).advanceBy(1min)`), pas `SlidingWindows`. Le besoin
+      métier — « le CA des 5 dernières minutes, rafraîchi souvent » — est un pas régulier.
+      `SlidingWindows` définit au contraire des fenêtres par les ÉCARTS entre records, pour
+      répondre à « ces événements sont-ils à moins de 5 minutes l'un de l'autre » : ce sera l'outil
+      de **P9-T5**, pas celui d'un indicateur.
+
+      **Ce que le chiffre est, et n'est pas** : le CA **commandé**, pris à `OrderPlaced`. Pas le CA
+      réalisé — `OrderCancelled` ne porte aucun montant, le soustraire exigerait une table d'état,
+      donc P9-T3/P9-T4.
+
+      **Le défaut le plus coûteux était dans mon propre commentaire.** J'avais écrit que le temps
+      d'événement rend le rejeu reproductible. C'est **faux**, et mesuré : rejouer l'historique
+      donne **93 records écartés** (`Skipping record for expired window`), avec un écart stream
+      time / record allant jusqu'à **5,29 jours**. L'agrégation groupe par devise, donc passe par
+      une repartition, où les records sont réécrits dans l'ordre de *traitement* des trois
+      partitions sources et non de leurs `occurredAt` ; le stream time, tiré par le plus récent et
+      qui ne recule jamais, ferme les fenêtres des plus anciens. Pire que « tout est perdu » : le
+      rejeu en garde une **partie**, donc le total reste plausible. Javadoc et commentaire de
+      configuration réécrits avec ces chiffres.
+
+      **Et un défaut d'environnement qui concerne toute la phase 9** : ce poste est en Windows
+      **ARM64**, et `rocksdbjni` n'embarque qu'un natif x64. Aucun state store par défaut ne se
+      charge — `UnsatisfiedLinkError`, puis `SHUTDOWN_CLIENT`, puis `ERROR` — pendant que
+      l'actuator répond `UP` et que seul le changelog reste à zéro. Basculé sur
+      `InMemoryDslStoreSuppliers`. Consigné en CLAUDE.md §5, avec le piège `MSYS_NO_PATHCONV`
+      qui casse `./mvnw`.
+
+      **Observation faite en passant** : les totaux des fenêtres anciennes affichent `10`, `16.5`,
+      `610` là où les fraîches donnent `120.00`, `169.90`. Les événements publiés avant le correctif
+      d'échelle (`valueToTree` / `stripTrailingZeros`, CLAUDE.md §5) ont réellement perdu leurs
+      décimales : **la cicatrice de ce bug est lisible dans l'agrégat**, des mois après.
+      Commit [`f437ef8`](../../../commit/f437ef8).
+
+      **Dette de P9-T1 soldée, et deux réglages morts découverts au passage.** Le profil
+      `cloud-stream` de `notification-service` était épinglé à `json.value.type: OrderPlaced` —
+      le défaut de P6-T6, resté trois phases parce que ce profil est un banc de comparaison que
+      personne ne lance. Corrigé vers `EventTypeRoutingDeserializer`. Mais en écrivant le test
+      qui garde ce fichier, **il a échoué** : ses deux réglages de binding étaient exactement
+      **permutés**, donc tous deux **inertes**.
+
+      ```
+      StartOffset       : generique=0  kafka=2     <- etait sous .bindings
+      UseNativeDecoding : generique=2  kafka=0     <- etait sous .kafka.bindings
+      ```
+
+      `useNativeDecoding` ne vit que sur `ConsumerProperties` (branche `spring.cloud.stream.bindings`)
+      et `startOffset` que sur `KafkaConsumerProperties` (branche `spring.cloud.stream.kafka.bindings`),
+      vérifié par `javap`. Le binder ignore **en silence** une clé posée dans l'autre branche. Si
+      le profil avait tourné, il ne serait pas parti du début du topic **et** le `MessageConverter`
+      de Spring Messaging aurait tenté de convertir un payload préfixé par l'octet 0 et l'id du
+      schéma — les 5 octets parasites que le commentaire du fichier dit justement vouloir éviter.
+      Le test épingle les deux chemins **et** l'absence aux mauvais, sans quoi un rangement bien
+      intentionné les redéplacerait sans rien casser de visible.
+- [x] **P9-T3** KTable des positions de stock par SKU, repliée depuis `shop.inventory.events.v1`. *(2026-12-27)*
+      *Vérif* : `./mvnw -pl analytics-service test` → **38 tests, 0 échec**. Puis sur le broker,
+      les 6 SKU de l'historique :
+
+      ```
+      SKU-1     net=6  reservations=11 liberations=8 refus=0 dernier_dispo_connu=null
+      SKU-3     net=2  reservations=3  liberations=1 refus=0 dernier_dispo_connu=null
+      SKU-9     net=0  reservations=0  liberations=0 refus=6 dernier_dispo_connu=0
+      SKU-P6T2  net=0  reservations=2  liberations=2 refus=0 dernier_dispo_connu=null
+      SKU-P6T3  net=2  reservations=1  liberations=0 refus=0 dernier_dispo_connu=null
+      SKU-VIDE  net=0  reservations=0  liberations=0 refus=3 dernier_dispo_connu=0
+      ```
+
+      **Le libellé d'origine était faux sur deux points**, et les deux changent la conception.
+      `shop.inventory.events.v1` n'est **pas** compacté — `cleanup.policy=delete`, 7 jours,
+      vérifié au broker et dans `infra/topics/create-topics.sh:49` ; seul `shop.order.store.v1`
+      est compacté dans ce dépôt. Et le « stock courant » n'est pas dérivable de ce topic : ses
+      trois événements sont des **deltas** (`StockReserved` dit « 3 ont été réservés », jamais
+      « il en reste 3 »), la source de vérité étant la table `stock` de `inventory-service`.
+
+      **D'où `groupByKey().aggregate()` et non `builder.table()`.** Deux raisons, chacune
+      suffisante : `table()` suppose un changelog compacté, et surtout il a une sémantique de
+      **remplacement** — dernière valeur par clé — qui n'a de sens que pour un état. Appliquée à
+      des deltas, elle ne donnerait pas un stock mais la dernière réservation vue. Compacter ce
+      topic serait destructeur pour la même raison. L'agrégation, elle, **rend une KTable**,
+      matérialisée dans un store dont le changelog est, lui, réellement compacté : KTable et
+      compaction sont donc bien au programme, sans toucher au topic source.
+
+      **Aucune repartition, et c'est le contraste avec P9-T2.** Le topic est déjà partitionné par
+      SKU, qui est la clé de l'agrégat, donc `groupByKey` suffit. P9-T2 regroupait par devise —
+      une clé que le topic ne porte pas — d'où un `map`, un topic de repartition, et le désordre
+      d'horodatages qui a fait expirer les fenêtres au rejeu. Mesuré :
+
+      ```
+      analytics-service-revenue-revenue-by-currency-5m-changelog  compact,delete   39 records
+      analytics-service-revenue-revenue-by-currency-repartition   delete           35 records
+      analytics-service-stock-stock-by-sku-changelog              compact           6 records
+      0 topic de repartition pour la table de stock
+      ```
+
+      Le changelog **fenêtré** sort en `compact,delete` et celui de la KTable en `compact` seul :
+      une fenêtre expire, une clé de KTable non. Matière prête pour **P9-T7**.
+
+      **Le net n'est pas borné à zéro, volontairement.** Avec 7 jours de rétention, une libération
+      dont la réservation est tombée hors du log arrive seule et fait passer le net sous zéro. Un
+      `Math.max(0, …)` rendrait le chiffre crédible en toute circonstance et effacerait le seul
+      signal qui dit « cette agrégation a commencé au milieu de l'histoire » : un nombre négatif
+      est un aveu lisible, un zéro est un mensonge plausible. Même raisonnement pour
+      `lastKnownAvailable`, `null` tant qu'aucun `StockUnavailable` n'a été vu — `0` affirmerait
+      une rupture jamais observée. `SKU-9` et `SKU-VIDE` montrent le cas inverse : un `0`
+      réellement observé.
+
+      **Le défaut trouvé en chemin, et il était muet.** Déclarer une deuxième fonction crée une
+      **seconde instance KafkaStreams**, pas une branche de la première. Avec le seul
+      `application-id` global, les deux tombaient dans le même groupe avec des topologies
+      différentes : la table de stock fonctionnait, l'agrégation du CA ne recevait plus rien —
+      **0 ligne `[CA]`, 0 ERROR, 0 WARN**, service `RUNNING`. Et le symptôme était *partiel* : la
+      topologie survivante ne voyait que 3 des 6 SKU, donc un résultat plausible. Corrigé par un
+      `application-id` par fonction, gardé par un test qui dérive la liste des fonctions de la
+      définition et refuse les doublons — vérifié par sabotage. Consigné en CLAUDE.md §5.
+      Commit [`24645af`](../../../commit/24645af).
+- [x] **P9-T4** Join stream-table : enrichir les lignes de commande avec la position de stock de leur SKU. *(2026-12-27)*
+      *Vérif* : `./mvnw -pl analytics-service test` → **48 tests, 0 échec**. Puis sur le broker,
+      **46 lignes** confrontées, 10 SKU :
+
+      ```
+      SKU-VIDE x1 pour order-3ae8ecde... -> INSUFFISANT   (dernier_dispo_connu=0,    net_reserve=0)
+      SKU-1    x1 pour order-3ae8ecde... -> INCONNU       (dernier_dispo_connu=null, net_reserve=6)
+      SKU-2    x2 pour order-e4fd005e... -> SANS_POSITION (dernier_dispo_connu=null, net_reserve=0)
+      verdicts : SANS_POSITION 20, INCONNU 21, INSUFFISANT 5
+      ```
+
+      **Le join dicte toute la forme, par le co-partitionnement.** La table est clée par SKU, les
+      commandes par `orderId` : il faut re-cler le flux. Et comme une commande porte N lignes, le
+      re-clage est un `flatMap` — une commande entre, N demandes sortent — d'où le topic de
+      repartition que P9-T3 avait justement évité. Les deux topics ont 3 partitions, donc le
+      co-partitionnement tient ; sinon Kafka Streams lèverait une `TopologyException` au
+      démarrage, l'un des rares défauts bruyants de cette famille.
+
+      **Les deux tâches vivent dans une seule fonction, et ce n'est pas un choix de confort.** Un
+      `KTable` appartient au `StreamsBuilder` qui l'a construit et ne se joint que dans sa propre
+      topologie ; depuis P9-T3 chaque fonction est une instance `KafkaStreams` distincte. Restait
+      soit reconstruire la table ailleurs — agrégation et changelog en double — soit une
+      `BiConsumer` à deux entrées, retenue. `getNumberOfInputs()` rend `iconst_2` pour
+      `BiConsumer`/`BiFunction`, vérifié par `javap`.
+
+      **Le défaut mesuré, et il a deux étages.** Écrit d'abord avec un `join` interne, puis
+      comparé au `leftJoin` sur le même historique :
+
+      ```
+      SKU-2      inner= 0  left= 4  perdues=4  <- aucune position
+      SKU-4      inner= 0  left= 1  perdues=1  <- aucune position
+      SKU-7      inner= 0  left= 2  perdues=2  <- aucune position
+      SKU-LIVE   inner= 0  left= 1  perdues=1  <- aucune position
+      SKU-9      inner= 6  left= 7  perdues=1  <- A UNE position, et pourtant perdues
+      SKU-P6T2   inner= 1  left= 4  perdues=3  <- A UNE position, et pourtant perdues
+      TOTAL                        perdues=12   (34 lignes contre 46)
+      ```
+
+      Huit pertes sont **structurelles** : un SKU sans aucune position ne produit rien en join
+      interne. C'est déjà le mauvais choix, puisqu'un article commandé dont l'inventaire n'a
+      jamais rien dit est l'anomalie la plus intéressante du lot. Mais **quatre pertes frappent
+      des SKU qui ONT une position** : la ligne a été traitée avant que la table n'atteigne cette
+      clé. C'est une **course entre les deux entrées** au rejeu, donc le jeu de lignes perdues
+      change d'une exécution à l'autre. Aucun test unitaire ne reproduit cela — seule la
+      comparaison des deux comptes sur de vraies données l'attrape.
+
+      **Ce join n'est pas temporellement correct, et ce n'est pas corrigeable ici.** La correction
+      passe par un *versioned state store*, et `Stores` n'en offre qu'une forme,
+      `persistentVersionedKeyValueStore`, adossée à `RocksDbVersionedKeyValueBytesStoreSupplier`
+      — **aucune variante en mémoire**. Sur ce poste ARM64 où RocksDB ne se charge pas, le join
+      lit donc toujours la table telle qu'elle est au **traitement**. Observé dans les verdicts :
+      des `preuve_agee_de_s` **négatifs** jusqu'à `-160321`, la position étant plus récente que
+      la commande qu'elle qualifie. Même défaut de reproductibilité qu'en P9-T2, autre chemin.
+
+      **Et le verdict n'autorise rien.** La décision de réserver appartient à `inventory-service`,
+      sous verrou `for update` dans la transaction qui écrit le mouvement. Ce verdict est un
+      indicateur de read-side, en retard et partiel : le lire comme un contrôle de disponibilité
+      conduirait à survendre, deux commandes concurrentes voyant toutes deux `SUFFISANT`. Le
+      javadoc de `StockCheck` le dit à l'endroit où quelqu'un serait tenté de s'en servir.
+
+      *Dette notée* : `OrderLineDemandSerde` est le troisième serde interne de forme identique
+      (avec `RevenueSnapshotSerde` et `StockPositionSerde`). La triple répétition appelle un
+      `InternalJsonSerde<T>` générique ; laissée telle quelle pour que les trois se lisent pareil.
+      Commit [`db21523`](../../../commit/db21523).
+
+      *Correctif de securite, meme tache* : une revue a relevé une **injection de journal** par le
+      `sku`. Le champ n'était contraint qu'en longueur — `@NotBlank @Size(max = 64)` à l'entrée,
+      `minLength`/`maxLength` dans le schéma, **aucune classe de caractères** — donc un saut de
+      ligne traversait le REST, la table `orders`, le topic, et sortait tel quel dans la trace
+      avec horodatage, niveau et préfixe forgés. Le classer « hygiène de log » aurait été faux
+      ici : la méthode de ce dépôt consiste à **lire les journaux comme preuve** (§6.6), et toute
+      la phase 9 a été validée en comptant des lignes `[CA]`, `[STOCK]`, `[STOCK+CMD]`. Une ligne
+      forgée ne salit pas la trace, elle fabrique l'évidence.
+
+      Deux couches, et la seconde est la porteuse. À l'entrée, un `@Pattern` étroit, confronté aux
+      10 SKU de l'historique avant d'être posé — aucun n'est rejeté. Au **point de rendu**,
+      `LogSafe.oneLine()` sur les 7 sites des deux topologies : le nettoyage ne touche pas la
+      donnée, qui est juste, seulement son affichage sur une ligne. La validation d'entrée ne
+      suffit pas, parce que `LabProducerController` écrit directement dans les topics et que les
+      événements déjà écrits ne repasseront jamais par là. Le motif n'a **pas** été porté dans le
+      JSON Schema : `json.fail.invalid.schema` vaut `true` des deux côtés, donc un seul record
+      historique hors motif partirait en DLT en se faisant passer pour une panne.
+
+      *Vérif* : les 2 tests de contrôle ont d'abord **échoué** contre le code non corrigé, ce qui
+      prouve la faille, puis `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS, 9
+      modules**, 03:10. Commit [`d2bbe87`](../../../commit/d2bbe87).
+
+      *Et une seconde passe sur le correctif lui-meme.* Une revue a releve que
+      `\p{Cntrl}` est **ASCII seul** en Java : U+0085, U+2028, U+2029, U+009B et U+202E
+      passaient. Concret plutot que theorique, parce que `str.splitlines()` de Python **coupe**
+      sur les trois premiers — et c'est avec `splitlines()` qu'a ete analyse chaque journal de
+      cette phase, y compris pour produire le « 34 contre 46 » ci-dessus. Le differentiel
+      d'analyseur etait donc entre l'assainisseur et **l'outil de mesure du projet**. Elargi en
+      `[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]`, et non en liste blanche ASCII qui mutilerait les
+      messages francais. Les 2 tests ont d'abord echoue (`expected: "A_B" but was: "A?B"`).
+      Commit [`cc57645`](../../../commit/cc57645).
+- [x] **P9-T5** Détection d'anomalie : plus de N commandes du même client en 1 min → `FraudSuspected`. *(2026-12-27)*
+      *Vérif* : `./mvnw -pl analytics-service test` → **68 tests**. Puis au broker, sur
+      l'historique, **6 alertes** pour **2 clients**, relues dans `shop.fraud.events.v1` :
+
+      ```
+      cust-lat   n=3 cites=3 depuis 12:11:38.867
+      cust-lat2  n=3 cites=3 depuis 12:15:07.098
+      cust-lat2  n=4 cites=4 depuis 12:15:07.863
+      cust-lat2  n=5 cites=5 depuis 12:15:08.632
+      cust-lat2  n=4 cites=4 depuis 12:16:05.344
+      cust-lat2  n=3 cites=3 depuis 12:16:06.319
+      ```
+
+      **La prédiction portait sur les clients et elle tient** : 2 clients signalés, exactement
+      ceux qui dépassent 3 commandes en 60 s. Le reste du résultat est plus instructif que le
+      compte.
+
+      **Pourquoi une fenêtre glissante et pas celle de P9-T2.** Une fenêtre sautante découpe le
+      temps en tranches fixes pour répondre à « combien sur les 5 dernières minutes » : le
+      découpage est arbitraire par rapport aux événements. Une rafale est une question sur les
+      **écarts**, et un découpage fixe la manquerait chaque fois qu'elle chevauche deux tranches
+      — trois commandes à 11:59:50, 11:59:55 et 12:00:05 sont une rafale évidente que deux
+      tranches couperaient en 2 + 1. `SlidingWindows` crée ses fenêtres à partir des records.
+
+      **Première topologie du dépôt qui PRODUIT.** Les trois précédentes finissaient en `peek`.
+      Une sortie se déclare par un binding `-out-0` et rien d'autre ne la signale : une
+      `Function` dont la sortie n'est pas liée tourne et jette ses records. `DomainEventSerde`
+      portait déjà le sérialiseur — son javadoc avait anticipé ce moment.
+
+      **Le point de modélisation : quelle enveloppe pour un fait dérivé de N affaires ?** Les
+      trois fabriques d'`EventEnvelope` supposent **une** affaire, or une rafale couvre N
+      commandes, N sagas, N `correlationId`. `causedBy` désignerait une cause parmi N — un choix
+      arbitraire présenté comme un fait ; `continuing` rattacherait l'alerte à une seule de ces
+      affaires. D'où `root()` : l'alerte est un fait nouveau qui ouvre sa propre trace, et le
+      lien vers les commandes vit dans `orderIds`, en clair. Vérifié au topic :
+      `causationId=None` sur les 4 records.
+
+      **Le défaut mesuré, et c'est le plus instructif de la phase 9.** La tolérance au retard ne
+      dégrade pas le résultat : elle décide s'il y en a un. Même code, mêmes données, seule la
+      tolérance change :
+
+      | tolérance | records écartés | alertes | compte max |
+      |---|---|---|---|
+      | 5 min, 1ʳᵉ exécution | 17 | 4 | 4 |
+      | 5 min, 2ᵉ exécution | 110 | **0** | — |
+      | 720 h | 0 (dans cette topologie) | 6 | **5** |
+
+      Les 5 commandes de `cust-lat2` tiennent en **3,3 secondes**, donc dans une seule fenêtre
+      d'une minute — mais à 5 minutes de tolérance aucune fenêtre n'en voyait 5, et à la seconde
+      exécution la détection avait **entièrement disparu**, sans une erreur, le flux restant
+      `RUNNING`. Le mécanisme est celui de P9-T2 par le même chemin : le re-clage par client
+      impose un topic de repartition relu dans l'ordre du **traitement**, donc l'entrelacement
+      des partitions suffit à tout emporter. À 720 h, la fenêtre `[12:15:08.632 → …]` porte enfin
+      les 5.
+
+      Conséquence de méthode : **un chiffre tiré d'un rejeu ne veut rien dire sans sa
+      tolérance**. Et le compromis n'a pas de bonne réponse universelle — une tolérance longue
+      rend le rejeu fidèle mais garde les fenêtres ouvertes, donc l'état (en mémoire ici) ne se
+      libère pas. D'où `eda.analytics.fraud.grace`, court par défaut et long pour un rejeu, au
+      lieu d'une constante.
+
+      À noter aussi, sans rapport avec la tolérance : la fenêtre *avant* est
+      `[t + 1 ms, t + 1 ms + taille]`, donc `[12:16:05.344 → …]` exclut la commande de
+      `12:16:05.`**`343`** à une milliseconde près. Sémantique, pas défaut.
+
+      **Un faux garde-fou démasqué en chemin.** `SchemaCoherenceTest` promettait « chaque type a
+      sa ligne de sujet » mais `knownTypes()` dérivait sa liste de `subjects.properties`
+      lui-même : une tautologie. Le schéma ajouté sans ligne de sujet est passé au vert, et le
+      défaut est sorti à la **première alerte produite** — moteur Kafka Streams en `ERROR`. Un
+      test part désormais des **fichiers** (`Files.list`), et la liste des topics est dérivée de
+      `Topics` par réflexion au lieu d'être recopiée. Sabotage de contrôle : en retirant la
+      ligne, **seul** le nouveau test échoue, les quatre anciens restent verts.
+
+      **Un agrégat borné, après revue.** « Borné par la fenêtre » était une illusion : rien ne
+      limite le nombre de commandes d'un client en une minute, et une fenêtre glissante crée
+      jusqu'à deux fenêtres par record, chacune portant sa copie de la liste — l'état est donc
+      **quadratique**, sur un store en mémoire. Avant la saturation, le symptôme serait une
+      alerte au-delà de `max.request.size` : le producteur lève et le moteur s'arrête, donc le
+      détecteur meurt exactement quand il y a le plus à détecter. `CustomerBurst` retient
+      désormais 20 identifiants au plus et compte séparément le total ; `orderCount` est ce
+      total, jamais la taille de la liste — la confondre ferait passer une rafale de mille
+      commandes pour une rafale de vingt, donc sous un filtre de gravité.
+
+      Le `maxItems` correspondant **n'a pas pu entrer dans le schéma** : le registre l'a refusé
+      en 409 `MAX_ITEMS_ADDED`, une borne étant une restriction, donc une évolution
+      incompatible. Elle attendra un topic `.v2` ; en attendant le producteur se limite et le
+      contrat le dit en clair. C'est le principe déjà invoqué en P9-T4 pour refuser un `pattern`
+      sur `OrderPlaced`, cette fois imposé par le registre plutôt que choisi.
+
+      *Dette soldée au passage* : les trois serdes internes quasi identiques notés en P9-T4
+      deviennent des sous-classes de trois lignes d'`InternalJsonSerde<T>`.
+      Commit [`a6d0bc7`](../../../commit/a6d0bc7).
+      Correctif de la borne et de la tolerance : [`7df254a`](../../../commit/7df254a).
+- [x] **P9-T6** State store + Interactive Queries exposées en REST. *(2026-12-27)*
+      Premiers endpoints d'`analytics-service` : `GET /stores/stock`, `GET /stores/stock/{sku}` sur
+      la KTable de P9-T3, `GET /stores/bursts/{customerId}` sur le store fenêtré de P9-T5. Un state
+      store n'est pas qu'un détail d'implémentation de l'agrégation : il est **interrogeable**, donc
+      il répond à une question ponctuelle sans republier l'état, sans base de lecture et sans
+      attendre le prochain événement.
+
+      **Ce que le store montre et que le topic ne peut pas montrer.** Pour `cust-lat2`, l'API rend
+      **9 fenêtres** là où le topic d'alertes n'en portait que 5 :
+
+      ```
+      [12:15:05.343 -> 12:16:05.343] n=1
+      [12:15:06.318 -> 12:16:06.318] n=2
+      [12:15:07.098 -> 12:16:07.098] n=3   <- alerte
+      [12:15:07.863 -> 12:16:07.863] n=4   <- alerte
+      [12:15:08.632 -> 12:16:08.632] n=5   <- alerte
+      [12:16:05.344 -> 12:17:05.344] n=4   <- alerte
+      [12:16:06.319 -> 12:17:06.319] n=3   <- alerte
+      [12:16:07.099 -> 12:17:07.099] n=2
+      [12:16:07.864 -> 12:17:07.864] n=1
+      ```
+
+      La structure d'une fenêtre glissante devient lisible d'un coup d'œil : les fenêtres *arrière*
+      montent 1→5, les fenêtres *avant* redescendent 4→1, et seules celles au-dessus du seuil ont
+      produit un événement. Les quatre autres n'existent nulle part ailleurs.
+
+      **Trois pièges payés, tous silencieux.** (1) `InteractiveQueryService` choisit son instance
+      `KafkaStreams` par le **nom du thread** (`filterByThreadName` = `getName().contains(application.id)`) :
+      depuis un thread HTTP aucune ne correspond, `orElse(null)`, et ce n'est qu'un repli interne —
+      un balayage des trois instances — qui sauve la requête. Donc deux topologies ne doivent jamais
+      nommer un store pareillement. (2) `UnknownStateStoreException` **hérite de**
+      `InvalidStateStoreException` : attraper le parent ferait passer un défaut de câblage pour un
+      503 temporaire, qui ne passera jamais. Deux handlers, le plus spécifique d'abord. (3) Le
+      `@JsonIgnore` posé sur `count()` **pour le changelog** aurait retiré le compte de la réponse
+      HTTP — le remède d'un piège devient le défaut d'une autre frontière, d'où `BurstWindowView`.
+
+      *Vérif* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**, 9 modules.
+      `analytics-service` : **79 tests**, 0 échec. Puis en vrai, service lancé, les trois endpoints
+      répondent — 6 positions de stock triées par SKU, `404` sur un SKU absent, `400` sur
+      `lookback=PT0S` et `lookback=-PT5M`, liste vide en `200` pour un client sans fenêtre dans
+      l'intervalle (un store fenêtré ne distingue pas « inconnu » de « rien fait »), 0 ERROR dans la
+      trace. Sabotage sur `ApiWiringTest` : renommer `/stores/stock` → **1 échec sur 2**, le test de
+      loopback restant vert. **Non vérifié en vrai** : le 503 « store pas encore interrogeable »,
+      qui demande de gagner une course au démarrage ; il n'est couvert que par un test unitaire.
+
+      Commit [`5822db9`](../../../commit/5822db9).
+- [x] **P9-T7** Comprendre les topics internes générés (`-changelog`, `-repartition`) et leur coût. *(2026-12-27)*
+      Ardoise propre (groupes et topics internes supprimés, état du groupe attendu à `Empty`), puis
+      un démarrage : **24 → 30 topics**, six apparus, nommés
+      `<application.id>-<nom>-{changelog,repartition}`.
+
+      ```
+      analytics-service-fraud-orders-by-customer-1m-changelog
+      analytics-service-fraud-orders-by-customer-repartition
+      analytics-service-revenue-revenue-by-currency-5m-changelog
+      analytics-service-revenue-revenue-by-currency-repartition
+      analytics-service-stock-order-lines-by-sku-repartition
+      analytics-service-stock-stock-by-sku-changelog
+      ```
+
+      **Ils ne vont pas par paires**, et c'est le premier contresens à défaire. Un topic de
+      repartition naît d'un **re-clage**, un changelog naît d'un **store** : ce sont deux étapes
+      sans rapport. `stock` en est la preuve — son `order-lines-by-sku-repartition` sert le re-clage
+      des lignes de commande, son `stock-by-sku-changelog` sauvegarde la KTable, et aucun des deux
+      n'implique l'autre. Compter « une paire par topologie » donnerait le bon total ici par
+      coïncidence.
+
+      **Les trois régimes de configuration**, mesurés :
+
+      | topic | cleanup.policy | retention.ms | segment.bytes |
+      |---|---|---|---|
+      | changelog de KTable | `compact` | *(aucune)* | défaut |
+      | changelog fenêtré | `compact,delete` | calculée (voir ci-dessous) | défaut |
+      | repartition | `delete` | **-1** | **52 428 800** |
+
+      **Le coût caché de la tolérance au retard.** La retention d'un changelog fenêtré est
+      *calculée*, et la formule tombe exactement sur la mesure :
+
+      ```
+      revenue : 5 min (fenêtre) + 1 min (grace) + 24 h = 86 760 000 ms   mesuré 86 760 000
+      fraude  : 2 × 1 min       + 720 h (grace) + 24 h = 2 678 520 000   mesuré 2 678 520 000
+      ```
+
+      Les 24 h sont `windowstore.changelog.additional.retention.ms`, dont le défaut `86400000L` est
+      vérifié au bytecode. Deux enseignements. Une fenêtre **glissante** compte **2 ×** sa
+      `timeDifference`, pas une fois. Et surtout, le `FRAUD_GRACE=PT720H` de P9-T5 — un réglage
+      d'application, posé pour rendre un rejeu reproductible — a fait passer la retention de ce
+      topic de ~1 jour à **~31 jours** : un réglage applicatif fixe en silence une retention
+      **côté broker**, et rien dans la configuration du service ne le dit.
+
+      **Le purge, et pourquoi l'offset de fin ment.** Un topic de repartition a
+      `retention.ms=-1` : le broker n'en effacera jamais rien, c'est Kafka Streams qui purge
+      lui-même par `deleteRecords` après commit. Résultat mesuré :
+
+      ```
+      fraud-orders-by-customer-repartition   début=35  fin=35  ->  0 record présent, 8 712 o sur disque
+      stock-order-lines-by-sku-repartition   début=46  fin=46  ->  0 record présent, 11 785 o sur disque
+      stock-by-sku-changelog                 début=0   fin=6   ->  6 records,        1 116 o
+      ```
+
+      Lire le seul offset de fin (`--time -1`, le défaut) annonce « 35 records » là où il n'en reste
+      **aucun** : le purge avance le **début** du log. Et les octets, eux, restent — `deleteRecords`
+      ne libère que des **segments entiers**, et le segment actif n'est jamais supprimable. D'où le
+      `segment.bytes` à 50 Mo au lieu du 1 Go du broker : des segments plus petits sont ce qui rend
+      le purge capable de rendre du disque. Sur un labo le segment ne roule jamais, donc le coût
+      disque d'un topic de repartition ne retombe **jamais** à zéro. Corollaire inquiétant : si
+      Streams s'arrête, plus personne ne purge, et `retention.ms=-1` dit que le broker ne prendra
+      pas le relais.
+
+      **Le coût, en chiffres.** Pour lire 46 923 o d'événements (`shop.order.events.v1` 25 601 o +
+      `shop.inventory.events.v1` 21 322 o), les trois topologies ont écrit **40 785 o** de topics
+      internes, soit **87 %** du volume source — l'état stocké approche le double du flux d'entrée.
+      Et **18 partitions ajoutées** (6 topics × 3) contre 6 partitions lues : sur un vrai cluster
+      c'est la partition, pas l'octet, qui coûte — fichiers ouverts, réplication, métadonnées de
+      contrôleur. Le facteur de réplication de ces topics vaut **1** ici (broker unique) ; en
+      production il se règle par
+      `spring.cloud.stream.kafka.streams.binder.configuration.replication.factor`, et chaque
+      changelog devient alors aussi cher à écrire que le topic métier qu'il résume.
+
+      *Vérif* : avant **24** topics dont **0** interne, après **30** dont **6**, puis `--describe`
+      de chacun pour les configurations ci-dessus, `kafka-get-offsets` aux deux bornes pour le
+      purge, et `kafka-log-dirs` pour les octets. Service lancé sans une ligne `ERROR`, les quatre
+      topologies ayant produit (39 `[CA]`, 6 `[STOCK]`, 46 `[STOCK+CMD]`, 6 `[FRAUDE]`).
+      **Aucun code modifié** : la tâche est une mesure. Un test de cablage sur les noms de topics
+      internes a été écarté — il les dériverait de `application.id` et du nom du store, donc
+      redirait le code au lieu de le vérifier (la tautologie de `SchemaCoherenceTest`).
+
+      Commit [`d2c9a16`](../../../commit/d2c9a16).
+- [x] **P9-T8** `TopologyTestDriver` pour tester la topologie sans broker. *(2026-12-27)*
+      Onze tests sur deux topologies, en **0,85 s**, là où chaque vérification de la phase coûtait
+      un démarrage réel d'environ cinq minutes, une ardoise à nettoyer, et un résultat dépendant de
+      l'entrelacement des partitions. Le driver exécute la **vraie** fonction — celle que le binder
+      appelle — en un seul thread et livre les records dans l'ordre.
+
+      **Ce que le driver a corrigé dans ce qu'on croyait savoir.** Au seuil de 3, les cinq
+      commandes de `cust-lat2` produisent **6 émissions pour 5 fenêtres** : une fenêtre franchit le
+      seuil, émet, puis grandit et émet de nouveau. Le broker en avait montré 5, parce que son
+      **cache de records** coalesce une partie des mises à jour. Autrement dit le nombre d'alertes
+      observé au broker n'était pas une propriété de la topologie, mais un artefact de cache — et
+      rien, au broker, ne permettait de le savoir. Le driver a un cache nul, donc il montre la
+      vérité non coalescée.
+
+      **La sémantique de la fenêtre glissante, enfin épinglée.** Cinq commandes en 3,3 s dessinent
+      **neuf** fenêtres : les fenêtres *arrière* `[t - taille, t]` montent 1→5, les fenêtres *avant*
+      `[t + 1 ms, t + 1 ms + taille]` redescendent 4→1. Un test nomme explicitement l'écart d'une
+      milliseconde qui avait fait plafonner le compte à 4 et s'était alors lu comme un défaut.
+
+      **Et la limite des stores non versionnés est désormais figée par un test.** Deux commandes du
+      même SKU, à une seconde d'écart d'instant d'événement, reçoivent `SANS_POSITION` puis
+      `SUFFISANT` : seul l'ordre de **traitement** les sépare, les stores versionnés étant RocksDB
+      uniquement, donc indisponibles ici.
+
+      *Dette de méthode soldée* : la topologie de stock est un `BiConsumer` sans puits, sa seule
+      sortie observable est son journal — c'est d'ailleurs en le lisant que le défaut de P9-T4 avait
+      été trouvé. Le test entre par la même porte, avec un `ListAppender` Logback, sans toucher au
+      code de production.
+
+      *Vérif* : `./mvnw -pl analytics-service test -Dtest='*TopologyTest'` → **11 tests, 0 échec**
+      (fraude 6 en 0,649 s, stock 5 en 0,205 s). Sabotage sur la décision de P9-T4 — remettre
+      `join` à la place de `leftJoin` → **3 échecs sur 5** côté stock, les 6 tests de fraude restant
+      verts dans le même run ; `leftJoin` restauré et vérifié. `./mvnw clean verify -Pintegration
+      -fae` → **BUILD SUCCESS**, 9 modules. **Aucun broker démarré de toute la tâche.**
+
+      Commit [`9c80f06`](../../../commit/9c80f06).
+- [x] **P9-T9** `docs/patterns/09-kafka-streams.md` : event time vs processing time, grace period, messages en retard. *(2026-12-28)*
+      **Le fil de la fiche : il y a trois horloges, et choisir la bonne ne regle pas le
+      probleme.** Le temps d'evenement rend une agregation juste sur un flux VIVANT ; il ne
+      reconstitue pas le passe. Les trois topologies de la phase l'ont paye par trois chemins
+      independants, ce qui est precisement ce qui fait une fiche : P9-T2 par le re-clage (ecart
+      stream time / record jusqu'a **5,29 jours**), P9-T5 par la tolerance au retard (meme code,
+      memes donnees : 4 alertes, puis **0**, puis 6), P9-T4 par le join stream-table (des ages de
+      preuve **negatifs** jusqu'a -160 321 s). Le mecanisme est le meme a chaque fois — le stream
+      time avance par le MAXIMUM vu et ne recule jamais, donc un seul record recent fait expirer
+      ses voisins anciens.
+
+      **Un detail releve en redigeant, et qui est lui-meme la demonstration** : P9-T2 a consigne
+      **83** records ecartes dans le javadoc d'`OccurredAtExtractor` et **93** dans `TASKS.md`,
+      pour le meme historique et dans le meme commit. Le compte des rejets n'est donc pas plus
+      reproductible que le resultat. La fiche le dit tel quel plutot que de trancher pour un des
+      deux chiffres.
+
+      **Ce que la fiche ajoute aux taches, au lieu de les resumer.** Un tableau
+      `builder.table()` contre `groupByKey().aggregate()` qui part de la nature du topic (etat ou
+      deltas) et non de l'API ; un tableau des deux fenetres de la phase qui oppose « pas
+      regulier » et « ecart entre records » ; les neuf fenetres de `cust-lat2` lues par
+      Interactive Queries comme illustration de la semantique glissante, y compris la
+      milliseconde de la fenetre *avant* ; et les cinq sabotages qui font apparaitre chaque
+      defaut, dont le plus economique de la phase — `FRAUD_GRACE=PT5M` sur l'historique complet :
+      110 rejets, **0 alerte**, service `RUNNING`, aucune erreur.
+
+      **La conclusion est une regle de methode, pas un resume** : en Kafka Streams le mode
+      d'echec normal est le SILENCE. Record ecarte, partition perdue, store qui ne charge pas,
+      cle de configuration ignoree — rien ne leve, tout continue, et le resultat reste
+      plausible. D'ou la section « comment verifier » qui refuse l'actuator (`UP` avec un moteur
+      en `ERROR`), demande les lignes `State transition`, les **deux** bornes d'offset sur un
+      topic interne, et le compte des `Skipping record for expired window` avant de croire un
+      agregat.
+
+      *Verif* : 413 lignes, 22 Ko, CRLF et UTF-8 sans BOM comme les huit autres fiches. Les
+      references de code ont ete verifiees une par une contre le depot — endpoints et parametre
+      `lookback` de `StateStoreController`, role reel d'`OfflineStreamsTest` (une base de test
+      qui neutralise le `StreamsBuilderFactoryManager`, et non un garde-fou, corrige apres
+      lecture du fichier), noms des trois `application-id` par fonction. **Aucun code modifie.**
+      Commit [`1d9c6ec`](../../../commit/1d9c6ec).
+- [x] **P9-T10** `inventory-service` publie un véritable **événement d'état** du stock
+      (`sku`, `available`, `reserved`) sur un nouveau `shop.inventory.state.v1` **compacté**, lu
+      par un `builder.table()`. *(2026-12-28)* *(ouverte en P9-T3, second temps du choix fait ce
+      jour-là)*
+
+      **Contrat.** `StockStateChanged(envelope, sku, available, reserved)`, agrégat = l'article,
+      `available`/`reserved` contraints `>= 0` — zéro est un état normal, le négatif est ce que la
+      table refuse (`CHECK stock_reserved_positive`). Deux fabriques : `causedBy` pour un
+      mouvement, `snapshot` pour un amorçage, **racine** (une photographie de la base ne prolonge
+      aucune affaire). Les trois points d'enregistrement de CLAUDE.md payés ensemble : schéma JSON,
+      `EventTypeRegistry`, `schemas/subjects.properties`.
+
+      **Producteur.** `reserve`/`release` passent en `update … returning sku, available, reserved` :
+      l'état d'après vient de l'instruction qui modifie, pas d'un calcul refait côté application.
+      Chaque mouvement écrit **deux** lignes d'outbox dans la même transaction, le delta et l'état.
+      Rien n'est publié sur le chemin `StockUnavailable` : aucun stock n'a bougé. Amorçage par
+      `POST /lab/inventory/state/snapshot` (profil `lab`), parce qu'une table ne connaît que les
+      clés dont elle a vu passer un record.
+
+      *Vérif broker* — topic `cleanup.policy=compact`, 3 partitions ; sujet
+      `shop.inventory.state.v1-StockStateChanged` id=18 ; amorçage `{"published":8}`, 8 lignes
+      d'outbox publiées, 8 records sur le topic, `causationId: null` et `correlationId == eventId`
+      sur chacun, clé = `sku`. Les 4 topologies en `RUNNING`, `[STOCK-ETAT]` × 8, changelog
+      `analytics-service-stock-state-stock-state-by-sku-changelog` créé, `cleanup.policy=compact`
+      **tout court** — la règle de P9-T3 vérifiée par son autre cas : une KTable n'expire pas,
+      seule une fenêtre a besoin de `compact,delete`.
+
+      *Vérif du remplacement, au broker* — une vraie commande (`POST /orders`, SKU-RARE ×1) à
+      travers la saga : `stock` passe de `1/0` à `0/1`, l'outbox porte le couple
+      `StockReserved` + `StockStateChanged` sur le même article, et la table rend
+      `{"sku":"SKU-RARE","available":0,"reserved":1}` en restant à **8** clés — remplacement, pas
+      addition. 12 records sur le topic pour 8 clés : 4 remplacements, que la compaction effacera.
+
+      **La leçon, les deux lectures côte à côte.** Les deux sont incomplètes, et pas de la même
+      façon :
+
+      | SKU | `/stores/stock` (deltas, P9-T3) | `/stores/stock-state` (états, P9-T10) |
+      |---|---|---|
+      | SKU-1 | net=+6 (res 11 / lib 8) | dispo=97 réservé=3 |
+      | SKU-2 | **absent** | dispo=98 réservé=2 |
+      | SKU-3 | net=+2 (res 3 / lib 1) | dispo=98 réservé=2 |
+      | SKU-9 | net=+0, **6 refus** | **absent** (404) |
+      | SKU-LIMIT | **absent** | dispo=2 réservé=0 |
+      | SKU-RARE | **absent** | dispo=0 réservé=1 |
+      | SKU-VIDE | net=+0, 3 refus | dispo=0 réservé=0 |
+
+      Trois faits s'y lisent. (1) **Un net n'est pas un stock** : SKU-1 annonce +6 réservations
+      nettes quand la base en porte 3 — la rétention de 7 jours du topic d'événements a mangé les
+      mouvements plus anciens, et un repliement de deltas sur un topic `delete` ne peut par
+      construction pas rendre un absolu. (2) **Trois articles n'existent que dans l'état** : ils
+      n'ont pas bougé depuis que le topic d'événements existe, donc aucun delta ne les mentionne.
+      (3) **SKU-9 n'existe que dans les deltas** : 6 refus pour un article absent de la table de
+      stock, donc absent du topic d'état — et c'est l'anomalie la plus intéressante du lot, celle
+      que la table d'états ne verra jamais.
+
+      *Mesure annexe* — le `peek` d'une KTable matérialisée n'émet qu'au **flush du cache de
+      records** : premières lignes `[STOCK-ETAT]` à 22:30:08 pour un moteur `RUNNING` à 22:29:38,
+      soit exactement `commit.interval.ms` (30 s). Le store, lui, répondait déjà. Un journal muet
+      pendant 30 secondes ne dit donc rien sur la topologie.
+
+      *Vérif* : `./mvnw test -fae` → BUILD SUCCESS, 9 modules. Nouveaux tests : 7 sur
+      `StockStateTopologyTest` (remplacement, zéro ≠ absence, clé jamais vue, type étranger,
+      pierre tombale), 3 sur l'amorçage, 2 de câblage (destination compactée, type `KTable` lu par
+      réflexion sur `getGenericReturnType`), 1 de profil.
+      Commit [6c4b697].
 
 ---
 
@@ -915,15 +2564,370 @@ Objectif : traiter les flux, pas les messages un par un.
 
 Objectif : tester de l'asynchrone sans `Thread.sleep`.
 
-- [ ] **P10-T1** Tests unitaires de domaine sans Kafka (agrégat, décisions de saga).
-- [ ] **P10-T2** `@EmbeddedKafka` pour les tests producer/consumer rapides.
-- [ ] **P10-T3** Testcontainers 2.0.5 : broker + Schema Registry + Postgres, profil `integration`.
+- [x] **P10-T1** Tests unitaires de domaine sans Kafka (agrégat, décisions de saga). *(2026-12-29)*
+
+      **Ce que couvrait déjà le dépôt**, et qu'il était inutile de refaire : `OrderTest` (11 tests)
+      replie l'agrégat sur son histoire — trou de séquence, histoire ne commençant pas par
+      `OrderPlaced`, événement après un état terminal, type inconnu ; `AdvanceOrderServiceTest`
+      (22 tests) exerce les transitions de la saga ; `AuthorizationPolicyTest` la règle
+      d'autorisation. Les décisions de saga **de haut niveau** étaient donc testées.
+
+      **Ce qui ne l'était pas : les primitives dont ces décisions dépendent.** Six types de domaine
+      portaient des invariants sans aucun test, et chacun est une frontière après laquelle plus rien
+      ne vérifie :
+
+      | Classe | Tests | Ce qui n'était pas gardé |
+      |---|---|---|
+      | `OrderStatus` | 6 | `rank()` rend `ordinal()` : l'ordre de déclaration **est** le chemin nominal |
+      | `OrderEventRecord` | 8 | les 6 gardes de la ligne d'event store, dont `sequence >= 1` |
+      | `PaymentDecision` | 5 | les deux états exclusifs : refus sans motif, autorisation **avec** motif |
+      | `Reservation` | 6 | `isReserved` / `isCancelled` ne doivent confondre aucun des 4 statuts |
+      | `OrderLineSnapshot` | 4 | quantité `> 0`, SKU non blanc — la liste attendue de la projection |
+      | `Shipment` | 7 | la dérivation déterministe : rejouer redonne la **même** expédition |
+
+      **Le défaut trouvé, et prouvé par un test qui échoue d'abord.** `Shipment.trackingNumberFor`
+      appelait `toUpperCase()` **sans locale**. Sous locale turque, mesuré :
+      `trackingNumberFor("order-id-42")` rend `TRK-İD-42` (I point, U+0130) au lieu de `TRK-ID-42`
+      — donc deux instances du service tournant avec des locales différentes dérivent deux numéros
+      de suivi **différents pour la même commande**, alors que la dérivation existe précisément pour
+      être stable. Latent tant que les identifiants sont hexadécimaux (aucun `i`) : il attend le
+      premier qui en porte un. Corrigé en `toUpperCase(Locale.ROOT)`.
+
+      Le `grep` du site recopié a trouvé le second, plus grave : `LabTransactionController` dérivait
+      son **préfixe transactionnel** par `ending.name().toLowerCase()`, et `COMMIT` porte un `I` —
+      en turc le préfixe devient `lab-commıt-`, soit un autre `transactional.id`. Or celui-ci doit
+      être **stable d'un redémarrage à l'autre**, sinon la transaction laissée ouverte par
+      l'incarnation précédente n'est close qu'au bout de `transactional.id.expiration.ms`, **7 jours**
+      par défaut. Une locale ne doit pas pouvoir décider de cela. Corrigé de même.
+
+      *Vérif* : `./mvnw test -fae` → BUILD SUCCESS, 9 modules, **36 tests de domaine ajoutés**
+      (6 + 8 + 5 + 6 + 4 + 7), tous hors Kafka, hors Spring et hors base — aucun contexte monté,
+      aucun conteneur.
+
+      ```
+      OrderStatusTest        Tests run: 6, Failures: 0, Errors: 0
+      OrderEventRecordTest   Tests run: 8, Failures: 0, Errors: 0
+      PaymentDecisionTest    Tests run: 5, Failures: 0, Errors: 0
+      ReservationTest        Tests run: 6, Failures: 0, Errors: 0
+      OrderLineSnapshotTest  Tests run: 4, Failures: 0, Errors: 0
+      ShipmentTest           Tests run: 7, Failures: 0, Errors: 0
+      ```
+
+      **Un piège de méthode évité en chemin** : la première version du test « deux états de même
+      rang » asserait `status.rank()).isEqualTo(status.rank())` — une tautologie, verte quoi qu'il
+      arrive, exactement le défaut de la constante `LISTENED_STAGES` de la phase 7. Réécrite en
+      « les rangs du chemin nominal n'ont aucun doublon ». De même, l'ordre des constantes est
+      épinglé **à la main** (`containsExactly`) et non dérivé d'`ordinal()`, sans quoi le test
+      tirerait sa référence de ce qu'il contrôle.
+      Commit [57caf71].
+- [x] **P10-T2** `@EmbeddedKafka` pour les tests producer/consumer rapides. *(2026-12-29)*
+
+      **Ce qui existait déjà** : quatre classes à broker embarqué — `RetryChainTest`,
+      `DltReplayTest`, `KafkaTransactionTest`, `OutboxPublisherIT` — toutes en `@SpringBootTest`,
+      donc chacune avec son contexte d'application complet. Elles couvrent la chaîne de retry, le
+      rejeu DLT, les transactions et l'outbox.
+
+      **Ce qui manquait : le chemin producteur → broker → consumer lui-même.** Les serdes du
+      contrat n'étaient éprouvés qu'**en mémoire** — sérialiser puis désérialiser dans le même
+      processus (`EventJsonSchemaSerdeTest`, `EventTypeRoutingDeserializerTest`). Trois propriétés
+      n'existent pourtant qu'au passage d'un broker, et n'étaient vérifiées qu'à la main sur le
+      broker du poste : le **choix de la partition** à partir de la clé, la **survie des en-têtes**,
+      et le fait qu'un **second groupe** relise ce qu'un premier a déjà lu.
+
+      `common-kafka` gagne donc `spring-boot-starter-kafka-test` (portée test) et
+      `EmbeddedRoundTripTest`, **7 tests** :
+
+      | Test | Ce qu'il établit |
+      |---|---|
+      | aller-retour | l'événement ressort `isEqualTo` l'original, enveloppe comprise |
+      | en-têtes | `eventId`, `eventType`, `correlationId` survivent au broker |
+      | clé → partition | les 5 envois d'une même clé tombent sur `murmur2(clé) % 3` |
+      | deux clés | deux clés différentes tombent sur des partitions différentes |
+      | deux types | `PaymentAuthorized` et `PaymentDeclined` sur le même topic, chacun dans sa classe |
+      | sans en-tête | repli sur `envelope.eventType`, en-tête réellement absent cette fois |
+      | second groupe | les offsets sont par groupe — d'où la clé composite de `processed_event` |
+
+      **`@EmbeddedKafka` SANS `@SpringBootTest`, et c'est là qu'est le « rapide ».** L'annotation est
+      traitée par `EmbeddedKafkaCondition`, qui est une `ExecutionCondition` **et** un
+      `ParameterResolver` JUnit 5 (vérifié par `javap`) : sur une classe de test ordinaire, elle
+      démarre le broker et l'injecte en paramètre, sans aucun contexte d'application. Mesure sur le
+      même build :
+
+      ```
+      DltReplayTest          17,97 s  18 tests  (@SpringBootTest)   ~1,00 s / test
+      RetryChainTest          9,09 s   5 tests  (@SpringBootTest)   ~1,82 s / test
+      KafkaTransactionTest    7,04 s   3 tests  (@SpringBootTest)   ~2,35 s / test
+      EmbeddedRoundTripTest   4,64 s   7 tests  (sans contexte)     ~0,66 s / test
+      ```
+
+      À lire avec sa limite : le coût fixe est le **broker**, pas le contexte, et une classe qui
+      amortit sur 18 tests s'en sort mieux qu'une qui en porte 3. Le contexte Spring ne se paie
+      qu'une fois par jeu de propriétés distinct — mais chaque jeu distinct crée un contexte **et
+      un broker** de plus.
+
+      **Le défaut payé en écrivant ce test** : `@EmbeddedKafka` posé sur la classe démarre **un
+      seul** broker pour toute la classe, et **rien n'efface les topics entre deux tests**. Une
+      méthode d'assistance qui lisait « LE record » du topic lisait en fait ceux de ses
+      prédécesseurs — `Expected size: 1 but was: 4`. Remède retenu : filtrer par **clé** dans la
+      sonde, chaque test ayant la sienne. Un topic par test serait l'autre réponse, plus propre mais
+      plus lente. C'est exactement le prix du broker partagé, c'est-à-dire de sa rapidité.
+
+      *Vérif* : `./mvnw test -fae` → BUILD SUCCESS, 9 modules, **574 tests** en 77,6 s de surefire.
+      `EmbeddedRoundTripTest` : `Tests run: 7, Failures: 0, Errors: 0`.
+      Commit [a88ee49].
+- [x] **P10-T3** Testcontainers 2.0.5 : broker + Schema Registry + Postgres, profil `integration`. *(2026-12-29)*
+
+      **Ce qui existait déjà, et ce qui manquait.** Dix-sept classes `*IT` utilisaient déjà
+      Testcontainers — mais **uniquement pour Postgres**. Le broker y était toujours
+      `@EmbeddedKafka`, et le Schema Registry toujours `mock://`. Donc, après neuf phases, aucun
+      test du dépôt n'avait jamais parlé à un **vrai** Schema Registry ni à l'image
+      `apache/kafka:4.4.0`. Un registre simulé est une autre implémentation : il ne parle pas HTTP,
+      ne rend pas les codes d'erreur que le service recevra, et n'applique pas la compatibilité de
+      la même façon.
+
+      **Le socle** : `IntegrationStack`, trois conteneurs démarrés une fois pour toute la JVM de
+      test (*singleton container pattern*, et non `@Testcontainers`, qui les arrêterait à chaque
+      classe) — `apache/kafka:4.4.0`, `confluentinc/cp-schema-registry:8.4.1`, `postgres:18-alpine`,
+      les images du compose, reliés par un `Network` partagé.
+
+      **`RealRegistryContractIT`**, 5 tests : le registre réel accepte les schémas **écrits à la
+      main** sous les sujets de `subjects.properties` et leur donne un id ; l'identifiant inscrit
+      dans le message — les quatre octets après le `0x00` — est bien **celui du registre** ; aller-
+      retour complet par le sérialiseur et le désérialiseur de production ; la compatibilité
+      **BACKWARD** est réellement appliquée, en HTTP ; un type non enregistré échoue à la
+      **publication**, pas à la lecture.
+
+      **`SharedMigrationsIT`**, 5 tests : les migrations partagées, qui vivent dans le jar de
+      `common-kafka` et sont appliquées par **cinq** services, testées depuis le module qui les
+      écrit — jusqu'ici une régression s'y serait découverte ailleurs, dans un service qui ne
+      l'avait pas causée. Clé primaire composite de `processed_event`, `source_topic` hors de la
+      clé, une seule unicité arbitre sur `outbox`, et la version du serveur.
+
+      **Quatre défauts payés en écrivant cette tâche**, tous consignés en CLAUDE.md §5 :
+
+      | Symptôme | Cause |
+      |---|---|
+      | `Invalid schema type JSON` à la **relecture** seulement | les constructeurs courts de `CachedSchemaRegistryClient` n'enregistrent que le provider **Avro** |
+      | `testCompatibility` rend **true** sur un champ obligatoire ajouté | **mesure fausse, corrigée en P10-T6** : la mutation n'avait pas trouvé sa cible, donc le schéma était intact. Un champ obligatoire ajouté **est** refusé ; un changement de **type** aussi |
+      | `Unsupported Database: PostgreSQL 18.7` | `flyway-core` ne connaît aucune base depuis Flyway 10 → `flyway-database-postgresql` |
+      | le registre ne joint pas le broker | `getBootstrapServers()` rend une adresse de l'**hôte** → `withListener("kafka:19092")` + alias réseau |
+
+      Le deuxième est le plus instructif, et il l'est devenu doublement : une mutation de schéma par
+      `String.replace` dont l'ancre ne correspond pas rend le schéma v1 **inchangé**, que le registre
+      accepte comme un doublon — d'où un `isNotEqualTo` sur le texte d'origine **avant**
+      d'enregistrer. **Et c'est de ce défaut que venait la mesure elle-même** : remesuré en P10-T6,
+      un champ obligatoire ajouté est bel et bien **refusé**
+      (`REQUIRED_PROPERTY_ADDED_TO_UNOPEN_CONTENT_MODEL`). La conclusion consignée ici portait sur le
+      schéma intact. Corrigé en P10-T6, CLAUDE.md §5 compris.
+
+      *Vérif* : `./mvnw verify -Pintegration -fae` → **BUILD SUCCESS**, 9 modules, 3 min 07.
+      **171 tests d'intégration** en 19 classes (dont les 10 nouvelles), 574 tests unitaires,
+      0 échec.
+      Commit [5783cbf].
       *Vérif* : `./mvnw verify -Pintegration`.
-- [ ] **P10-T4** Awaitility partout, zéro `Thread.sleep` dans les tests.
+- [x] **P10-T4** Awaitility partout, zéro `Thread.sleep` dans les tests. *(2026-12-29)*
+
+      **L'état des lieux était meilleur que prévu, et le problème ailleurs.** Awaitility était déjà
+      utilisé dans 4 classes (13 sites), et il ne restait que **deux** `Thread.sleep` dans tout le
+      dépôt. Mais aucun des deux n'était une attente : les deux **tenaient un verrou de base**
+      pendant 600 ms, « le temps que l'autre transaction arrive ». Les remplacer par un `await()`
+      autour de l'assertion aurait été faux — ce n'est pas l'assertion qui attendait.
+
+      **Ce que ces deux sleeps cachaient vraiment.**
+
+      | Test | Ce que le sleep faisait | Le défaut |
+      |---|---|---|
+      | `JdbcInventoryLedgerIT` | garde le verrou 600 ms | la prémisse « la seconde a attendu » n'était **jamais vérifiée** |
+      | `JdbcOrderSagaStoreIT` | garde le verrou 600 ms | la prémisse était vérifiée **à la montre** (`attente > holdMillis / 2`) |
+
+      Le premier est le plus grave, et il a été **mesuré** plutôt que supposé : en reconstituant
+      l'ancienne forme et en faisant arriver la seconde transaction **après** le commit du premier,
+      la classe sort à **16 tests verts** — la seconde lisait zéro pour une tout autre raison, et
+      l'assertion finale restait vraie. Le test passait sans rien prouver. Le second défaut est le
+      symétrique : un seuil en millisecondes échoue sur une propriété parfaitement respectée dès
+      que la machine est chargée, et l'allonger ne fait que rendre l'échec plus rare.
+
+      **Aucune durée ne peut établir ce que ces tests veulent établir** : une durée mesure la
+      machine, pas le verrou. Postgres, lui, publie le fait — un backend bloqué porte
+      `wait_event_type = 'Lock'` dans `pg_stat_activity`. Les deux tests attendent donc ce fait
+      (`await().until(() -> backendsBlockedOnALock() >= 1)`), puis **l'assertent**.
+
+      *Vérif du remède par sabotage* : seconde transaction qui ne prend plus le verrou →
+      `ConditionTimeoutException` après 10 s, là où le sleep passait au vert.
+
+      **`NoSleepInTestsTest`**, 2 tests, pour que la forme ne revienne pas : la liste des fichiers
+      vient du **système de fichiers** (`*/src/test/java` de chaque module), jamais d'une liste
+      tenue à la main — un module ajouté demain est couvert sans une ligne de plus. Trois détails
+      qui font la différence entre un garde-fou et une tautologie :
+
+      - un **plancher** de fichiers explorés (60), sans quoi un chemin faux rendrait le test vert —
+        le défaut exact de `LISTENED_STAGES` et de `SchemaCoherenceTest` ;
+      - le motif interdit est **construit** (`"Thread" + ".sleep("`), donc le garde-fou se couvre
+        lui-même au lieu de devoir s'exclure ;
+      - les **commentaires sont retirés** avant analyse. La première version a signalé… le
+        commentaire qui explique pourquoi les sleeps ont été retirés. Un contrôle qui interdit
+        d'écrire *au sujet* de ce qu'il interdit se contourne en ne documentant plus rien.
+
+      *Vérif du garde-fou par sabotage* : un `Thread.sleep(600)` planté dans un fichier de test de
+      `shipping-service` → échec nommant le fichier ; retiré → vert.
+
+      *Vérif* : `./mvnw verify -Pintegration -fae` → **BUILD SUCCESS**, 9 modules, 3 min 24,
+      **576 tests unitaires** et **171 tests d'intégration**, 0 échec.
+      Commit [cc2dcec].
       *Vérif* : `Select-String -Pattern "Thread.sleep" -Path **/src/test/**` → aucun résultat.
-- [ ] **P10-T5** Test de saga de bout en bout : chemin heureux + chemin de compensation.
-- [ ] **P10-T6** Tests de compatibilité de schéma dans la CI (rejet d'un changement cassant).
-- [ ] **P10-T7** `docs/patterns/10-tester-asynchrone.md`.
+- [x] **P10-T5** Test de saga de bout en bout : chemin heureux + chemin de compensation. *(2026-12-29)*
+
+      **Ce que la saga entière n'avait jamais eu.** Chaque service avait ses tests, d'intégration
+      compris. La saga complète, elle, n'avait jamais été exercée autrement qu'**à la main** —
+      lancer les services, publier, lire les topics (phases 6 à 9). Ce qui ne se vérifie qu'ici
+      tient en une phrase : **personne n'orchestre**. Aucun des quatre services ne connaît les
+      autres, aucun ne sait qu'une saga existe, et pourtant une commande les traverse et atteint un
+      état terminal — ou revient en arrière.
+
+      **Nouveau module `saga-e2e`** : test uniquement, aucun artefact déployable, personne n'en
+      dépend. Le scénario entre par **HTTP** (`POST /orders`, comme un vrai client) et se vérifie
+      dans les **quatre bases**, jamais en lisant les topics : ce qui compte pour un client n'est
+      pas qu'un événement soit passé, mais que chaque service ait changé d'état.
+
+      | Chemin | Ce qui est établi |
+      |---|---|
+      | nominal | paiement autorisé → stock réservé → expédition créée → commande `COMPLETED`, stock réellement décrémenté, aucune ligne d'outbox en quarantaine |
+      | compensation | stock en rupture après un paiement **déjà autorisé** → `UNAVAILABLE`, commande `CANCELLED`, paiement **remboursé**, et aucune expédition créée |
+
+      La compensation est le cœur de la tâche : le paiement était **commité, chez un autre service,
+      dans une autre base**. Aucun rollback ne peut l'atteindre — il faut une opération **inverse**,
+      déclenchée par l'événement d'annulation. C'est tout le pattern, et il n'avait jamais été
+      prouvé de bout en bout.
+
+      **Trois défauts payés, dont deux qui faussaient le test sans le faire échouer** (CLAUDE.md §5) :
+
+      - **Quatre services dans une JVM ne sont pas quatre services.** Première version écrite : les
+        quatre contextes Spring dans la JVM du test. Les quatre `application.yml` sont au **même
+        chemin de classpath**, donc un seul est visible — les quatre ont lu celui d'`order-service`,
+        et ses migrations sont parties dans la base **payments**. Seul symptôme : un
+        `Port 8091 is already in use` sur le quatrième démarrage. D'où **quatre processus**
+        (`java -jar <service>-exec.jar`), et le `classifier=exec` sur le plugin Boot — sans lui, le
+        jar repackagé remplace l'artefact principal et un module qui en dépend compile contre un jar
+        dont aucune classe n'est sur le classpath.
+      - **`SpringApplicationBuilder.properties()` pose des propriétés PAR DÉFAUT**, donc les `yml`
+        les écrasent : les services ont parlé au **Postgres et au Kafka du poste** au lieu des
+        conteneurs. Résultats justes pour de mauvaises raisons, et topics de développement pollués.
+        Les **arguments** sont la source de plus haute précédence.
+      - **`cust-e2e-ko`** : `-ko` est le marqueur de carte refusée d'`AuthorizationPolicy`. Le test
+        de compensation **par rupture de stock** voyait donc bien une commande annulée — par
+        l'**autre** chemin de compensation. Deux chemins, un seul symptôme observable ; c'est
+        l'assertion sur le statut de `reservation` (`UNAVAILABLE` contre `CANCELLED`) qui les
+        sépare.
+
+      *Vérif de non-vacuité, par sabotage* : la même saga **sans payment-service** →
+      `ConditionTimeoutException` après 60 s sur le chemin nominal. Le test exige bien les quatre
+      services.
+
+      *Vérif* : `./mvnw verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules, 3 min 56.
+      `SagaEndToEndIT` : 2 tests, 33,8 s (quatre JVM démarrées comprises). Total **576 tests
+      unitaires** et **173 tests d'intégration**, 0 échec.
+      Commit [c7d06f1].
+- [x] **P10-T6** Tests de compatibilité de schéma dans la CI (rejet d'un changement cassant). *(2026-12-29)*
+
+      **Compatible avec quoi ?** P10-T3 avait déjà établi que le registre *sait* refuser un schéma
+      cassant : il enregistre une v1, la mute en mémoire, constate le refus. C'est une propriété du
+      **registre** — et elle ne protégeait le dépôt d'aucune ligne. Éditer `OrderPlaced.json` pour
+      faire passer `currency` de `string` à `number` laissait **tout le build au vert**. Un schéma
+      comparé à lui-même ne dit rien, et une copie figée des schémas dans les ressources de test
+      serait une déclaration parallèle de plus. La seule référence que le dépôt ne peut pas
+      contredire par oubli est l'**historique git** : `SchemaEvolutionIT` enregistre le fichier tel
+      qu'il était au point de base (`git merge-base HEAD main`, ou `-Deda.schema.baseline=<ref>`)
+      sous un sujet jetable en BACKWARD, et soumet le fichier de la copie de travail.
+
+      | Test | Ce qu'il établit |
+      |---|---|
+      | les douze schémas acceptés par le registre réel | avant cette tâche, **un seul** des douze y était soumis — un `$ref` pendant part en 422 qui désigne le payload, pas la référence (payé en P9-T5) |
+      | aucun schéma ne rompt sa version du point de base | **10 comparés**, 2 sans prédécesseur (`FraudSuspected`, `StockStateChanged`, nés après `main`) |
+      | un champ obligatoire ajouté est refusé | `REQUIRED_PROPERTY_ADDED_TO_UNOPEN_CONTENT_MODEL`, la règle nommée par le registre |
+      | un schéma **inchangé** est jugé compatible | le mode de panne de tout test de ce genre, épinglé pour qu'il ne se reproduise pas |
+
+      **Un fait documenté de ce dépôt était faux, et sa cause était écrite dans la même puce.**
+      CLAUDE.md §5 affirmait, « mesure à l'appui », qu'ajouter un champ `required` est jugé
+      **compatible** par `cp-schema-registry:8.4.1`. Remesure ici, verbose à l'appui :
+      `testCompatibility` rend **false**. La mesure d'origine portait sur une mutation par
+      `String.replace` qui **n'avait pas trouvé sa cible** — donc sur le schéma intact, que le
+      registre juge compatible et ré-enregistre sans créer de version (`getAllVersions` reste `[1]`,
+      mesuré). Autrement dit, le défaut que la puce décrivait *comme corollaire* était la cause de
+      son propre contre-exemple. Vérifié aussi que le refus ne tient pas à
+      `additionalProperties: false` : le même schéma ouvert est refusé pareillement. Corrigé, et le
+      commentaire de `RealRegistryContractIT` qui reprenait l'affirmation avec lui.
+
+      **Premier sabotage : le garde-fou neuf est resté vert sur le défaut exact qu'il vise.**
+      `currency` passé à `number` sur le disque → `./mvnw -pl common-kafka verify` → **4 tests
+      verts**. `SchemaCatalog` lit le **classpath**, donc `target/classes` ou, le module n'ayant pas
+      été reconstruit, le **jar installé** : le test comparait une version saine de `common-events` à
+      elle-même. Le symptôme ne dépend pas du code mais de l'**ordre de build** — en
+      `verify -Pintegration` complet il aurait mordu. Les deux côtés d'une comparaison doivent venir
+      de la même source : `git show` d'un côté, `Files.readString` de l'autre, jamais le build.
+
+      *Vérif par sabotage, après correction* : même édition → **échec**, nommant le schéma, le point
+      de base, les 10 comparés et les 2 sans prédécesseur. Fichier restauré, `git diff` vide.
+
+      **« Dans la CI »** : le dépôt n'a pas de remote GitHub, donc `.github/workflows/schema-compatibility.yml`
+      **n'a jamais été exécuté par un runner** — c'est dit dans le fichier. Ce qui est vérifié est la
+      **commande** qu'il lance, à l'identique, avec un point de base explicite :
+      `./mvnw -B -pl common-kafka -am verify -Pintegration -Dit.test=SchemaEvolutionIT -Dtest=SchemaCoherenceTest -Deda.schema.baseline=main`
+      → **BUILD SUCCESS**, 5 + 4 tests, **20,5 s**. Le workflow prend `origin/${{ github.base_ref }}`
+      et `fetch-depth: 0`, sans quoi le point de base n'existe pas dans un clone superficiel — et le
+      test échoue alors franchement plutôt que de passer à vide.
+
+      *Vérif* : `./mvnw verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules, 3 min 45,
+      **576 tests unitaires** et **177 tests d'intégration** (173 + 4), 0 échec.
+      Commit [34a0c4c].
+- [x] **P10-T7** `docs/patterns/10-tester-asynchrone.md`. *(2026-12-29)*
+
+      **Le fil de la fiche : un test asynchrone a TROIS états.** Il passe, il échoue, ou **il passe
+      sans rien prouver** — et le troisième ne se distingue du premier par aucun signe : même sortie,
+      même durée, même couleur. Ce n'est pas un défaut de rigueur, c'est structurel : vérifier une
+      propriété asynchrone demande de savoir **quand** regarder, **où** regarder et **à quoi**
+      comparer, et aucune des trois n'est donnée. Rater la première donne une attente par durée, la
+      deuxième une sonde qui tronque ou qui lit l'artefact d'avant, la troisième une tautologie.
+      Les trois sont vertes.
+
+      **Ce que la fiche ajoute aux tâches plutôt que de les résumer** : un tableau des cinq niveaux
+      de test avec, pour chacun, la propriété qui **n'existe qu'à ce niveau** et son coût mesuré
+      (0,66 s/test sans contexte, 33,8 s pour deux tests à quatre JVM) ; un tableau des cinq
+      garde-fous tautologiques du dépôt — `LISTENED_STAGES`, `SchemaCoherenceTest`,
+      `setAutoStartup(false)`, `rank()==rank()`, et la première version de `SchemaEvolutionIT` — en
+      regard de ce que chacun **comparait réellement** ; et la table inverse, « ce qu'on veut
+      garder → la source qui ne se déclare pas » (registre des conteneurs, `Files.list`, système de
+      fichiers, historique git, les quatre bases).
+
+      **Et une section que les tâches ne pouvaient pas contenir : « une mesure fausse vaut moins
+      qu'aucune mesure ».** La correction de P10-T6 n'est pas un détail d'une tâche, c'est la limite
+      de la méthode de tout le dépôt — qui écrit « mesuré » plutôt que « sans doute ». Une mutation
+      par `String.replace` dont l'ancre rate sa cible produit une mesure sur la chose **non
+      modifiée**, et le résultat surprenant tient alors lieu d'intérêt. D'où la règle, consignée
+      aussi dans la fiche : une affirmation « mesure à l'appui » n'est une mesure que si la chose
+      mesurée a eu lieu.
+
+      **Deux corrections de l'historique du suivi, faites avec la fiche.** L'entrée de P10-T3
+      consignait la mesure fausse corrigée en P10-T6 ; elle porte désormais le démenti plutôt que
+      d'être réécrite. Et le **tableau de bord** en tête de ce fichier avait cessé d'être tenu après
+      la phase 6 : il annonçait 0 tâche faite pour les phases 7 à 10 et un total de 105 tâches, là
+      où les cases du fichier en comptent **108**, dont 86 cochées. Un tableau de bord dérivé à la
+      main de la liste qu'il résume est exactement la déclaration parallèle que la fiche décrit —
+      recompté depuis les cases elles-mêmes.
+
+      *Vérif* : les sept sabotages de la phase sont rassemblés dans la fiche avec leur **résultat**,
+      pas leur intention — dont les deux les plus instructifs, qui sont des **réussites du
+      sabotage** : l'ancienne forme du test de verrou → 16 tests verts, et le garde-fou de schéma
+      lisant le classpath → 4 tests verts sur le défaut exact qu'il visait.
+      `./mvnw verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules, 3 min 45, 576 tests
+      unitaires et 177 d'intégration.
+      Commit [1f86b6a].
+
+---
+
+**Phase 10 terminée.** Sept tâches, de l'unitaire de domaine au test de saga à quatre processus,
+plus deux garde-fous de forme (`NoSleepInTestsTest`, `SchemaEvolutionIT`) et un workflow de CI. Le
+dépôt passe de 574 à **576 tests unitaires** et de 0 à **177 tests d'intégration** en profil
+`integration`, dont les **quatre** premiers qui parlent à un vrai Schema Registry.
 
 ---
 
@@ -931,7 +2935,71 @@ Objectif : tester de l'asynchrone sans `Thread.sleep`.
 
 Objectif : savoir ce qui se passe quand ça ne marche pas.
 
-- [ ] **P11-T1** Actuator + métriques Micrometer Kafka exposées en Prometheus.
+- [x] **P11-T1** Actuator + métriques Micrometer Kafka exposées en Prometheus. *(2026-12-29)*
+
+      **Ce qui existait, et ce que personne n'avait vérifié.** Les six services exposaient déjà
+      `health,info,metrics` depuis la phase 0. Ce qui manquait n'était pas l'actuator mais le
+      **point de collecte** : pas de `micrometer-registry-prometheus`, donc pas de
+      `/actuator/prometheus`. Déclaré dans `common-kafka`, dont les six services sont les seuls
+      consommateurs — six déclarations identiques dans six poms divergeraient, comme ont divergé les
+      deux scripts de création de topics.
+
+      **Le vrai contenu de la tâche était ailleurs : la moitié de l'instrumentation manquait, et le
+      tableau de bord n'était pas vide pour autant.** Mesure sur `order-service`, après cinq
+      publications **réelles** :
+
+      ```
+      spring_kafka_template_seconds_count{name="outboxKafkaTemplate"}   5
+      familles kafka_consumer_*                                       103
+      familles kafka_producer_*                                         0
+      ```
+
+      `KafkaMetricsAutoConfiguration` expose un `DefaultKafkaProducerFactoryCustomizer`, et
+      `KafkaAutoConfiguration` ne l'applique qu'à **sa propre** fabrique. Or ce dépôt en construit
+      deux à la main — celle de l'outbox (horloges courtes, P5-T3) et celle de la DLT brute
+      (sérialiseurs différents, P4-T6). Le chemin d'écriture par lequel passe **chaque événement
+      métier** n'avait donc ni taux d'erreur, ni latence de requête, ni octets envoyés. Ce qui rend
+      la lacune difficile à voir n'est pas son silence mais sa **compagnie** : les timers de
+      `KafkaTemplate` et les 103 familles côté consumer, eux, étaient bien là.
+
+      Après correction, même service, même scénario : **83 familles `kafka_producer_*`**, étiquetées
+      `client_id="order-service-outbox-1"`.
+
+      | Service mesuré | Avant | Après |
+      |---|---|---|
+      | `order-service` | 185 familles, 0 producteur | **270 familles**, 83 producteur |
+      | `analytics-service` | pas de point de collecte | **426 familles**, dont **126 `kafka_stream_*`** |
+
+      **Deux pièges de méthode, tous deux payés en mesurant** (CLAUDE.md §5) :
+
+      - **un producteur n'existe pas avant son premier envoi.** La première mesure a donné zéro
+        famille `kafka_producer_*` sur un service fraîchement démarré — ce qui était vrai, et ne
+        disait rien du câblage. `producerAdded` n'est appelé qu'à la **création** du producteur, que
+        la fabrique fait paresseusement. Il a fallu publier pour que la question ait un sens.
+      - **un registre Prometheus accepte des clés de tags incohérentes.** L'hypothèse inverse était
+        le prétexte tout trouvé pour ne pas étiqueter les fabriques instrumentées à la main.
+        Mesurée avant d'y croire : le registre accepte, et la collecte rend les deux séries. La
+        conséquence est l'inverse d'un soulagement — rien n'empêche d'étiqueter la **moitié** des
+        producteurs, et un `sum by (factory)` rangera les autres dans une étiquette vide sans jamais
+        lever. La cohérence des étiquettes est une discipline, pas une garantie : d'où aucun tag
+        ajouté, et un `client.id` explicite, qui est un réglage **Kafka**.
+
+      **`ObservabilityWiringTest`**, 4 tests, tous dérivés des fichiers et non d'une liste : chaque
+      service expose `prometheus`, chaque service étiquette ses métriques avec son nom, **toute
+      classe `@Configuration` qui construit une fabrique l'instrumente** — la restriction aux
+      `@Configuration` étant un fait du code et non une exception déclarée, les contrôleurs de
+      laboratoire construisant des fabriques **par requête**, dont l'instrumentation ferait exploser
+      la cardinalité. Plancher de 6 services, sans quoi un chemin faux rendrait la boucle vide.
+
+      *Vérif par sabotage* : `instrument(...)` retiré d'`OutboxConfiguration` **et** `prometheus`
+      retiré du `shipping-service` → **2 échecs sur 4**, chacun nommant sa cible
+      (`OutboxConfiguration.java`, `shipping-service -> health,info,metrics`). Restaurés → vert.
+
+      *Vérif* : `/actuator/prometheus` répond **200** sur `order-service` et `analytics-service`
+      (384 Ko de texte d'exposition pour le premier). `./mvnw verify -Pintegration -fae` →
+      **BUILD SUCCESS**, 10 modules, 3 min 53, **580 tests unitaires** et **177 d'intégration**,
+      0 échec.
+      Commit [9e6d60e].
 - [ ] **P11-T2** Prometheus + Grafana dans le compose, dashboard lag / débit / erreurs.
 - [ ] **P11-T3** Alerte sur consumer lag au-delà d'un seuil.
 - [ ] **P11-T4** Tracing distribué OpenTelemetry : un trace unique couvrant toute la saga.
@@ -961,6 +3029,103 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       *Vérif* : un POST qui annonce un autre `customerId` ou un prix arbitraire est rejeté.
       Origine : revue de sécurité du commit `685cefd`, limites assumées en phase 1 (cf.
       javadoc de `PlaceOrderRequest`).
+
+      **Ajout du 2026-12-25 — `GET /orders/{id}` entre dans le périmètre de cette tâche.** Revue de
+      sécurité du commit `54805fd` (P8-T5), signalée MEDIUM puis HIGH : *Missing authorization
+      (IDOR / BOLA, CWE-639)*. Le endpoint lit la projection par identifiant **sans vérifier à qui
+      la commande appartient**, et rend `customerId` dans sa réponse.
+
+      *Ce qui limite la portée, sans supprimer le défaut* : le service est lié au **loopback**
+      (CLAUDE.md §1), donc seul un processus de cette machine atteint le port ; `orderId` vaut
+      `"order-" + UUID.randomUUID()`, donc l'énumération est impraticable — mais un identifiant
+      **fuit** par mille chemins (une URL, un log, Kafka UI, un message de DLT), et c'est
+      exactement le mode d'exploitation d'un IDOR ; et aucune configuration CORS n'existe dans le
+      dépôt, donc une page malveillante peut déclencher la requête sans pouvoir **lire** la réponse.
+
+      *Pourquoi la correction n'est pas faite ici* : il n'y a aucune identité d'appelant à comparer.
+      Filtrer sur un `customerId` lu dans un en-tête ou un paramètre serait **pire que rien** — une
+      autorisation que le client choisit lui-même n'est pas une autorisation, et elle donnerait
+      l'apparence d'un contrôle là où il n'y en a aucun. Le correctif suppose un
+      `SecurityFilterChain` et un jeton, soit précisément cette tâche.
+
+      *Forme attendue du correctif* : exiger l'authentification sur `/orders/**`, puis filtrer la
+      projection sur le `customerId` **du jeton**, en rendant le **même 404** pour une commande
+      absente et pour une commande d'autrui — sans quoi la réponse révélerait l'existence de la
+      commande. La bonne nouvelle est que le 404 de P8-T5 est déjà ambigu **par conception** : le
+      filtre d'appartenance s'y glisse sans changer un mot du contrat.
+      *Vérif à ajouter* : un `GET` authentifié sur la commande d'un autre client rend 404, pas 403.
+
+      **Ajout du 2026-12-26 — l'exposition est devenue RÉELLE, et la note ci-dessus ne le disait
+      pas.** Tout ce qui précède a été écrit alors que `order_events` était **vide** : la projection
+      n'avait aucune ligne, et `GET /orders/{orderId}` rendait 404 pour **toutes** les commandes.
+      L'IDOR était donc décrit correctement et **inerte**. Depuis P8-T10 (commit
+      [`c66f597`](../../../commit/c66f597)), chaque `POST /orders` alimente la projection, et le
+      endpoint rend 200 avec `customerId`, le montant et le statut. Vérifié en vrai :
+      `{"orderId":"order-1e4dc5ff-…","customerId":"customer-live","status":"PENDING_PAYMENT",…}`.
+
+      Rien du raisonnement n'est invalidé — le correctif reste l'authentification, donc cette tâche —
+      mais la **priorité** change : ce n'est plus un défaut décrit sur un endpoint qui ne répond
+      jamais. Signalé à nouveau par la revue de sécurité du commit `c66f597`, à juste titre.
+
+      *Ce qui a été écarté, et pourquoi* : la revue propose de retirer `customerId` de la réponse, ou
+      de mettre le endpoint derrière le profil `lab`. Les deux défont du travail livré — le contrat
+      de `OrderSummaryResponse` et ses tests pour le premier, tout l'objet de P8-T5 pour le second —
+      et aucun des deux n'est une autorisation. S'y ajoute la raison déjà retenue en **P12-T9** :
+      fermer **un** des sept endpoints non authentifiés autrement que les six autres donne une
+      fausse sécurité. La mitigation qui tient reste le **loopback** (`address:
+      ${SERVER_ADDRESS:127.0.0.1}`, vérifié en place le 2026-12-26).
+- [ ] **P12-T9** Fermer le CSRF sur les endpoints qui écrivent dans Kafka sans authentification.
+      *Vérif* : une requête sans l'en-tête convenu est rejetée en 403, et un test le prouve par
+      endpoint — un en-tête ajouté à moitié ne casse rien et ne se voit nulle part.
+
+      **La surface**, telle qu'inventoriée le 2026-12-25 — sept endpoints changent un état, aucun
+      n'est authentifié :
+
+      | Endpoint | Profil | Effet |
+      |---|---|---|
+      | `POST /lab/producer/{burst,one}` | `lab` | écrit dans le topic **métier** `shop.order.events.v1` |
+      | `POST /lab/transactions/hang` | `lab` | **fige le LSO** d'une partition jusqu'à expiration |
+      | `POST /lab/eos/{produce,sweep,read}` | `lab` | des centaines de milliers de records par appel |
+      | `POST /admin/dlt/replay` | **toujours actif** | republie des messages de DLT dans les topics métier |
+      | `POST /orders` | **toujours actif** | crée une commande, démarre la saga — couvert par P12-T8 |
+      | `POST /admin/projections/order-summary/rebuild` | **toujours actif** | purge et reconstruit la projection de lecture (ajouté en P8-T6) |
+
+      **Sur le septième, ajouté le 2026-12-25** : il purge une table, donc il est en `POST` et un
+      test vérifie que le `GET` est refusé **avant** tout effet. Purge et reconstruction tiennent
+      dans une seule transaction : un appel abusif ne laisse jamais la projection vide, au pire il
+      la réécrit à l'identique. Et la projection ne contient rien qui ne soit dérivé de
+      `order_events` — c'est une nuisance de charge, pas une perte de données.
+
+      **Ce qui est déjà vrai, et qui limite la portée sans supprimer le défaut** : aucune
+      configuration CORS permissive dans le dépôt, donc les réponses ne sont pas lisibles en
+      cross-origin — l'exposition est en **écriture seule**, pas en exfiltration. **Précision du
+      2026-12-25** : cette phrase vaut pour le CSRF, c'est-à-dire pour ce qu'un **navigateur** peut
+      faire. Elle ne vaut pas pour l'API dans son ensemble depuis que `GET /orders/{id}` existe —
+      tout processus de cette machine y lit une commande, `customerId` compris, sans
+      authentification. Cette lecture-là relève de **P12-T8**, pas d'un en-tête anti-CSRF, qui ne
+      protégerait rien ici. Et tout est lié au
+      loopback (`server.address`, CLAUDE.md §1), donc la page malveillante doit être ouverte dans un
+      navigateur **de cette machine** — ce qui est précisément le cas du navigateur du développeur.
+
+      **Pourquoi ce n'est pas urgent, et pourquoi ça ne doit pas être oublié** : un formulaire
+      auto-soumis vers `http://localhost:8093/lab/eos/sweep` suffit à saturer le broker local, et
+      vers `/lab/transactions/hang` à bloquer une partition pour 30 s. C'est une nuisance de poste de
+      développement, pas une fuite de données. Mais `POST /admin/dlt/replay` n'est **pas** derrière
+      le profil `lab` : celui-là republie de vrais messages dans de vrais topics métier.
+
+      **Remède prévu** : un en-tête obligatoire qu'une requête *simple* cross-site ne peut pas poser
+      (`@PostMapping(value = "...", headers = "X-Lab-Request")`), posé par les scripts
+      d'`infra/experiments/`, ou un refus sur `Sec-Fetch-Site`. À faire sur **tous** les endpoints à
+      la fois : le faire sur un seul donnerait une fausse sécurité.
+
+      **Déjà corrigé, à ne pas refaire** : `GET /stats/reset` changeait un état et était donc
+      déclenchable par une simple balise `<img>` — aucune protection CSRF classique ne couvre un GET.
+      Passé en `POST` le 2026-12-25 (commit [`7be3876`](../../../commit/7be3876)), avec un test qui
+      assert les deux moitiés.
+
+      Origine : revue de sécurité automatique du commit [`6f99830`](../../../commit/6f99830) (P7-T5).
+      Le signalement portait sur `/lab/eos` seul ; l'inventaire ci-dessus montre qu'il concerne toute
+      la surface et **pré-existe** à la phase 7.
 
 ---
 

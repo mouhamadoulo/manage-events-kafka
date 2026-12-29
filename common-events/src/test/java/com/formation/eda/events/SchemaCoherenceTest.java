@@ -6,7 +6,16 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.stream.Stream;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -90,13 +99,84 @@ class SchemaCoherenceTest {
     @DisplayName("chaque sujet designe un topic connu de Topics")
     void everySubjectPointsAtAKnownTopic() {
         Properties subjects = loadSubjects();
-        Set<String> topics = Set.of(
-                Topics.ORDER_EVENTS, Topics.ORDER_STORE, Topics.PAYMENT_EVENTS,
-                Topics.INVENTORY_EVENTS, Topics.SHIPPING_EVENTS);
+        // WHY derive et non ecrit en dur : une liste figee ne connait pas le topic ajoute
+        // apres elle, donc elle refuse un sujet parfaitement valide — et la correction
+        // naturelle (ajouter la constante a la main) laisse le defaut en place pour la
+        // prochaine fois. La source de verite est Topics.
+        Set<String> topics = declaredTopics();
 
         subjects.forEach((type, topic) -> assertThat(topics)
                 .as("topic inconnu pour %s : %s", type, topic)
                 .contains((String) topic));
+    }
+
+    /**
+     * Le test qui manquait, et son absence a coute un moteur Kafka Streams arrete en vol.
+     *
+     * <p><b>Le defaut.</b> {@link #knownTypes()} derive sa liste de {@code subjects.properties}
+     * lui-meme, et {@link #everyRegisteredTypeHasASchemaAndASubject()} verifie ensuite que
+     * chaque type de cette liste a une ligne dans {@code subjects.properties} : une
+     * <b>tautologie</b>. Un type absent du fichier est absent de la boucle, donc invisible. Et
+     * {@link #noOrphanSchema()}, malgre son nom — « tout fichier correspond a un type connu » —
+     * ne regarde aucun fichier : il controle le sens inverse.
+     *
+     * <p><b>Ce que cela a coute.</b> P9-T5 a ajoute {@code FraudSuspected.json} et son entree au
+     * registre sans ligne de sujet. Les quatre tests sont restes verts, le service a demarre, et
+     * le defaut est sorti a la premiere alerte produite : {@code IllegalStateException: aucun
+     * topic declare pour FraudSuspected}, non rattrapee, moteur en {@code ERROR}. Un garde-fou
+     * qui ne peut pas voir une omission est pire que pas de garde-fou, puisqu'il fait croire la
+     * question reglee.
+     *
+     * <p><b>Le remede.</b> Partir des <b>fichiers de schema</b>, seule source que
+     * {@code subjects.properties} ne controle pas.
+     */
+    @Test
+    @DisplayName("tout fichier de schema a sa ligne de sujet et son entree au registre")
+    void everySchemaFileIsDeclared() {
+        Properties subjects = loadSubjects();
+        EventTypeRegistry registry = EventTypeRegistry.standard();
+        List<String> files = schemaFileTitles();
+
+        assertThat(files).as("aucun schema trouve sur le disque : le test se croirait vert")
+                .isNotEmpty();
+
+        for (String eventType : files) {
+            assertThat(subjects.getProperty(eventType))
+                    .as("ligne manquante dans subjects.properties pour %s — le producteur "
+                            + "echouera a la premiere publication, pas au demarrage", eventType)
+                    .isNotBlank();
+            assertThat(registry.classFor(eventType))
+                    .as("type absent d'EventTypeRegistry : %s", eventType)
+                    .isPresent();
+        }
+    }
+
+    /** Les titres deduits des fichiers {@code schemas/*.json}, hors table des sujets. */
+    private List<String> schemaFileTitles() {
+        try (Stream<Path> files = Files.list(Path.of("src/main/resources/schemas"))) {
+            return files.map(path -> path.getFileName().toString())
+                    .filter(name -> name.endsWith(".json"))
+                    .map(name -> name.substring(0, name.length() - ".json".length()))
+                    .sorted()
+                    .toList();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /** Les topics declares par {@link Topics}, derives et non recopies. */
+    private Set<String> declaredTopics() {
+        Set<String> topics = new LinkedHashSet<>();
+        for (Field field : Topics.class.getDeclaredFields()) {
+            if (Modifier.isStatic(field.getModifiers()) && field.getType() == String.class) {
+                try {
+                    topics.add((String) field.get(null));
+                } catch (IllegalAccessException e) {
+                    throw new IllegalStateException(field.getName(), e);
+                }
+            }
+        }
+        return topics;
     }
 
     /** Les types que le registre standard sait reconstruire. */

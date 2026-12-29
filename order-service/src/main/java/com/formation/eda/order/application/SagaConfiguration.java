@@ -17,8 +17,9 @@ import java.time.Duration;
 public class SagaConfiguration {
 
     @Bean
-    AdvanceOrderService advanceOrderService(OrderSagaStore orders, OutboxWriter outbox) {
-        return new AdvanceOrderService(orders, outbox);
+    AdvanceOrderService advanceOrderService(OrderSagaStore orders, OutboxWriter outbox,
+                                            OrderEventAppender history) {
+        return new AdvanceOrderService(orders, outbox, history);
     }
 
     /**
@@ -31,9 +32,10 @@ public class SagaConfiguration {
     @Bean
     SagaTimeoutService sagaTimeoutService(OrderSagaStore orders,
                                           OutboxWriter outbox,
+                                          OrderEventAppender history,
                                           @Value("${eda.saga.timeout:15m}") Duration timeout,
                                           @Value("${eda.saga.batch-size:100}") int batchSize) {
-        return new SagaTimeoutService(orders, outbox, timeout, batchSize);
+        return new SagaTimeoutService(orders, outbox, history, timeout, batchSize);
     }
 
     @Bean
