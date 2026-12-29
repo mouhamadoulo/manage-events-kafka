@@ -160,11 +160,12 @@ class RealRegistryContractIT {
         registry.updateCompatibility(subject, "BACKWARD");
         assertThat(registry.getCompatibility(subject)).isEqualTo("BACKWARD");
 
-        // WHY un changement de TYPE et non un champ obligatoire de plus. Le reflexe est d'ajouter
-        // un « required » : mesure faite contre le registre reel, il le juge COMPATIBLE
-        // (testCompatibility rend true), et le test serait alors vert en n'exercant rien. Un champ
-        // du contrat qui passe de string a number, lui, est une rupture sans ambiguite : aucun
-        // consumer porteur du nouveau schema ne relit les messages deja ecrits.
+        // WHY un changement de TYPE : un champ du contrat qui passe de string a number est une
+        // rupture sans ambiguite — aucun consumer porteur du nouveau schema ne relit les messages
+        // deja ecrits. (Un champ obligatoire AJOUTE est refuse lui aussi : voir
+        // SchemaEvolutionIT#anAddedRequiredFieldIsRefused, qui nomme la regle du registre. Une
+        // mesure contraire avait ete consignee ici ; elle portait sur une mutation qui n'avait pas
+        // trouve sa cible, donc sur le schema intact.)
         String v1Text = v1.canonicalString();
         String breakingText = currencyBecomesANumber(v1Text);
         // WHY cette assertion AVANT d'enregistrer : une mutation qui ne trouve pas sa cible rend la

@@ -2825,7 +2825,57 @@ Objectif : tester de l'asynchrone sans `Thread.sleep`.
       `SagaEndToEndIT` : 2 tests, 33,8 s (quatre JVM démarrées comprises). Total **576 tests
       unitaires** et **173 tests d'intégration**, 0 échec.
       Commit [c7d06f1].
-- [ ] **P10-T6** Tests de compatibilité de schéma dans la CI (rejet d'un changement cassant).
+- [x] **P10-T6** Tests de compatibilité de schéma dans la CI (rejet d'un changement cassant). *(2026-12-29)*
+
+      **Compatible avec quoi ?** P10-T3 avait déjà établi que le registre *sait* refuser un schéma
+      cassant : il enregistre une v1, la mute en mémoire, constate le refus. C'est une propriété du
+      **registre** — et elle ne protégeait le dépôt d'aucune ligne. Éditer `OrderPlaced.json` pour
+      faire passer `currency` de `string` à `number` laissait **tout le build au vert**. Un schéma
+      comparé à lui-même ne dit rien, et une copie figée des schémas dans les ressources de test
+      serait une déclaration parallèle de plus. La seule référence que le dépôt ne peut pas
+      contredire par oubli est l'**historique git** : `SchemaEvolutionIT` enregistre le fichier tel
+      qu'il était au point de base (`git merge-base HEAD main`, ou `-Deda.schema.baseline=<ref>`)
+      sous un sujet jetable en BACKWARD, et soumet le fichier de la copie de travail.
+
+      | Test | Ce qu'il établit |
+      |---|---|
+      | les douze schémas acceptés par le registre réel | avant cette tâche, **un seul** des douze y était soumis — un `$ref` pendant part en 422 qui désigne le payload, pas la référence (payé en P9-T5) |
+      | aucun schéma ne rompt sa version du point de base | **10 comparés**, 2 sans prédécesseur (`FraudSuspected`, `StockStateChanged`, nés après `main`) |
+      | un champ obligatoire ajouté est refusé | `REQUIRED_PROPERTY_ADDED_TO_UNOPEN_CONTENT_MODEL`, la règle nommée par le registre |
+      | un schéma **inchangé** est jugé compatible | le mode de panne de tout test de ce genre, épinglé pour qu'il ne se reproduise pas |
+
+      **Un fait documenté de ce dépôt était faux, et sa cause était écrite dans la même puce.**
+      CLAUDE.md §5 affirmait, « mesure à l'appui », qu'ajouter un champ `required` est jugé
+      **compatible** par `cp-schema-registry:8.4.1`. Remesure ici, verbose à l'appui :
+      `testCompatibility` rend **false**. La mesure d'origine portait sur une mutation par
+      `String.replace` qui **n'avait pas trouvé sa cible** — donc sur le schéma intact, que le
+      registre juge compatible et ré-enregistre sans créer de version (`getAllVersions` reste `[1]`,
+      mesuré). Autrement dit, le défaut que la puce décrivait *comme corollaire* était la cause de
+      son propre contre-exemple. Vérifié aussi que le refus ne tient pas à
+      `additionalProperties: false` : le même schéma ouvert est refusé pareillement. Corrigé, et le
+      commentaire de `RealRegistryContractIT` qui reprenait l'affirmation avec lui.
+
+      **Premier sabotage : le garde-fou neuf est resté vert sur le défaut exact qu'il vise.**
+      `currency` passé à `number` sur le disque → `./mvnw -pl common-kafka verify` → **4 tests
+      verts**. `SchemaCatalog` lit le **classpath**, donc `target/classes` ou, le module n'ayant pas
+      été reconstruit, le **jar installé** : le test comparait une version saine de `common-events` à
+      elle-même. Le symptôme ne dépend pas du code mais de l'**ordre de build** — en
+      `verify -Pintegration` complet il aurait mordu. Les deux côtés d'une comparaison doivent venir
+      de la même source : `git show` d'un côté, `Files.readString` de l'autre, jamais le build.
+
+      *Vérif par sabotage, après correction* : même édition → **échec**, nommant le schéma, le point
+      de base, les 10 comparés et les 2 sans prédécesseur. Fichier restauré, `git diff` vide.
+
+      **« Dans la CI »** : le dépôt n'a pas de remote GitHub, donc `.github/workflows/schema-compatibility.yml`
+      **n'a jamais été exécuté par un runner** — c'est dit dans le fichier. Ce qui est vérifié est la
+      **commande** qu'il lance, à l'identique, avec un point de base explicite :
+      `./mvnw -B -pl common-kafka -am verify -Pintegration -Dit.test=SchemaEvolutionIT -Dtest=SchemaCoherenceTest -Deda.schema.baseline=main`
+      → **BUILD SUCCESS**, 5 + 4 tests, **20,5 s**. Le workflow prend `origin/${{ github.base_ref }}`
+      et `fetch-depth: 0`, sans quoi le point de base n'existe pas dans un clone superficiel — et le
+      test échoue alors franchement plutôt que de passer à vide.
+
+      *Vérif* : `./mvnw verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules, 3 min 45,
+      **576 tests unitaires** et **177 tests d'intégration** (173 + 4), 0 échec.
 - [ ] **P10-T7** `docs/patterns/10-tester-asynchrone.md`.
 
 ---
