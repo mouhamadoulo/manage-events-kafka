@@ -2723,7 +2723,54 @@ Objectif : tester de l'asynchrone sans `Thread.sleep`.
       0 échec.
       Commit [5783cbf].
       *Vérif* : `./mvnw verify -Pintegration`.
-- [ ] **P10-T4** Awaitility partout, zéro `Thread.sleep` dans les tests.
+- [x] **P10-T4** Awaitility partout, zéro `Thread.sleep` dans les tests. *(2026-12-29)*
+
+      **L'état des lieux était meilleur que prévu, et le problème ailleurs.** Awaitility était déjà
+      utilisé dans 4 classes (13 sites), et il ne restait que **deux** `Thread.sleep` dans tout le
+      dépôt. Mais aucun des deux n'était une attente : les deux **tenaient un verrou de base**
+      pendant 600 ms, « le temps que l'autre transaction arrive ». Les remplacer par un `await()`
+      autour de l'assertion aurait été faux — ce n'est pas l'assertion qui attendait.
+
+      **Ce que ces deux sleeps cachaient vraiment.**
+
+      | Test | Ce que le sleep faisait | Le défaut |
+      |---|---|---|
+      | `JdbcInventoryLedgerIT` | garde le verrou 600 ms | la prémisse « la seconde a attendu » n'était **jamais vérifiée** |
+      | `JdbcOrderSagaStoreIT` | garde le verrou 600 ms | la prémisse était vérifiée **à la montre** (`attente > holdMillis / 2`) |
+
+      Le premier est le plus grave, et il a été **mesuré** plutôt que supposé : en reconstituant
+      l'ancienne forme et en faisant arriver la seconde transaction **après** le commit du premier,
+      la classe sort à **16 tests verts** — la seconde lisait zéro pour une tout autre raison, et
+      l'assertion finale restait vraie. Le test passait sans rien prouver. Le second défaut est le
+      symétrique : un seuil en millisecondes échoue sur une propriété parfaitement respectée dès
+      que la machine est chargée, et l'allonger ne fait que rendre l'échec plus rare.
+
+      **Aucune durée ne peut établir ce que ces tests veulent établir** : une durée mesure la
+      machine, pas le verrou. Postgres, lui, publie le fait — un backend bloqué porte
+      `wait_event_type = 'Lock'` dans `pg_stat_activity`. Les deux tests attendent donc ce fait
+      (`await().until(() -> backendsBlockedOnALock() >= 1)`), puis **l'assertent**.
+
+      *Vérif du remède par sabotage* : seconde transaction qui ne prend plus le verrou →
+      `ConditionTimeoutException` après 10 s, là où le sleep passait au vert.
+
+      **`NoSleepInTestsTest`**, 2 tests, pour que la forme ne revienne pas : la liste des fichiers
+      vient du **système de fichiers** (`*/src/test/java` de chaque module), jamais d'une liste
+      tenue à la main — un module ajouté demain est couvert sans une ligne de plus. Trois détails
+      qui font la différence entre un garde-fou et une tautologie :
+
+      - un **plancher** de fichiers explorés (60), sans quoi un chemin faux rendrait le test vert —
+        le défaut exact de `LISTENED_STAGES` et de `SchemaCoherenceTest` ;
+      - le motif interdit est **construit** (`"Thread" + ".sleep("`), donc le garde-fou se couvre
+        lui-même au lieu de devoir s'exclure ;
+      - les **commentaires sont retirés** avant analyse. La première version a signalé… le
+        commentaire qui explique pourquoi les sleeps ont été retirés. Un contrôle qui interdit
+        d'écrire *au sujet* de ce qu'il interdit se contourne en ne documentant plus rien.
+
+      *Vérif du garde-fou par sabotage* : un `Thread.sleep(600)` planté dans un fichier de test de
+      `shipping-service` → échec nommant le fichier ; retiré → vert.
+
+      *Vérif* : `./mvnw verify -Pintegration -fae` → **BUILD SUCCESS**, 9 modules, 3 min 24,
+      **576 tests unitaires** et **171 tests d'intégration**, 0 échec.
       *Vérif* : `Select-String -Pattern "Thread.sleep" -Path **/src/test/**` → aucun résultat.
 - [ ] **P10-T5** Test de saga de bout en bout : chemin heureux + chemin de compensation.
 - [ ] **P10-T6** Tests de compatibilité de schéma dans la CI (rejet d'un changement cassant).
