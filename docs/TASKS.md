@@ -2876,6 +2876,7 @@ Objectif : tester de l'asynchrone sans `Thread.sleep`.
 
       *Vérif* : `./mvnw verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules, 3 min 45,
       **576 tests unitaires** et **177 tests d'intégration** (173 + 4), 0 échec.
+      Commit [34a0c4c].
 - [ ] **P10-T7** `docs/patterns/10-tester-asynchrone.md`.
 
 ---
