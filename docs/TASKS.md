@@ -2,7 +2,7 @@
 
 **Source de vérité de l'avancement du projet.** Toute tâche terminée est cochée ici, datée, avec sa commande de vérification exécutée.
 
-Dernière mise à jour : **2026-12-19**
+Dernière mise à jour : **2026-12-29**
 
 ## Légende
 
@@ -27,15 +27,15 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 3 | Fiabilité producer | 6 | 6 | **terminée** |
 | 4 | Fiabilité consumer : retry, DLQ, idempotence | 8 | 8 | **terminée** |
 | 5 | Outbox transactionnel | 6 | 6 | **terminée** |
-| 6 | Saga chorégraphiée & compensation | 9 | 3 | **en cours** |
-| 7 | Transactions Kafka & exactly-once | 6 | 0 | à faire |
-| 8 | Event sourcing & CQRS | 9 | 0 | à faire |
-| 9 | Kafka Streams | 9 | 0 | à faire |
-| 10 | Stratégie de test | 7 | 0 | à faire |
+| 6 | Saga chorégraphiée & compensation | 9 | 9 | **terminée** |
+| 7 | Transactions Kafka & exactly-once | 6 | 6 | **terminée** |
+| 8 | Event sourcing & CQRS | 10 | 10 | **terminée** |
+| 9 | Kafka Streams | 10 | 10 | **terminée** |
+| 10 | Stratégie de test | 7 | 7 | **terminée** |
 | 11 | Observabilité & exploitation | 8 | 0 | à faire |
-| 12 | Prod-readiness & sécurité | 8 | 0 | à faire |
+| 12 | Prod-readiness & sécurité | 9 | 0 | à faire |
 | 13 | Synthèse & restitution | 5 | 0 | à faire |
-| | **Total** | **105** | **47** | |
+| | **Total** | **108** | **86** | |
 
 ---
 
@@ -2708,15 +2708,17 @@ Objectif : tester de l'asynchrone sans `Thread.sleep`.
       | Symptôme | Cause |
       |---|---|
       | `Invalid schema type JSON` à la **relecture** seulement | les constructeurs courts de `CachedSchemaRegistryClient` n'enregistrent que le provider **Avro** |
-      | `testCompatibility` rend **true** sur un champ obligatoire ajouté | le cas d'école d'une rupture BACKWARD n'en est pas une ici ; un changement de **type** l'est |
+      | `testCompatibility` rend **true** sur un champ obligatoire ajouté | **mesure fausse, corrigée en P10-T6** : la mutation n'avait pas trouvé sa cible, donc le schéma était intact. Un champ obligatoire ajouté **est** refusé ; un changement de **type** aussi |
       | `Unsupported Database: PostgreSQL 18.7` | `flyway-core` ne connaît aucune base depuis Flyway 10 → `flyway-database-postgresql` |
       | le registre ne joint pas le broker | `getBootstrapServers()` rend une adresse de l'**hôte** → `withListener("kafka:19092")` + alias réseau |
 
-      Le deuxième est le plus instructif : le test « le registre refuse un schéma cassant » serait
-      **passé au vert en n'exerçant rien**, puisque le registre accepte le champ obligatoire. Et
-      une mutation de schéma par `String.replace` dont l'ancre ne correspond pas rend le schéma v1
-      inchangé, que le registre accepte comme un doublon — d'où un `isNotEqualTo` sur le texte
-      d'origine **avant** d'enregistrer.
+      Le deuxième est le plus instructif, et il l'est devenu doublement : une mutation de schéma par
+      `String.replace` dont l'ancre ne correspond pas rend le schéma v1 **inchangé**, que le registre
+      accepte comme un doublon — d'où un `isNotEqualTo` sur le texte d'origine **avant**
+      d'enregistrer. **Et c'est de ce défaut que venait la mesure elle-même** : remesuré en P10-T6,
+      un champ obligatoire ajouté est bel et bien **refusé**
+      (`REQUIRED_PROPERTY_ADDED_TO_UNOPEN_CONTENT_MODEL`). La conclusion consignée ici portait sur le
+      schéma intact. Corrigé en P10-T6, CLAUDE.md §5 compris.
 
       *Vérif* : `./mvnw verify -Pintegration -fae` → **BUILD SUCCESS**, 9 modules, 3 min 07.
       **171 tests d'intégration** en 19 classes (dont les 10 nouvelles), 574 tests unitaires,
@@ -2877,7 +2879,54 @@ Objectif : tester de l'asynchrone sans `Thread.sleep`.
       *Vérif* : `./mvnw verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules, 3 min 45,
       **576 tests unitaires** et **177 tests d'intégration** (173 + 4), 0 échec.
       Commit [34a0c4c].
-- [ ] **P10-T7** `docs/patterns/10-tester-asynchrone.md`.
+- [x] **P10-T7** `docs/patterns/10-tester-asynchrone.md`. *(2026-12-29)*
+
+      **Le fil de la fiche : un test asynchrone a TROIS états.** Il passe, il échoue, ou **il passe
+      sans rien prouver** — et le troisième ne se distingue du premier par aucun signe : même sortie,
+      même durée, même couleur. Ce n'est pas un défaut de rigueur, c'est structurel : vérifier une
+      propriété asynchrone demande de savoir **quand** regarder, **où** regarder et **à quoi**
+      comparer, et aucune des trois n'est donnée. Rater la première donne une attente par durée, la
+      deuxième une sonde qui tronque ou qui lit l'artefact d'avant, la troisième une tautologie.
+      Les trois sont vertes.
+
+      **Ce que la fiche ajoute aux tâches plutôt que de les résumer** : un tableau des cinq niveaux
+      de test avec, pour chacun, la propriété qui **n'existe qu'à ce niveau** et son coût mesuré
+      (0,66 s/test sans contexte, 33,8 s pour deux tests à quatre JVM) ; un tableau des cinq
+      garde-fous tautologiques du dépôt — `LISTENED_STAGES`, `SchemaCoherenceTest`,
+      `setAutoStartup(false)`, `rank()==rank()`, et la première version de `SchemaEvolutionIT` — en
+      regard de ce que chacun **comparait réellement** ; et la table inverse, « ce qu'on veut
+      garder → la source qui ne se déclare pas » (registre des conteneurs, `Files.list`, système de
+      fichiers, historique git, les quatre bases).
+
+      **Et une section que les tâches ne pouvaient pas contenir : « une mesure fausse vaut moins
+      qu'aucune mesure ».** La correction de P10-T6 n'est pas un détail d'une tâche, c'est la limite
+      de la méthode de tout le dépôt — qui écrit « mesuré » plutôt que « sans doute ». Une mutation
+      par `String.replace` dont l'ancre rate sa cible produit une mesure sur la chose **non
+      modifiée**, et le résultat surprenant tient alors lieu d'intérêt. D'où la règle, consignée
+      aussi dans la fiche : une affirmation « mesure à l'appui » n'est une mesure que si la chose
+      mesurée a eu lieu.
+
+      **Deux corrections de l'historique du suivi, faites avec la fiche.** L'entrée de P10-T3
+      consignait la mesure fausse corrigée en P10-T6 ; elle porte désormais le démenti plutôt que
+      d'être réécrite. Et le **tableau de bord** en tête de ce fichier avait cessé d'être tenu après
+      la phase 6 : il annonçait 0 tâche faite pour les phases 7 à 10 et un total de 105 tâches, là
+      où les cases du fichier en comptent **108**, dont 86 cochées. Un tableau de bord dérivé à la
+      main de la liste qu'il résume est exactement la déclaration parallèle que la fiche décrit —
+      recompté depuis les cases elles-mêmes.
+
+      *Vérif* : les sept sabotages de la phase sont rassemblés dans la fiche avec leur **résultat**,
+      pas leur intention — dont les deux les plus instructifs, qui sont des **réussites du
+      sabotage** : l'ancienne forme du test de verrou → 16 tests verts, et le garde-fou de schéma
+      lisant le classpath → 4 tests verts sur le défaut exact qu'il visait.
+      `./mvnw verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules, 3 min 45, 576 tests
+      unitaires et 177 d'intégration.
+
+---
+
+**Phase 10 terminée.** Sept tâches, de l'unitaire de domaine au test de saga à quatre processus,
+plus deux garde-fous de forme (`NoSleepInTestsTest`, `SchemaEvolutionIT`) et un workflow de CI. Le
+dépôt passe de 574 à **576 tests unitaires** et de 0 à **177 tests d'intégration** en profil
+`integration`, dont les **quatre** premiers qui parlent à un vrai Schema Registry.
 
 ---
 
