@@ -2773,7 +2773,57 @@ Objectif : tester de l'asynchrone sans `Thread.sleep`.
       **576 tests unitaires** et **171 tests d'intégration**, 0 échec.
       Commit [cc2dcec].
       *Vérif* : `Select-String -Pattern "Thread.sleep" -Path **/src/test/**` → aucun résultat.
-- [ ] **P10-T5** Test de saga de bout en bout : chemin heureux + chemin de compensation.
+- [x] **P10-T5** Test de saga de bout en bout : chemin heureux + chemin de compensation. *(2026-12-29)*
+
+      **Ce que la saga entière n'avait jamais eu.** Chaque service avait ses tests, d'intégration
+      compris. La saga complète, elle, n'avait jamais été exercée autrement qu'**à la main** —
+      lancer les services, publier, lire les topics (phases 6 à 9). Ce qui ne se vérifie qu'ici
+      tient en une phrase : **personne n'orchestre**. Aucun des quatre services ne connaît les
+      autres, aucun ne sait qu'une saga existe, et pourtant une commande les traverse et atteint un
+      état terminal — ou revient en arrière.
+
+      **Nouveau module `saga-e2e`** : test uniquement, aucun artefact déployable, personne n'en
+      dépend. Le scénario entre par **HTTP** (`POST /orders`, comme un vrai client) et se vérifie
+      dans les **quatre bases**, jamais en lisant les topics : ce qui compte pour un client n'est
+      pas qu'un événement soit passé, mais que chaque service ait changé d'état.
+
+      | Chemin | Ce qui est établi |
+      |---|---|
+      | nominal | paiement autorisé → stock réservé → expédition créée → commande `COMPLETED`, stock réellement décrémenté, aucune ligne d'outbox en quarantaine |
+      | compensation | stock en rupture après un paiement **déjà autorisé** → `UNAVAILABLE`, commande `CANCELLED`, paiement **remboursé**, et aucune expédition créée |
+
+      La compensation est le cœur de la tâche : le paiement était **commité, chez un autre service,
+      dans une autre base**. Aucun rollback ne peut l'atteindre — il faut une opération **inverse**,
+      déclenchée par l'événement d'annulation. C'est tout le pattern, et il n'avait jamais été
+      prouvé de bout en bout.
+
+      **Trois défauts payés, dont deux qui faussaient le test sans le faire échouer** (CLAUDE.md §5) :
+
+      - **Quatre services dans une JVM ne sont pas quatre services.** Première version écrite : les
+        quatre contextes Spring dans la JVM du test. Les quatre `application.yml` sont au **même
+        chemin de classpath**, donc un seul est visible — les quatre ont lu celui d'`order-service`,
+        et ses migrations sont parties dans la base **payments**. Seul symptôme : un
+        `Port 8091 is already in use` sur le quatrième démarrage. D'où **quatre processus**
+        (`java -jar <service>-exec.jar`), et le `classifier=exec` sur le plugin Boot — sans lui, le
+        jar repackagé remplace l'artefact principal et un module qui en dépend compile contre un jar
+        dont aucune classe n'est sur le classpath.
+      - **`SpringApplicationBuilder.properties()` pose des propriétés PAR DÉFAUT**, donc les `yml`
+        les écrasent : les services ont parlé au **Postgres et au Kafka du poste** au lieu des
+        conteneurs. Résultats justes pour de mauvaises raisons, et topics de développement pollués.
+        Les **arguments** sont la source de plus haute précédence.
+      - **`cust-e2e-ko`** : `-ko` est le marqueur de carte refusée d'`AuthorizationPolicy`. Le test
+        de compensation **par rupture de stock** voyait donc bien une commande annulée — par
+        l'**autre** chemin de compensation. Deux chemins, un seul symptôme observable ; c'est
+        l'assertion sur le statut de `reservation` (`UNAVAILABLE` contre `CANCELLED`) qui les
+        sépare.
+
+      *Vérif de non-vacuité, par sabotage* : la même saga **sans payment-service** →
+      `ConditionTimeoutException` après 60 s sur le chemin nominal. Le test exige bien les quatre
+      services.
+
+      *Vérif* : `./mvnw verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules, 3 min 56.
+      `SagaEndToEndIT` : 2 tests, 33,8 s (quatre JVM démarrées comprises). Total **576 tests
+      unitaires** et **173 tests d'intégration**, 0 échec.
 - [ ] **P10-T6** Tests de compatibilité de schéma dans la CI (rejet d'un changement cassant).
 - [ ] **P10-T7** `docs/patterns/10-tester-asynchrone.md`.
 

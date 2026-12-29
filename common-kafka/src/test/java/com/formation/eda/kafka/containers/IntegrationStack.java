@@ -1,5 +1,10 @@
 package com.formation.eda.kafka.containers;
 
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Duration;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
@@ -104,6 +109,38 @@ public final class IntegrationStack {
 
     public static String jdbcUrl() {
         return POSTGRES.getJdbcUrl();
+    }
+
+    /**
+     * L'URL d'une AUTRE base du meme conteneur.
+     *
+     * <p>Le depot tient une base par service — c'est ce qui rend toute jointure entre services
+     * impossible, donc ce qui force le couplage a passer par les evenements. Un test de bout en
+     * bout doit reproduire cette separation, sans quoi il prouverait une architecture qui n'est
+     * pas celle qui tourne.
+     */
+    public static String jdbcUrlFor(String database) {
+        return "jdbc:postgresql://" + POSTGRES.getHost() + ":" + POSTGRES.getMappedPort(5432)
+                + "/" + database;
+    }
+
+    /** Cree la base si elle n'existe pas (equivalent d'{@code infra/postgres/init-databases.sh}). */
+    public static void createDatabase(String database) {
+        try (Connection connection = DriverManager.getConnection(jdbcUrl(), username(), password());
+                Statement statement = connection.createStatement()) {
+            try (ResultSet existing = statement.executeQuery(
+                    "select 1 from pg_database where datname = '" + database + "'")) {
+                if (existing.next()) {
+                    return;
+                }
+            }
+            // WHY pas de parametre lie : « create database » n'en accepte pas, et le nom vient
+            // d'une constante du test, jamais d'une entree.
+            statement.executeUpdate("create database " + database);
+        }
+        catch (SQLException failure) {
+            throw new IllegalStateException("creation de la base " + database, failure);
+        }
     }
 
     public static String username() {

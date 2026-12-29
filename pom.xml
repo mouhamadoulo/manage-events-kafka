@@ -31,6 +31,8 @@
         <module>shipping-service</module>
         <module>notification-service</module>
         <module>analytics-service</module>
+        <!-- Module de TEST uniquement : il ne produit aucun service deployable (P10-T5). -->
+        <module>saga-e2e</module>
     </modules>
 
     <properties>
@@ -112,6 +114,25 @@
     <build>
         <pluginManagement>
             <plugins>
+                <!--
+                  WHY classifier=exec (P10-T5). Par defaut, le but `repackage` REMPLACE l'artefact
+                  principal par le jar executable, qui range les classes sous BOOT-INF/classes :
+                  un module qui declare une dependance sur un service recoit donc un jar dont
+                  AUCUNE classe n'est sur le classpath, sans la moindre erreur a la resolution —
+                  l'echec arrive a la compilation, sur « package ... does not exist », et designe
+                  le code et non l'empaquetage. Avec un classifier, le jar ordinaire reste
+                  l'artefact principal et l'executable devient `<service>-<version>-exec.jar`.
+
+                  Consequence a connaitre : pour lancer un service hors de Maven, c'est bien le
+                  jar `-exec` qu'il faut (`spring-boot:run`, lui, ne change pas).
+                -->
+                <plugin>
+                    <groupId>org.springframework.boot</groupId>
+                    <artifactId>spring-boot-maven-plugin</artifactId>
+                    <configuration>
+                        <classifier>exec</classifier>
+                    </configuration>
+                </plugin>
                 <plugin>
                     <groupId>org.apache.maven.plugins</groupId>
                     <artifactId>maven-failsafe-plugin</artifactId>

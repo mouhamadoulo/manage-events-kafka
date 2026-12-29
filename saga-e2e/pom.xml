@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.formation.eda</groupId>
+        <artifactId>manage-events-kafka</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>saga-e2e</artifactId>
+    <name>saga-e2e</name>
+    <description>
+        Saga choregraphiee de bout en bout : les quatre services dans une meme JVM, contre un vrai
+        broker, un vrai Schema Registry et un vrai Postgres. Module de TEST uniquement — il ne
+        produit aucun artefact deployable, et aucun service ne depend de lui.
+    </description>
+
+    <dependencies>
+        <!--
+          Les quatre participants de la saga. Ils ne sont PAS en portee test : un module de test
+          n'a pas de code principal, et les declarer ainsi ferait echouer la resolution du
+          test-jar de common-kafka qu'ils tirent transitivement.
+        -->
+        <dependency>
+            <groupId>com.formation.eda</groupId>
+            <artifactId>order-service</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.formation.eda</groupId>
+            <artifactId>payment-service</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.formation.eda</groupId>
+            <artifactId>inventory-service</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.formation.eda</groupId>
+            <artifactId>shipping-service</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+
+        <!-- Le socle de conteneurs, partage avec les IT de common-kafka (P10-T3). -->
+        <dependency>
+            <groupId>com.formation.eda</groupId>
+            <artifactId>common-kafka</artifactId>
+            <version>${project.version}</version>
+            <type>test-jar</type>
+            <scope>test</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers-kafka</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers-postgresql</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.postgresql</groupId>
+            <artifactId>postgresql</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+</project>

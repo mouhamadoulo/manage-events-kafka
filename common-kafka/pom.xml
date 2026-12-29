@@ -137,4 +137,26 @@
             <scope>test</scope>
         </dependency>
     </dependencies>
+
+    <build>
+        <plugins>
+            <!--
+              Le socle de conteneurs (IntegrationStack) vit dans les sources de TEST de ce module,
+              donc il n'est visible d'aucun autre. Le publier en test-jar evite de le recopier dans
+              chaque module qui en a besoin — et une declaration recopiee finit toujours par
+              diverger (cf. les deux scripts de creation de topics, CLAUDE.md §5).
+            -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <goals>
+                            <goal>test-jar</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
 </project>
