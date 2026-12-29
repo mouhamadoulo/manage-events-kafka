@@ -2771,6 +2771,7 @@ Objectif : tester de l'asynchrone sans `Thread.sleep`.
 
       *Vérif* : `./mvnw verify -Pintegration -fae` → **BUILD SUCCESS**, 9 modules, 3 min 24,
       **576 tests unitaires** et **171 tests d'intégration**, 0 échec.
+      Commit [cc2dcec].
       *Vérif* : `Select-String -Pattern "Thread.sleep" -Path **/src/test/**` → aucun résultat.
 - [ ] **P10-T5** Test de saga de bout en bout : chemin heureux + chemin de compensation.
 - [ ] **P10-T6** Tests de compatibilité de schéma dans la CI (rejet d'un changement cassant).
