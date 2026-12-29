@@ -2999,6 +2999,7 @@ Objectif : savoir ce qui se passe quand ça ne marche pas.
       (384 Ko de texte d'exposition pour le premier). `./mvnw verify -Pintegration -fae` →
       **BUILD SUCCESS**, 10 modules, 3 min 53, **580 tests unitaires** et **177 d'intégration**,
       0 échec.
+      Commit [9e6d60e].
 - [ ] **P11-T2** Prometheus + Grafana dans le compose, dashboard lag / débit / erreurs.
 - [ ] **P11-T3** Alerte sur consumer lag au-delà d'un seuil.
 - [ ] **P11-T4** Tracing distribué OpenTelemetry : un trace unique couvrant toute la saga.
