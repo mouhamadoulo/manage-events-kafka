@@ -3052,7 +3052,7 @@ Objectif : savoir ce qui se passe quand ça ne marche pas.
       `eda-saga` servi avec `provisioned: true`. `./mvnw verify -Pintegration -fae` →
       **BUILD SUCCESS**, 10 modules, 4 min 10, **583 tests unitaires** et **177 d'intégration**,
       0 échec (âge des rapports relevé pour ne pas lire ceux d'un run précédent).
-      Commit [a renseigner].
+      Commit [e212269].
 - [ ] **P11-T3** Alerte sur consumer lag au-delà d'un seuil.
 - [ ] **P11-T4** Tracing distribué OpenTelemetry : un trace unique couvrant toute la saga.
       *Vérif* : trace complète visible dans Jaeger/Tempo.
