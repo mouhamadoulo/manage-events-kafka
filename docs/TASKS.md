@@ -32,10 +32,10 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 8 | Event sourcing & CQRS | 10 | 10 | **terminée** |
 | 9 | Kafka Streams | 10 | 10 | **terminée** |
 | 10 | Stratégie de test | 7 | 7 | **terminée** |
-| 11 | Observabilité & exploitation | 8 | 6 | **en cours** |
+| 11 | Observabilité & exploitation | 8 | 7 | **en cours** |
 | 12 | Prod-readiness & sécurité | 9 | 0 | à faire |
 | 13 | Synthèse & restitution | 5 | 0 | à faire |
-| | **Total** | **108** | **92** | |
+| | **Total** | **108** | **93** | |
 
 ---
 
@@ -3279,7 +3279,52 @@ Objectif : savoir ce qui se passe quand ça ne marche pas.
       *Vérif* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules,
       **5 min 26**, **616 tests unitaires** et **177 d'intégration**, 0 échec, rapports tous frais.
       Commit [cf4d00f].
-- [ ] **P11-T7** **Expérience panne** : couper le broker 60 s, observer le comportement des 6 services et leur reprise.
+- [x] **P11-T7** **Expérience panne** : couper le broker 60 s, observer le comportement des 6 services et leur reprise. *(2026-12-30)*
+
+      **Le protocole.** Six services lancés, infra debout, une commande de référence avant la
+      coupure, une commande **pendant** la coupure, 60,0 s mesurées, puis `docker start kafka`
+      et sondage jusqu'à convergence. Script rejouable :
+      `infra/experiments/p11t7-panne-broker.py`. Deux défauts de banc ont été payés à la
+      première passe et sont documentés dans son en-tête : un SKU **sans stock** (la commande
+      témoin sort `CANCELLED`, donc on ne distingue plus rien) et le **coût du sondage de
+      santé** — trois appels par service × 2 s de délai de sonde = ~35 s par passe sur six
+      services, ce qui a fait durer la « coupure de 60 s » **82 s** et n'a posté qu'une des
+      quatre commandes prévues.
+
+      **Ce qui tient : la reprise.** Aucun service ne meurt, aucun ne perd son groupe.
+      `readiness` repasse à 200 en **5,9 s** après la relance (11,6 s pour `order-service`),
+      `liveness` n'est jamais sorti de 200 (17 à 30 ms), et `kafkaBroker` a détecté la panne en
+      **moins de 8,5 s**. La saga reprend sans intervention.
+
+      **Ce qui casse : l'outbox, en 23 secondes.** Au journal, à la milliseconde : première
+      tentative **21:07:59.403**, `ligne 90 en quarantaine apres 10 tentatives` **21:08:22.107**
+      — **22,7 s**. Dix tours à ~2,5 s, parce que `max.block.ms` vaut 2 s sur la fabrique de
+      l'outbox et que `OutboxQuarantine` ne regarde pas la **nature** de l'échec : un
+      `TimeoutException: Topic shop.order.events.v1 not present in metadata` — l'échec le plus
+      transitoire qui soit — compte comme un événement malformé. Mesure de bout en bout :
+      `POST /orders` répond **202 en 41 ms** pendant la coupure, la commande est en base, son
+      `OrderPlaced` est en quarantaine, **personne en aval n'en saura jamais rien**. Et la
+      cascade est pire : la quarantaine **arrête l'agrégat**, donc l'`OrderCancelled` écrit
+      ensuite par le balayage d'expiration (ligne 88, `attempts=0`) reste bloqué derrière lui —
+      la commande est annulée en base et l'annulation est invisible elle aussi. Un redémarrage
+      roulant de broker dure plus de 23 s : ce n'est pas un cas de laboratoire.
+
+      **Ce que l'outillage de la phase 11 a vu.** `up` vaut **1 pour les six** pendant toute la
+      panne, et c'est correct — la cible est le service, qui répond en HTTP. Les séries de
+      retard côté client ne disparaissent pas non plus (76, puis 82, puis 88 : elles
+      *augmentent*). La seule alerte à avoir parlé est `EdaOutboxStuck`, et seulement parce
+      qu'une ligne ancienne la tenait déjà active. **Seul l'indicateur de santé a vu la panne.**
+
+      **Le prix dans le journal** : **4 931 lignes WARN** de reconnexion sur les cinq services de
+      la saga en cinq minutes, et `analytics-service` seul en a écrit **27 949**, dont **21 633
+      INFO d'AdminClient**. Dans un dépôt où le journal sert de preuve, une panne de broker noie
+      l'instrument de mesure.
+
+      Corrigé au passage : l'`AdminClient` de la sonde s'appelait `health-health`.
+
+      *Vérif* : `python -I infra/experiments/p11t7-panne-broker.py journal.json`, journal complet
+      conservé ; `./mvnw -pl common-kafka test -Dtest=HealthWiringTest,HealthIndicatorsTest` →
+      **16 tests, 0 échec**.
 - [ ] **P11-T8** `docs/patterns/11-observabilite.md` : les 5 métriques à regarder en premier.
 
 ---

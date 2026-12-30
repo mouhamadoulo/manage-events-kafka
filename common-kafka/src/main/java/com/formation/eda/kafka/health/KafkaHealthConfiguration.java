@@ -62,8 +62,13 @@ public class KafkaHealthConfiguration {
         // Sans cela, un broker injoignable fait attendre la resolution DNS et les reconnexions
         // bien au-dela du delai de la sonde.
         configuration.put(AdminClientConfig.SOCKET_CONNECTION_SETUP_TIMEOUT_MS_CONFIG, millis);
+        // WHY le defaut n'est pas "health" : la concatenation donnerait "health-health", et cet
+        // identifiant se lit dans le journal du client Kafka comme dans ses metriques. Mesure en
+        // P11-T7 : `[AdminClient clientId=health-health]`. Quand KafkaAdmin n'en porte pas, le nom
+        // de l'application est le seul reperage utile.
+        Object clientIdExistant = configuration.get(AdminClientConfig.CLIENT_ID_CONFIG);
         configuration.put(AdminClientConfig.CLIENT_ID_CONFIG,
-                configuration.getOrDefault(AdminClientConfig.CLIENT_ID_CONFIG, "health") + "-health");
+                clientIdExistant == null ? "health" : clientIdExistant + "-health");
         return Admin.create(configuration);
     }
 
