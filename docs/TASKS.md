@@ -3278,6 +3278,7 @@ Objectif : savoir ce qui se passe quand ça ne marche pas.
 
       *Vérif* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules,
       **5 min 26**, **616 tests unitaires** et **177 d'intégration**, 0 échec, rapports tous frais.
+      Commit [cf4d00f].
 - [ ] **P11-T7** **Expérience panne** : couper le broker 60 s, observer le comportement des 6 services et leur reprise.
 - [ ] **P11-T8** `docs/patterns/11-observabilite.md` : les 5 métriques à regarder en premier.
 
