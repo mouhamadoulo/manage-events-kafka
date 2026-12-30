@@ -1,5 +1,6 @@
 package com.formation.eda.shipping;
 
+import com.formation.eda.kafka.health.KafkaHealthConfiguration;
 import com.formation.eda.kafka.outbox.OutboxConfiguration;
 import com.formation.eda.kafka.reliability.ConsumerReliabilityConfiguration;
 import org.springframework.boot.SpringApplication;
@@ -16,7 +17,7 @@ import org.springframework.scheduling.annotation.EnableScheduling;
  */
 @SpringBootApplication
 @EnableScheduling
-@Import({ConsumerReliabilityConfiguration.class, OutboxConfiguration.class})
+@Import({ConsumerReliabilityConfiguration.class, OutboxConfiguration.class, KafkaHealthConfiguration.class})
 public class ShippingServiceApplication {
 
     public static void main(String[] args) {

@@ -33,7 +33,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * agregee alerte simplement au mauvais moment.
  */
 @DisplayName("les regles d'alerte")
-class AlertingRulesTest {
+public class AlertingRulesTest {
 
     /**
      * Plancher d'alertes trouvees.
@@ -159,7 +159,7 @@ class AlertingRulesTest {
     }
 
     /** Retire tout ce qui suit un {@code #} sur chaque ligne. Valable pour du YAML. */
-    static String withoutComments(String yaml) {
+    public static String withoutComments(String yaml) {
         StringBuilder stripped = new StringBuilder();
         for (String line : yaml.split("\\R", -1)) {
             int hash = line.indexOf('#');

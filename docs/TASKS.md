@@ -32,10 +32,10 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 8 | Event sourcing & CQRS | 10 | 10 | **terminée** |
 | 9 | Kafka Streams | 10 | 10 | **terminée** |
 | 10 | Stratégie de test | 7 | 7 | **terminée** |
-| 11 | Observabilité & exploitation | 8 | 5 | **en cours** |
+| 11 | Observabilité & exploitation | 8 | 6 | **en cours** |
 | 12 | Prod-readiness & sécurité | 9 | 0 | à faire |
 | 13 | Synthèse & restitution | 5 | 0 | à faire |
-| | **Total** | **108** | **91** | |
+| | **Total** | **108** | **92** | |
 
 ---
 
@@ -3233,7 +3233,51 @@ Objectif : savoir ce qui se passe quand ça ne marche pas.
       *Vérif* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules,
       **4 min 23**, **600 tests unitaires** et **177 d'intégration**, 0 échec, rapports tous frais.
       Commit [a2e2b1d].
-- [ ] **P11-T6** Health indicator custom : broker joignable, lag acceptable, outbox non engorgée.
+- [x] **P11-T6** Health indicator custom : broker joignable, lag acceptable, outbox non engorgée. *(2026-12-30)*
+
+      **Le point de depart.** Boot 4 ne livre **aucun** indicateur de sante pour Kafka — zero classe
+      dans `spring-boot-kafka`, verifie par `jar tf`, la ou `spring-boot-jdbc` apporte celui de la
+      `DataSource`. Les six services repondaient donc `UP` en etant, le cas echeant, incapables de
+      lire ou d'ecrire un seul evenement.
+
+      **Trois indicateurs, et le vrai contenu de la tache est le choix du STATUT.** `DOWN` est une
+      instruction, pas une description : sur un orchestrateur il fait redemarrer le conteneur. Or
+      aucune des trois pannes ne se repare par un redemarrage, et deux l'aggravent — rebalance pour
+      le retard, et la file d'outbox vit en base, donc on n'interrompt que celui qui la vidait.
+      D'ou : `kafkaBroker` rend **DOWN** et n'est que dans **readiness** ; `consumerLag` et
+      `outbox` rendent **DEGRADED** et ne sont dans **aucun** groupe de sonde. Et un echec de
+      *mesure* n'est pas une panne : broker injoignable, `consumerLag` rend **UNKNOWN**, sinon la
+      meme panne serait comptee deux fois.
+
+      **Le retard se lit au BROKER**, offsets commites contre fin de log, et non par
+      `kafka_consumer_fetch_manager_records_lag` : cette jauge client disparait avec le consumer
+      (P11-T3), donc un indicateur bati dessus repondrait `UP` au moment ou il devrait parler.
+      Les groupes sont **derives** du registre des conteneurs, jamais declares — un service sans
+      conteneur (`analytics-service`, Kafka Streams) rend `UNKNOWN` avec sa raison plutot qu'un
+      `UP` qui ne mesure rien.
+
+      **L'outbox se juge sur TROIS chiffres** : le nombre seul confond une rafale (mille lignes de
+      l'instant) et une panne (une ligne vieille d'une heure), et la quarantaine est un fait de
+      nature differente — ces lignes-la ne partiront plus sans intervention, donc le seuil est 1.
+
+      **Mesure sur l'infra reelle.** Broker debout : `order-service` sort **DEGRADED en HTTP 200**,
+      et l'indicateur a trouve des son premier demarrage une ligne d'outbox **vieille de 11 jours**
+      (`960 234 s`) que personne n'avait vue — exactement ce pour quoi il existe. `docker stop
+      kafka` : **liveness 200 UP en 49 ms**, **readiness 503 DOWN en 2 020 ms** (le delai de 2 s
+      tenu), `kafkaBroker` DOWN, `consumerLag` UNKNOWN, `outbox` toujours DEGRADED — la base, elle,
+      repond. Et le message d'erreur a du etre ecrit : la panne la plus frequente de cette sonde
+      est un `TimeoutException` au message **null**, et le detail affichait litteralement
+      « TimeoutException: null ».
+
+      **Garde-fous** : `HealthIndicatorsTest` (12 tests de contrat — quel statut pour quelle panne,
+      message lisible, cache) et `HealthWiringTest` (4 tests derives des fichiers — import par les
+      six services, `DEGRADED` dans `status.order`, broker dans readiness et **jamais** dans
+      liveness, sondes activees). **Verifies par sabotage** : 8 sabotages, 8 echecs — mais le
+      cinquieme est d'abord passe au **vert**, l'aiguille `enabled: true` etant satisfaite par une
+      ligne voisine du meme fichier (troisieme forme de cette famille, cf. §5).
+
+      *Vérif* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules,
+      **5 min 26**, **616 tests unitaires** et **177 d'intégration**, 0 échec, rapports tous frais.
 - [ ] **P11-T7** **Expérience panne** : couper le broker 60 s, observer le comportement des 6 services et leur reprise.
 - [ ] **P11-T8** `docs/patterns/11-observabilite.md` : les 5 métriques à regarder en premier.
 

@@ -30,7 +30,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * ligne de plus.
  */
 @DisplayName("le cablage de l'observabilite")
-class ObservabilityWiringTest {
+public class ObservabilityWiringTest {
 
     /**
      * Plancher de services explores.
@@ -239,7 +239,7 @@ class ObservabilityWiringTest {
     // ---------------------------------------------------------------- outils
 
     /** Le bloc {@code management:} de chaque service, par nom de module. */
-    static Map<String, String> serviceConfigurations() throws IOException {
+    public static Map<String, String> serviceConfigurations() throws IOException {
         Map<String, String> configurations = new LinkedHashMap<>();
         Path root = repositoryRoot();
         try (Stream<Path> modules = Files.list(root)) {
@@ -290,7 +290,7 @@ class ObservabilityWiringTest {
         return null;
     }
 
-    static List<Path> mainSources() throws IOException {
+    public static List<Path> mainSources() throws IOException {
         List<Path> files = new ArrayList<>();
         try (Stream<Path> modules = Files.list(repositoryRoot())) {
             for (Path module : modules.filter(Files::isDirectory).toList()) {
@@ -306,7 +306,7 @@ class ObservabilityWiringTest {
         return files;
     }
 
-    static Path repositoryRoot() {
+    public static Path repositoryRoot() {
         Path current = Paths.get(System.getProperty("user.dir")).toAbsolutePath();
         while (current != null) {
             Path pom = current.resolve("pom.xml");

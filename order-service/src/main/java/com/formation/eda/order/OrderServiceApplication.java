@@ -1,5 +1,6 @@
 package com.formation.eda.order;
 
+import com.formation.eda.kafka.health.KafkaHealthConfiguration;
 import org.springframework.boot.SpringApplication;
 import com.formation.eda.kafka.outbox.OutboxConfiguration;
 import com.formation.eda.kafka.reliability.ConsumerReliabilityConfiguration;
@@ -33,7 +34,7 @@ import org.springframework.scheduling.annotation.EnableScheduling;
  */
 @SpringBootApplication
 @EnableScheduling
-@Import({ConsumerReliabilityConfiguration.class, OutboxConfiguration.class})
+@Import({ConsumerReliabilityConfiguration.class, OutboxConfiguration.class, KafkaHealthConfiguration.class})
 public class OrderServiceApplication {
 
     public static void main(String[] args) {

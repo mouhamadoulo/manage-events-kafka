@@ -88,6 +88,21 @@
             <groupId>io.micrometer</groupId>
             <artifactId>micrometer-registry-prometheus</artifactId>
         </dependency>
+
+        <!--
+          L'actuator lui-meme, en portee compile, depuis P11-T6 : les indicateurs de sante de ce
+          module compilent contre org.springframework.boot.health.contributor (Health,
+          HealthIndicator, Status), qui vit dans spring-boot-health, tire par ce starter.
+
+          Les six services le declaraient deja chacun pour lui-meme ; le declarer ici en plus ne
+          change rien a leur arbre (meme version, geree par le parent) et evite le piege
+          NoClassDefFoundError pour tout service qui importerait KafkaHealthConfiguration sans
+          actuator — exactement l'argument de micrometer-core ci-dessus.
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
         <dependency>
             <groupId>io.micrometer</groupId>
             <artifactId>micrometer-core</artifactId>

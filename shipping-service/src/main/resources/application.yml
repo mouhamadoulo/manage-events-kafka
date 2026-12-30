@@ -147,6 +147,35 @@ management:
   endpoint:
     health:
       show-details: always
+      # P11-T6. DEGRADED doit etre DANS cette liste, sinon il est ECARTE de l'agregation :
+      # SimpleStatusAggregator.getAggregateStatus vaut stream().filter(this::contains)
+      # .min(comparator).orElse(UNKNOWN), et `contains` teste l'appartenance a cette liste
+      # (verifie au bytecode). Un statut absent ne fait donc pas descendre le statut global, et
+      # s'il est le seul present le groupe entier devient UNKNOWN. Le defaut de Boot est
+      # [DOWN, OUT_OF_SERVICE, UP, UNKNOWN] : l'ordre ci-dessous ne fait qu'y inserer DEGRADED,
+      # entre OUT_OF_SERVICE et UP — pire que UP, meilleur que hors service. Le mapper HTTP par
+      # defaut ne connait que DOWN et OUT_OF_SERVICE (503), donc DEGRADED reste en 200 : visible,
+      # sans declencher d'automatisme.
+      status:
+        order: DOWN,OUT_OF_SERVICE,DEGRADED,UP,UNKNOWN
+      group:
+        # WHY kafkaBroker dans readiness et JAMAIS dans liveness : liveness fait redemarrer le
+        # conteneur, ce qui n'approche pas un broker mort — et ferait redemarrer les N instances
+        # ensemble, puis se jeter ensemble sur le broker a son retour. readiness se contente de
+        # retirer le service du service, ce qui est exact.
+        #
+        # consumerLag et outbox ne sont dans AUCUN groupe : ils rendent DEGRADED, qui n'est pas
+        # une instruction. Les mettre dans readiness ferait sortir du service un service qui
+        # fonctionne, et le remede (redemarrer) aggraverait les deux pannes.
+        readiness:
+          include: readinessState,kafkaBroker
+  health:
+    # Sans cela, livenessState et readinessState n'existent pas : leurs deux proprietes valent
+    # false par defaut hors Kubernetes (verifie dans les metadonnees), et un groupe qui nomme un
+    # contributeur inexistant EMPECHE le demarrage — management.endpoint.health
+    # .validate-group-membership vaut true par defaut.
+    probes:
+      enabled: true
   metrics:
     tags:
       # WHY un tag par service : les six services exposent les MEMES noms de metriques
