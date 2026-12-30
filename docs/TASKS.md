@@ -3232,6 +3232,7 @@ Objectif : savoir ce qui se passe quand ça ne marche pas.
 
       *Vérif* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules,
       **4 min 23**, **600 tests unitaires** et **177 d'intégration**, 0 échec, rapports tous frais.
+      Commit [a2e2b1d].
 - [ ] **P11-T6** Health indicator custom : broker joignable, lag acceptable, outbox non engorgée.
 - [ ] **P11-T7** **Expérience panne** : couper le broker 60 s, observer le comportement des 6 services et leur reprise.
 - [ ] **P11-T8** `docs/patterns/11-observabilite.md` : les 5 métriques à regarder en premier.
