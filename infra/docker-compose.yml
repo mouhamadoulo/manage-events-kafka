@@ -197,6 +197,33 @@ services:
       retries: 10
       start_period: 10s
 
+  # --- Tracing distribue (P11-T4) -----------------------------------------------
+  # Jaeger v2, et non la serie 1.x des « all-in-one » que montrent tous les exemples : la v2
+  # est batie sur le collecteur OpenTelemetry, donc elle recoit l'OTLP nativement et dispense
+  # d'un collecteur separe. Stockage en memoire par defaut, ce qui convient a un labo — les
+  # traces disparaissent au redemarrage du conteneur, et c'est dit plutot que subi.
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    container_name: jaeger
+    ports:
+      # L'interface. C'est par la que se lit une trace de saga complete.
+      - "127.0.0.1:16686:16686"
+      # OTLP sur HTTP/protobuf. WHY 4318 et non 4317 : `management.otlp.tracing.endpoint` de
+      # Spring Boot parle HTTP/protobuf (OtlpHttpSpanExporter), pas gRPC. Le port 4317 n'est
+      # deliberement PAS publie — rien ici ne l'utilise, et chaque port publie est une surface.
+      - "127.0.0.1:4318:4318"
+    healthcheck:
+      # WHY wget et non `echo > /dev/tcp/...` : /dev/tcp est une invention de BASH, et le shell
+      # de cette image est un busybox. Le message est trompeur — « can't create
+      # /dev/tcp/localhost/16686: nonexistent directory » designe un repertoire manquant, donc
+      # on cherche du cote du systeme de fichiers alors que c'est la fonctionnalite de shell qui
+      # n'existe pas. Verifie dans l'image : wget et nc sont presents, curl ne l'est pas.
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:16686/ || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
   grafana:
     image: grafana/grafana:13.4.1
     container_name: grafana

@@ -239,7 +239,7 @@ class ObservabilityWiringTest {
     // ---------------------------------------------------------------- outils
 
     /** Le bloc {@code management:} de chaque service, par nom de module. */
-    private static Map<String, String> serviceConfigurations() throws IOException {
+    static Map<String, String> serviceConfigurations() throws IOException {
         Map<String, String> configurations = new LinkedHashMap<>();
         Path root = repositoryRoot();
         try (Stream<Path> modules = Files.list(root)) {
@@ -290,7 +290,7 @@ class ObservabilityWiringTest {
         return null;
     }
 
-    private static List<Path> mainSources() throws IOException {
+    static List<Path> mainSources() throws IOException {
         List<Path> files = new ArrayList<>();
         try (Stream<Path> modules = Files.list(repositoryRoot())) {
             for (Path module : modules.filter(Files::isDirectory).toList()) {
@@ -306,7 +306,7 @@ class ObservabilityWiringTest {
         return files;
     }
 
-    private static Path repositoryRoot() {
+    static Path repositoryRoot() {
         Path current = Paths.get(System.getProperty("user.dir")).toAbsolutePath();
         while (current != null) {
             Path pom = current.resolve("pom.xml");

@@ -4,6 +4,7 @@ import com.formation.eda.events.Topics;
 import com.formation.eda.events.order.OrderCancelled;
 import com.formation.eda.kafka.outbox.OutboxRecord;
 import com.formation.eda.kafka.outbox.OutboxRepository;
+import com.formation.eda.kafka.observability.TracePropagation;
 import com.formation.eda.kafka.outbox.OutboxWriter;
 import com.formation.eda.order.domain.ExpiredSaga;
 import com.formation.eda.order.domain.OrderSaga;
@@ -41,7 +42,8 @@ class SagaTimeoutServiceTest {
     private final JsonMapper mapper = JsonMapper.builder().build();
     private final SweepableStore store = new SweepableStore();
     private final RecordingOutboxRepository outboxRepository = new RecordingOutboxRepository();
-    private final OutboxWriter outbox = new OutboxWriter(outboxRepository, mapper);
+    private final OutboxWriter outbox = new OutboxWriter(outboxRepository, mapper,
+                    TracePropagation.disabled());
     private final InMemoryOrderHistory history = new InMemoryOrderHistory();
 
     private SagaTimeoutService service(Duration timeout, int batchSize) {

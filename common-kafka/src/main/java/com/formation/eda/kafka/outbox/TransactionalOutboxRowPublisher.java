@@ -1,5 +1,6 @@
 package com.formation.eda.kafka.outbox;
 
+import com.formation.eda.kafka.observability.TracePropagation;
 import com.formation.eda.events.DomainEvent;
 import com.formation.eda.events.EventTypeRegistry;
 import org.slf4j.Logger;
@@ -41,15 +42,18 @@ public class TransactionalOutboxRowPublisher implements OutboxRowPublisher {
     private final EventPublisher eventPublisher;
     private final EventTypeRegistry types;
     private final ObjectMapper objectMapper;
+    private final TracePropagation tracePropagation;
 
     public TransactionalOutboxRowPublisher(OutboxRepository repository,
                                            EventPublisher eventPublisher,
                                            EventTypeRegistry types,
-                                           ObjectMapper objectMapper) {
+                                           ObjectMapper objectMapper,
+                                           TracePropagation tracePropagation) {
         this.repository = repository;
         this.eventPublisher = eventPublisher;
         this.types = types;
         this.objectMapper = objectMapper;
+        this.tracePropagation = tracePropagation;
     }
 
     @Override
@@ -77,7 +81,10 @@ public class TransactionalOutboxRowPublisher implements OutboxRowPublisher {
         // La serialisation au format Confluent a lieu ICI, pas a l'ecriture : la transaction
         // metier ne doit dependre que de sa base.
         DomainEvent event = objectMapper.readValue(row.payload(), type);
-        eventPublisher.publish(row.topic(), event);
+        // Le contexte vient de la LIGNE et non du thread : celui-ci est un thread de
+        // @Scheduled, ou aucun span du cas d'usage n'est actif. Cf. TracePropagation.
+        tracePropagation.publishWithin(row.traceparent(),
+                () -> eventPublisher.publish(row.topic(), event));
 
         repository.markPublished(row.id(), row.aggregateId(), row.aggregateSequence());
     }

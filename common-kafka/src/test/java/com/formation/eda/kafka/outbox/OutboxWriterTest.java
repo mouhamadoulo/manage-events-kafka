@@ -1,5 +1,6 @@
 package com.formation.eda.kafka.outbox;
 
+import com.formation.eda.kafka.observability.TracePropagation;
 import com.formation.eda.events.order.OrderLine;
 import com.formation.eda.events.order.OrderPlaced;
 import org.junit.jupiter.api.BeforeEach;
@@ -34,7 +35,8 @@ class OutboxWriterTest {
     @BeforeEach
     void setUp() {
         repository = new FakeRepository();
-        writer = new OutboxWriter(repository, mapper);
+        writer = new OutboxWriter(repository, mapper,
+                    TracePropagation.disabled());
     }
 
     @Test

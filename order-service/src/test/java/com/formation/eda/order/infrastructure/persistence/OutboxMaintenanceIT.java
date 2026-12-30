@@ -288,7 +288,7 @@ class OutboxMaintenanceIT {
     private long insert(String aggregateId, long sequence) {
         return repository.insert(new OutboxRecord(0, aggregateId, sequence, "OrderPlaced",
                 UUID.randomUUID(), "corr-1", aggregateId, "shop.order.events.v1",
-                "{\"a\":1}", 0));
+                "{\"a\":1}", 0, null));
     }
 
     private void publishedAt(long id, Instant instant) {

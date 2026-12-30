@@ -177,7 +177,7 @@ class OutboxPublisherTest {
 
     private static OutboxRecord row(long id, String aggregateId, long sequence) {
         return new OutboxRecord(id, aggregateId, sequence, "OrderPlaced", UUID.randomUUID(),
-                "corr-1", aggregateId, "shop.order.events.v1", "{\"a\":1}", 0);
+                "corr-1", aggregateId, "shop.order.events.v1", "{\"a\":1}", 0, null);
     }
 
     private static final class FakeRepository implements OutboxRepository {

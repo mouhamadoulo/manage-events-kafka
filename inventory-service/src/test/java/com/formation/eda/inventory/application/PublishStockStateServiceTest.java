@@ -7,6 +7,7 @@ import com.formation.eda.inventory.domain.Reservation;
 import com.formation.eda.inventory.domain.StockState;
 import com.formation.eda.kafka.outbox.OutboxRecord;
 import com.formation.eda.kafka.outbox.OutboxRepository;
+import com.formation.eda.kafka.observability.TracePropagation;
 import com.formation.eda.kafka.outbox.OutboxWriter;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -37,7 +38,8 @@ class PublishStockStateServiceTest {
     private final JsonMapper mapper = JsonMapper.builder().build();
     private final StockLedger ledger = new StockLedger();
     private final PublishStockStateService service = new PublishStockStateService(
-            ledger, new OutboxWriter(outboxRepository, mapper));
+            ledger, new OutboxWriter(outboxRepository, mapper,
+                    TracePropagation.disabled()));
 
     private List<StockStateChanged> published() {
         return outboxRepository.written.stream()

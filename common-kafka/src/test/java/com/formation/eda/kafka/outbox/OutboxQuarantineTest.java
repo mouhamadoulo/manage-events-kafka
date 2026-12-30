@@ -108,7 +108,7 @@ class OutboxQuarantineTest {
 
     private static OutboxRecord row(long id, int attempts) {
         return new OutboxRecord(id, "order-1", 1, "OrderPlaced", java.util.UUID.randomUUID(),
-                "corr-1", "order-1", "shop.order.events.v1", "{\"a\":1}", attempts);
+                "corr-1", "order-1", "shop.order.events.v1", "{\"a\":1}", attempts, null);
     }
 
     private record Failure(long id, String cause) {

@@ -4,6 +4,7 @@ import com.formation.eda.events.order.OrderChannel;
 import com.formation.eda.events.order.OrderLine;
 import com.formation.eda.kafka.outbox.OutboxRecord;
 import com.formation.eda.kafka.outbox.OutboxRepository;
+import com.formation.eda.kafka.observability.TracePropagation;
 import com.formation.eda.kafka.outbox.OutboxWriter;
 import com.formation.eda.order.infrastructure.persistence.OrderEntity;
 import com.formation.eda.order.infrastructure.persistence.OrderRepository;
@@ -37,7 +38,10 @@ class PlaceOrderServiceTest {
     private final CapturingOrders orders = new CapturingOrders();
     private final InMemoryOrderHistory history = new InMemoryOrderHistory();
     private final PlaceOrderService service = new PlaceOrderService(
-            orders, new OutboxWriter(outbox, JsonMapper.builder().build()), history.appender());
+            orders,
+            new OutboxWriter(outbox, JsonMapper.builder().build(),
+                    TracePropagation.disabled()),
+            history.appender());
 
     @Test
     @DisplayName("ecrit la commande et son evenement, cle = orderId")

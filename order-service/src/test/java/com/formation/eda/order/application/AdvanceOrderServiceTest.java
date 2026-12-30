@@ -13,6 +13,7 @@ import com.formation.eda.events.payment.PaymentDeclined;
 import com.formation.eda.events.shipping.ShipmentCreated;
 import com.formation.eda.kafka.outbox.OutboxRecord;
 import com.formation.eda.kafka.outbox.OutboxRepository;
+import com.formation.eda.kafka.observability.TracePropagation;
 import com.formation.eda.kafka.outbox.OutboxWriter;
 import com.formation.eda.kafka.reliability.NonRetryableEventException;
 import com.formation.eda.kafka.reliability.TransientProcessingException;
@@ -60,7 +61,8 @@ class AdvanceOrderServiceTest {
     private final JsonMapper mapper = JsonMapper.builder().build();
     private final InMemorySagaStore store = new InMemorySagaStore();
     private final RecordingOutboxRepository outboxRepository = new RecordingOutboxRepository();
-    private final OutboxWriter outbox = new OutboxWriter(outboxRepository, mapper);
+    private final OutboxWriter outbox = new OutboxWriter(outboxRepository, mapper,
+                    TracePropagation.disabled());
 
     private final InMemoryOrderHistory history = new InMemoryOrderHistory();
 

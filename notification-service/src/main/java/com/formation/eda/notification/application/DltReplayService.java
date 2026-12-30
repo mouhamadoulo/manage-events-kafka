@@ -1,5 +1,6 @@
 package com.formation.eda.notification.application;
 
+import com.formation.eda.kafka.observability.TracePropagation;
 import com.formation.eda.events.EventHeaders;
 import com.formation.eda.kafka.reliability.HeaderReader;
 import com.formation.eda.kafka.reliability.RetryTopology;
@@ -62,11 +63,14 @@ public class DltReplayService {
 
     private final Map<String, Object> consumerConfigs;
     private final KafkaTemplate<String, byte[]> dltTemplate;
+    private final TracePropagation tracePropagation;
 
     public DltReplayService(ConsumerFactory<?, ?> consumerFactory,
-                            @Qualifier("byteArrayDltTemplate") KafkaTemplate<String, byte[]> dltTemplate) {
+                            @Qualifier("byteArrayDltTemplate") KafkaTemplate<String, byte[]> dltTemplate,
+                            TracePropagation tracePropagation) {
         this.dltTemplate = dltTemplate;
         this.consumerConfigs = rawConsumerConfigs(consumerFactory);
+        this.tracePropagation = tracePropagation;
     }
 
     /** Ce qu'une demande de rejeu designe. */
@@ -293,7 +297,17 @@ public class DltReplayService {
         // ou il n'y a eu qu'un echec rejoue.
         copyHeader(record, republished, EventHeaders.CAUSATION_ID);
 
-        dltTemplate.send(republished).join();
+        // WHY restaurer le contexte de trace du record rejoue (P11-T4) : le raisonnement est le
+        // MEME que pour le causationId juste au-dessus, et il est encore plus necessaire ici.
+        // Recopier le header `traceparent` ne suffirait pas — le template, etant observe,
+        // REECRIT ce header avec le span courant. Sans restauration, le rejeu apparaitrait donc
+        // comme une trace neuve, et l'operateur qui cherche « qu'est devenue la commande X »
+        // trouverait une saga interrompue d'un cote et une publication orpheline de l'autre.
+        // C'est le meme decouplage temporel que l'outbox, a une echelle plus grande : la DLT
+        // garde 30 jours.
+        String traceparent = HeaderReader.string(record.headers(), "traceparent");
+        tracePropagation.publishWithin(traceparent, "dlt replay",
+                () -> dltTemplate.send(republished).join());
         return true;
     }
 

@@ -26,8 +26,8 @@ public class JdbcOutboxRepository implements OutboxRepository {
     // « column "payload" is of type jsonb but expression is of type character varying ».
     private static final String INSERT = """
             insert into outbox (aggregate_id, aggregate_sequence, event_type, event_id,
-                                correlation_id, partition_key, topic, payload)
-            values (?, ?, ?, ?, ?, ?, ?, ?::jsonb)
+                                correlation_id, partition_key, topic, payload, traceparent)
+            values (?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?)
             returning id
             """;
 
@@ -45,7 +45,7 @@ public class JdbcOutboxRepository implements OutboxRepository {
     // colonnes, donc ce tri est servi sans lecture supplementaire.
     private static final String PENDING_CANDIDATES = """
             select id, aggregate_id, aggregate_sequence, event_type, event_id,
-                   correlation_id, partition_key, topic, payload::text, attempts
+                   correlation_id, partition_key, topic, payload::text, attempts, traceparent
             from outbox o
             where o.published_at is null
               and o.quarantined_at is null
@@ -62,7 +62,7 @@ public class JdbcOutboxRepository implements OutboxRepository {
     // transaction, sinon le verrou est relache aussitot et ne protege rien.
     private static final String LOCK_FOR_PUBLICATION = """
             select id, aggregate_id, aggregate_sequence, event_type, event_id,
-                   correlation_id, partition_key, topic, payload::text, attempts
+                   correlation_id, partition_key, topic, payload::text, attempts, traceparent
             from outbox
             where id = ? and published_at is null and quarantined_at is null
             for update skip locked
@@ -159,6 +159,7 @@ public class JdbcOutboxRepository implements OutboxRepository {
                 .param(record.partitionKey())
                 .param(record.topic())
                 .param(record.payload())
+                .param(record.traceparent())
                 .query(Long.class)
                 .single();
     }

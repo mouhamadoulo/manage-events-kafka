@@ -90,7 +90,8 @@ class JdbcPaymentLedgerIT {
                 .query(String.class).list();
 
         assertThat(applied).containsExactly(
-                "V1__processed_event.sql", "V2__outbox.sql", "V100__payment.sql",
+                "V1__processed_event.sql", "V2__outbox.sql", "V3__outbox_traceparent.sql",
+                "V100__payment.sql",
                 "V101__payment_refund.sql", "V102__payment_cancellation.sql");
     }
 

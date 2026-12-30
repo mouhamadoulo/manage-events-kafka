@@ -94,6 +94,40 @@
         </dependency>
 
         <!--
+          Tracing distribue (P11-T4), au meme endroit et pour la meme raison que le registre
+          Prometheus : les six services sont les seuls consommateurs de ce module.
+
+          WHY le starter et non `micrometer-tracing-bridge-otel` + `opentelemetry-exporter-otlp`,
+          que donnent tous les exemples : sous Boot 4 ces deux artefacts n'apportent QUE les
+          classes. Les auto-configurations vivent dans des modules a part — verifie dans le BOM
+          4.2.0 : spring-boot-micrometer-tracing, spring-boot-micrometer-tracing-opentelemetry,
+          spring-boot-opentelemetry. Sans eux, aucun Tracer n'est cree et aucun span n'est
+          exporte, sans un mot : meme decoupage que flyway-core sans spring-boot-flyway, et que
+          spring-boot-starter-test sans spring-boot-starter-webmvc-test. Le starter tire les
+          trois modules ET les deux artefacts ci-dessus.
+
+          L'EXCLUSION, elle, n'est pas cosmetique. Le starter embarque aussi
+          micrometer-registry-otlp, dont la seule presence au classpath active
+          OtlpMetricsExportAutoConfiguration : `management.otlp.metrics.export.enabled` vaut
+          `true` par defaut et `OtlpConfig.url()` rend `http://localhost:4318/v1/metrics`
+          (constante lue au bytecode). Les six services se mettraient donc a POUSSER leurs
+          metriques vers le port OTLP de Jaeger, en plus de les exposer en Prometheus (P11-T1) —
+          un second chemin d'export que personne n'a demande, vers un backend de traces. Exclure
+          plutot que poser la propriete a `false` : une exclusion se verifie par
+          `dependency:tree` et ne peut pas etre surchargee par un fichier de configuration.
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-opentelemetry</artifactId>
+            <exclusions>
+                <exclusion>
+                    <groupId>io.micrometer</groupId>
+                    <artifactId>micrometer-registry-otlp</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+
+        <!--
           Broker embarque, en portee test uniquement (P10-T2).
 
           WHY ici et pas seulement dans les services : les serdes du contrat vivent dans ce module,

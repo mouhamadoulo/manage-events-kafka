@@ -31,6 +31,7 @@ enum OutboxRecordMapper implements RowMapper<OutboxRecord> {
                 rs.getString("partition_key"),
                 rs.getString("topic"),
                 rs.getString("payload"),
-                rs.getInt("attempts"));
+                rs.getInt("attempts"),
+                rs.getString("traceparent"));
     }
 }

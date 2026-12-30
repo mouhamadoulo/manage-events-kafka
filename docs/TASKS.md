@@ -32,10 +32,10 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 8 | Event sourcing & CQRS | 10 | 10 | **terminée** |
 | 9 | Kafka Streams | 10 | 10 | **terminée** |
 | 10 | Stratégie de test | 7 | 7 | **terminée** |
-| 11 | Observabilité & exploitation | 8 | 3 | **en cours** |
+| 11 | Observabilité & exploitation | 8 | 4 | **en cours** |
 | 12 | Prod-readiness & sécurité | 9 | 0 | à faire |
 | 13 | Synthèse & restitution | 5 | 0 | à faire |
-| | **Total** | **108** | **89** | |
+| | **Total** | **108** | **90** | |
 
 ---
 
@@ -3113,8 +3113,73 @@ Objectif : savoir ce qui se passe quand ça ne marche pas.
       *Vérif* : `./mvnw verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules, 4 min 24,
       **587 tests unitaires** et **177 d'intégration**, 0 échec (âge des rapports relevé).
       Commit [6314a35].
-- [ ] **P11-T4** Tracing distribué OpenTelemetry : un trace unique couvrant toute la saga.
+- [x] **P11-T4** Tracing distribué OpenTelemetry : un trace unique couvrant toute la saga. *(2026-12-30)*
       *Vérif* : trace complète visible dans Jaeger/Tempo.
+
+      **Ce que la tâche a dû résoudre.** La saga publie par **outbox** : la ligne est écrite dans
+      la transaction métier, sous le span du cas d'usage, et publiée plus tard par un `@Scheduled`
+      où plus aucun span n'est actif. Le `traceparent` ne survit donc pas au découplage, et
+      l'enveloppe des événements n'a aucune raison de le porter — l'y mettre obligerait à faire
+      évoluer les douze schémas JSON pour une information qui n'est pas du contrat. D'où une
+      **colonne** `traceparent` sur `outbox` (migration partagée `V3`, nullable), capturée à
+      l'écriture et restaurée à la publication par `TracePropagation` (`Propagator.extract`
+      + `Tracer.withSpan`), injectée en `ObjectProvider` pour qu'un service sans tracing démarre.
+
+      **Infra et configuration.** `jaegertracing/jaeger:2.23.0` dans le compose — la **v2**, bâtie
+      sur le collecteur OTel, qui reçoit l'OTLP nativement et dispense d'un collecteur séparé — UI
+      sur `127.0.0.1:16686` et OTLP HTTP sur `4318` (4317 délibérément non publié). `common-kafka`
+      prend `spring-boot-starter-opentelemetry`, **en excluant** `micrometer-registry-otlp`. Les
+      six `application.yml` posent l'échantillonnage à 1.0, l'endpoint OTLP des traces seul, un
+      `schedule-delay` d'1 s, et l'observation **des deux côtés** du broker.
+
+      **Le défaut trouvé, et qui était la tâche entière.** Après tout ce câblage :
+      **560 traces, aucune à plus d'un service**. `spring.kafka.listener.observation-enabled` ne
+      vaut que pour la fabrique de conteneurs de *Boot*, et les cinq services passent tous par les
+      deux fabriques construites dans `ConsumerReliabilityConfiguration` — donc le `traceparent`
+      du record n'était jamais **extrait**, et chaque service ouvrait sa propre trace. Aucune
+      erreur, des traces partout, complètes *pour un service*. Le seul indice était une **colonne
+      de MDC vide** sur les threads `...Container#N-0-C-1` alors que le thread `outbox-N` du même
+      service en portait une. Même famille qu'en P11-T1 (« Boot n'instrumente que SA fabrique »),
+      côté consumer, avec une conséquence pire : une métrique absente laisse un graphe vide, une
+      extraction absente **fabrique** des traces plausibles.
+
+      **Mesure après correction**, sur l'infra réelle et cinq services lancés en JVM séparées :
+      une commande `POST /orders` → **une trace de 25 spans couvrant les 5 services**, 2 641 ms,
+      arbre correct, aucun parent hors trace.
+
+      ```
+        +     0.0 ms    246.6 ms  order         http post /orders
+        +   542.3 ms    311.4 ms    order         outbox publish
+        +   591.6 ms    262.6 ms      order         shop.order.events.v1 send
+        +  1193.8 ms     23.8 ms        payment       shop.order.events.v1 process
+        +  1197.1 ms      6.9 ms        notification  shop.order.events.v1 process
+        +  1205.2 ms     10.7 ms        shipping      shop.order.events.v1 process
+        +  1334.0 ms      7.1 ms        inventory     shop.order.events.v1 process
+        +  1496.3 ms     86.6 ms          payment       outbox publish
+        +  1498.4 ms     84.9 ms            payment       shop.payment.events.v1 send
+        ...  (25 spans, 5 services, jusqu'a la compensation)
+      ```
+
+      **Gain pédagogique mesuré** : le délai de l'outbox est devenu une **barre visible** — 296 ms
+      et 476 ms de trou entre la fin du span métier et le début d'`outbox publish` sur deux
+      commandes, soit l'attente du prochain tour de polling, lisible commande par commande.
+
+      **Rejeu depuis la DLT.** `DltReplayService` restaure lui aussi le contexte (`dlt replay`) :
+      recopier le header ne servirait à rien, un template observé le **réécrit**. Le test assertait
+      la liste **exacte** des headers republiés, donc il a échoué franchement — la seule fois où un
+      header ajouté s'est signalé tout seul. Il assert désormais que l'**identifiant de trace** du
+      rejeu est celui de l'événement abandonné, et que le span est distinct.
+
+      **Garde-fous** : `TracingWiringTest`, 5 tests dérivés des fichiers (échantillonnage et
+      endpoint par service, observation des deux côtés, appariement bean construit ↔ bean observé,
+      colonne portée par chaque instruction SQL qui transporte une ligne d'outbox, contexte absent
+      rendu `null`). **Vérifiés par sabotage** : 5 sabotages, 5 échecs nommant chacun leur cible —
+      mais **deux d'entre eux sont passés au vert à la première écriture**, le garde-fou étant
+      satisfait par la déclaration puis par le corps de sa propre méthode d'assistance (cf. §5).
+
+      *Vérif* : `./mvnw verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules, **5 min 13**,
+      **592 tests unitaires** et **177 d'intégration**, 0 échec, rapports tous frais.
+      Commit [À LIER].
 - [ ] **P11-T5** Logs structurés JSON avec `correlationId` en MDC, propagé depuis les headers Kafka.
 - [ ] **P11-T6** Health indicator custom : broker joignable, lag acceptable, outbox non engorgée.
 - [ ] **P11-T7** **Expérience panne** : couper le broker 60 s, observer le comportement des 6 services et leur reprise.

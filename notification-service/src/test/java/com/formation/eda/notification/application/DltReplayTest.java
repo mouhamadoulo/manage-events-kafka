@@ -175,23 +175,49 @@ class DltReplayTest {
      * le calcul des echeances.
      */
     @Test
-    @DisplayName("le rejeu republie les quatre headers de contrat, et eux seuls")
+    @DisplayName("le rejeu republie les quatre headers de contrat, plus le contexte de trace")
     void theReplayRepublishesTheFourContractHeadersAndNothingElse() {
         OrderPlaced event = orderPlaced();
         long offset = putInDeadLetterTopic(event, Topics.ORDER_EVENTS, "panne simulee");
+        String traceparentAbandonne = headersOfLastRecord(Topics.ORDER_EVENTS_DLT).get("traceparent");
 
         replayService.replay(new DltReplayService.ReplayRequest(
                 Topics.ORDER_EVENTS_DLT, 0, List.of(offset)));
 
         Map<String, String> headers = headersOfLastRecord(Topics.ORDER_EVENTS);
+        // WHY cinq et non quatre depuis P11-T4 : le template est observe, donc il pose lui-meme
+        // un `traceparent`. Ce n'est PAS un header de contrat recopie — le recopier serait
+        // d'ailleurs sans effet, le template le reecrivant avec le span courant.
         assertThat(headers).containsOnlyKeys(
                 EventHeaders.EVENT_ID, EventHeaders.EVENT_TYPE,
-                EventHeaders.CORRELATION_ID, EventHeaders.CAUSATION_ID);
+                EventHeaders.CORRELATION_ID, EventHeaders.CAUSATION_ID, "traceparent");
         assertThat(headers)
                 .containsEntry(EventHeaders.EVENT_ID, event.envelope().eventId().toString())
                 .containsEntry(EventHeaders.EVENT_TYPE, OrderPlaced.TYPE)
                 .containsEntry(EventHeaders.CORRELATION_ID, event.envelope().correlationId())
                 .containsEntry(EventHeaders.CAUSATION_ID, CAUSATION);
+
+        // Et ce qui compte n'est pas sa PRESENCE mais son contenu : le rejeu doit prolonger la
+        // trace de l'evenement abandonne, pas en ouvrir une neuve. Sans la restauration du
+        // contexte dans DltReplayService, ce header serait la, bien forme, et porterait un
+        // identifiant de trace sans aucun rapport — un garde-fou qui n'assert que la presence
+        // serait donc vert sur le defaut exact qu'il vise.
+        assertThat(traceparentAbandonne).as("le record abandonne devrait deja porter un contexte")
+                .isNotNull();
+        String traceparentRejeu = headers.get("traceparent");
+        assertThat(traceIdOf(traceparentRejeu))
+                .as("le rejeu a ouvert une trace neuve au lieu de prolonger celle de l'echec")
+                .isEqualTo(traceIdOf(traceparentAbandonne));
+        assertThat(traceparentRejeu)
+                .as("le rejeu est un evenement de la trace, donc un span DISTINCT")
+                .isNotEqualTo(traceparentAbandonne);
+    }
+
+    /** L'identifiant de trace d'un {@code traceparent} W3C : {@code 00-<trace>-<span>-<flags>}. */
+    private static String traceIdOf(String traceparent) {
+        assertThat(traceparent).as("traceparent absent ou mal forme").isNotNull()
+                .matches("00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}");
+        return traceparent.split("-")[1];
     }
 
     /** Tous les headers du dernier record du topic, sans filtrage. */

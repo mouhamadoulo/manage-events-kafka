@@ -2,6 +2,20 @@ spring:
   application:
     name: analytics-service
   kafka:
+    # Tracing a travers Kafka (P11-T4). Les DEUX valent `false` par defaut : sans ces deux
+    # lignes, Spring MVC et JDBC produisent bien des spans, mais la trace s'arrete au bord du
+    # broker — aucun `traceparent` n'est pose sur le record, et chaque service demarre sa
+    # propre trace. C'est la panne la plus trompeuse du tracing : chaque service a « du
+    # tracing », et la saga n'en a pas.
+    #
+    # ATTENTION : `template.observation-enabled` ne vaut que pour le KafkaTemplate que Boot
+    # construit. Les templates bâtis a la main de ce depot (outbox, DLT) ne le lisent pas —
+    # meme piege qu'avec les metriques en P11-T1 — et appellent setObservationEnabled(true)
+    # dans leur configuration.
+    template:
+      observation-enabled: true
+    listener:
+      observation-enabled: true
     # Listener EXTERNAL du broker : annonce localhost:9092 (cf. infra/docker-compose.yml).
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
     consumer:
@@ -191,3 +205,28 @@ management:
       # management.metrics.tags existe toujours sous Boot 4, donc un MeterRegistryCustomizer qui
       # poserait le meme tag serait une declaration parallele de plus.
       application: ${spring.application.name}
+  tracing:
+    sampling:
+      # 1.0 et non le defaut 0.1 : sur un labo on veut TOUTES les traces. Avec 0,1, neuf
+      # commandes sur dix ne laisseraient aucune trace — et c'est en cherchant celle qui a
+      # echoue qu'on s'en apercevrait. En production ce chiffre est un budget, pas un oubli.
+      probability: ${TRACING_SAMPLING:1.0}
+    # Les deux listes par defaut conviennent et sont laissees telles quelles : on PRODUIT du
+    # W3C (`traceparent`) et on CONSOMME W3C, B3 et B3_MULTI. C'est le `traceparent` produit
+    # ici qui voyage dans les headers Kafka, donc qui relie les six services.
+  opentelemetry:
+    tracing:
+      export:
+        otlp:
+          # Le nom canonique sous Boot 4. L'alias `management.otlp.tracing.endpoint`, que
+          # donnent tous les exemples Boot 3, existe encore et fonctionne — les metadonnees
+          # listent les DEUX familles — mais c'est celui-ci qui est documente desormais.
+          #
+          # Et seulement l'endpoint des TRACES. Surtout pas `management.opentelemetry.otlp.
+          # endpoint`, qui est l'endpoint partage : `management.logging.export.otlp.enabled`
+          # vaut `true` par defaut, donc le poser enverrait aussi tous les logs a Jaeger.
+          endpoint: ${OTLP_TRACES_ENDPOINT:http://127.0.0.1:4318/v1/traces}
+        # 5 s par defaut : un span n'arrive donc dans Jaeger qu'apres ce delai. Une
+        # verification qui regarde tout de suite ne voit rien, et conclut a tort que rien
+        # n'est trace. Baisse ici pour que le labo reponde a la seconde.
+        schedule-delay: ${OTLP_SCHEDULE_DELAY:1s}
