@@ -1,5 +1,6 @@
 package com.formation.eda.analytics.infrastructure.stream;
 
+import com.formation.eda.kafka.observability.LogSafe;
 import com.formation.eda.analytics.domain.StockLevel;
 import com.formation.eda.events.DomainEvent;
 import com.formation.eda.events.inventory.StockStateChanged;

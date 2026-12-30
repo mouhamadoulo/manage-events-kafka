@@ -4,7 +4,7 @@ import com.formation.eda.analytics.domain.CustomerBurst;
 import com.formation.eda.analytics.domain.StockLevel;
 import com.formation.eda.analytics.domain.StockPosition;
 import com.formation.eda.analytics.infrastructure.stream.FraudDetectionTopology;
-import com.formation.eda.analytics.infrastructure.stream.LogSafe;
+import com.formation.eda.kafka.observability.LogSafe;
 import com.formation.eda.analytics.infrastructure.stream.StockEnrichmentTopology;
 import com.formation.eda.analytics.infrastructure.stream.StockStateTopology;
 import java.time.Duration;

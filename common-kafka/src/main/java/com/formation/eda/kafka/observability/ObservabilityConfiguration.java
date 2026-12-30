@@ -27,6 +27,16 @@ public class ObservabilityConfiguration {
      * service qui n'en a pas — meme choix que pour {@code MeterRegistry} en P11-T1. Sans tracing,
      * la propagation devient muette et l'outbox continue de publier.
      */
+    /**
+     * WHY ici et non dans {@code ConsumerReliabilityConfiguration}, ou il est utilise : il
+     * appartient a l'observabilite, pas a la fiabilite. La configuration de fiabilite l'INJECTE,
+     * ce qui rend la dependance visible dans sa signature plutot que cachee dans un {@code new}.
+     */
+    @Bean
+    CorrelationIdRecordInterceptor correlationIdRecordInterceptor() {
+        return new CorrelationIdRecordInterceptor();
+    }
+
     @Bean
     TracePropagation tracePropagation(ObjectProvider<Tracer> tracers,
             ObjectProvider<Propagator> propagators) {

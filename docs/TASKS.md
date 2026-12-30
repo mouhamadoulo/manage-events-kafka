@@ -32,10 +32,10 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 8 | Event sourcing & CQRS | 10 | 10 | **terminée** |
 | 9 | Kafka Streams | 10 | 10 | **terminée** |
 | 10 | Stratégie de test | 7 | 7 | **terminée** |
-| 11 | Observabilité & exploitation | 8 | 4 | **en cours** |
+| 11 | Observabilité & exploitation | 8 | 5 | **en cours** |
 | 12 | Prod-readiness & sécurité | 9 | 0 | à faire |
 | 13 | Synthèse & restitution | 5 | 0 | à faire |
-| | **Total** | **108** | **90** | |
+| | **Total** | **108** | **91** | |
 
 ---
 
@@ -3180,7 +3180,58 @@ Objectif : savoir ce qui se passe quand ça ne marche pas.
       *Vérif* : `./mvnw verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules, **5 min 13**,
       **592 tests unitaires** et **177 d'intégration**, 0 échec, rapports tous frais.
       Commit [69337a8].
-- [ ] **P11-T5** Logs structurés JSON avec `correlationId` en MDC, propagé depuis les headers Kafka.
+- [x] **P11-T5** Logs structurés JSON avec `correlationId` en MDC, propagé depuis les headers Kafka. *(2026-12-30)*
+
+      **Le JSON est natif sous Boot 4.** `logging.structured.format.console: ${LOG_FORMAT:ecs}` dans
+      les six services, et rien d'autre : les formatters ECS / GELF / Logstash et
+      `StructuredLogEncoder` vivent dans `spring-boot`, donc **aucun** `logstash-logback-encoder`
+      et aucun `logback.xml` maison, contrairement à tous les tutoriels. ECS place les entrées du
+      MDC **à la racine** de l'objet (`ContextPairs`), ce qui est tout l'intérêt de la tâche :
+      `correlationId`, `traceId` et `spanId` deviennent des champs de premier niveau. Et comme
+      Boot teste la clé par `hasLength`, `LOG_FORMAT=` (vide) redonne le texte lisible à l'œil —
+      un interrupteur complet, nécessaire dans un dépôt qui lit ses journaux comme **preuve**.
+
+      **Pourquoi un `correlationId` alors que P11-T4 vient de relier les six services.** Un
+      `traceId` identifie une **exécution** ; le `correlationId` identifie une **affaire**. Rejouer
+      un événement depuis la DLT trois jours plus tard ouvre une trace neuve, et plus aucun champ
+      ne relie les deux — alors que l'enveloppe porte le `correlationId` depuis la phase 1.
+
+      **Pose** : `CorrelationIdRecordInterceptor` (lecture du **header**, pas du payload : un record
+      dont la désérialisation a échoué est précisément celui qu'on cherchera), valeur assainie par
+      `LogSafe.oneLine` — remonté d'`analytics-service` vers `common-kafka` plutôt que dupliqué, un
+      second assainisseur étant une déclaration parallèle de plus. **L'ordre de composition est une
+      décision** : `CompositeRecordInterceptor.intercept` s'arrête au premier délégué qui rend
+      `null` et la déduplication rend `null` sur un doublon, donc la correlation passe **devant**,
+      sans quoi la ligne « doublon sauté » — celle qu'on va chercher — n'aurait pas d'identifiant.
+      Dans l'autre sens rien à payer : `afterRecord` est appelé sur **tous** les délégués, y compris
+      quand le record a été sauté (vérifié au bytecode du conteneur).
+
+      **Le trou qui ne se devine pas.** L'intercepteur ne couvre que les records **consommés** :
+      le thread de l'outbox n'en consomme aucun. Mesure avant correction — **40 lignes** avec un
+      `traceId` et aucun `correlationId`, toutes sur `outbox-N`, dont les **5** lignes
+      « publie <Type> eventId=… », c'est-à-dire celles qu'on lit pour savoir si l'événement est
+      parti. Repris **de la ligne d'outbox**, comme le `traceparent` de P11-T4 et pour la même
+      raison. Après : un `correlationId` → **5 services, 74 lignes** (contre 46), et il ne reste
+      hors couverture que trois lignes de validation Hibernate sur un thread HTTP.
+
+      **Mesure sur l'infra réelle**, une commande, cinq services : **115 lignes sur 115 en JSON**
+      valide dès le premier démarrage ; champs racine
+      `@timestamp, correlationId, ecs, log, message, process, service, spanId, traceId` ;
+      `490fb1e4-…` → `{order: 23, payment: 14, inventory: 32, shipping: 3, notification: 2}`.
+
+      **Garde-fous** : `CorrelationIdRecordInterceptorTest` (5 tests de contrat — dont « un record
+      sans header n'hérite pas du `correlationId` du précédent », le seul qui compte vraiment : un
+      journal faux et plausible est pire qu'un champ absent) et `StructuredLoggingWiringTest`
+      (3 tests dérivés des fichiers — format par service et surchargeable, ordre des intercepteurs
+      apparié au nombre de fabriques **et** absence de la déduplication seule, `MDC.put` dans la
+      publication **et** nettoyage dans un `finally`). **Vérifiés par sabotage** : 7 sabotages,
+      7 échecs. Deux enseignements de méthode : un sabotage par **suppression** ne se défait pas,
+      et la restauration ratée a contaminé les sept résultats (`shipping-service` partout) ; un
+      sabotage qui ne **compile** pas laisse les rapports du run précédent, attrapé seulement
+      parce que leur âge était affiché (8 s contre 0 s). Cf. §5.
+
+      *Vérif* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules,
+      **4 min 23**, **600 tests unitaires** et **177 d'intégration**, 0 échec, rapports tous frais.
 - [ ] **P11-T6** Health indicator custom : broker joignable, lag acceptable, outbox non engorgée.
 - [ ] **P11-T7** **Expérience panne** : couper le broker 60 s, observer le comportement des 6 services et leur reprise.
 - [ ] **P11-T8** `docs/patterns/11-observabilite.md` : les 5 métriques à regarder en premier.

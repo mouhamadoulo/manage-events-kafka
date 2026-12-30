@@ -1,5 +1,6 @@
 package com.formation.eda.analytics.infrastructure.stream;
 
+import com.formation.eda.kafka.observability.LogSafe;
 import com.formation.eda.analytics.domain.CustomerBurst;
 import com.formation.eda.analytics.domain.OrderPlacement;
 import com.formation.eda.events.DomainEvent;

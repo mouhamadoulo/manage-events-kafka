@@ -1,5 +1,8 @@
 package com.formation.eda.kafka.reliability;
 
+import org.springframework.kafka.listener.RecordInterceptor;
+import org.springframework.kafka.listener.CompositeRecordInterceptor;
+import com.formation.eda.kafka.observability.CorrelationIdRecordInterceptor;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -512,6 +515,7 @@ public class ConsumerReliabilityConfiguration {
     @Bean
     ConcurrentKafkaListenerContainerFactory<String, Object> retryContainerFactory(
             ObjectProvider<io.micrometer.observation.ObservationRegistry> observationRegistries,
+            CorrelationIdRecordInterceptor correlationIdRecordInterceptor,
             ConsumerFactory<?, ?> consumerFactory,
             @Qualifier("retryErrorHandler") DefaultErrorHandler retryErrorHandler,
             IdempotentRecordInterceptor idempotentRecordInterceptor,
@@ -521,7 +525,8 @@ public class ConsumerReliabilityConfiguration {
                 new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(typed(consumerFactory));
         factory.setCommonErrorHandler(retryErrorHandler);
-        factory.setRecordInterceptor(idempotentRecordInterceptor);
+        factory.setRecordInterceptor(
+                chain(correlationIdRecordInterceptor, idempotentRecordInterceptor));
         observeContainer(factory, observationRegistries);
         // Les etages de retry republient vers l'etage suivant ou la DLT : ils produisent, donc ils
         // ont la meme raison que le topic principal d'etre transactionnels.
@@ -596,6 +601,7 @@ public class ConsumerReliabilityConfiguration {
     @Bean
     ConcurrentKafkaListenerContainerFactory<String, Object> mainContainerFactory(
             ObjectProvider<io.micrometer.observation.ObservationRegistry> observationRegistries,
+            CorrelationIdRecordInterceptor correlationIdRecordInterceptor,
             ConsumerFactory<?, ?> consumerFactory,
             DefaultErrorHandler mainErrorHandler,
             IdempotentRecordInterceptor idempotentRecordInterceptor,
@@ -605,7 +611,8 @@ public class ConsumerReliabilityConfiguration {
                 new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(typed(consumerFactory));
         factory.setCommonErrorHandler(mainErrorHandler);
-        factory.setRecordInterceptor(idempotentRecordInterceptor);
+        factory.setRecordInterceptor(
+                chain(correlationIdRecordInterceptor, idempotentRecordInterceptor));
         observeContainer(factory, observationRegistries);
         // P7-T2 : le listener tourne dans une transaction de producteur, donc son offset est
         // commite PAR cette transaction (cf. applyProducerTransaction).
@@ -619,6 +626,27 @@ public class ConsumerReliabilityConfiguration {
      * code. La conversion est donc sans risque reel ici, et la faire une seule fois dans une
      * methode nommee vaut mieux que de la repandre.
      */
+    /**
+     * Compose les intercepteurs de record, <b>dans cet ordre</b> (P11-T5).
+     *
+     * <p>{@code setRecordInterceptor} n'en accepte qu'un ; {@code CompositeRecordInterceptor} les
+     * enchaine. L'ORDRE n'est pas cosmetique, et il se deduit du bytecode du composite :
+     * {@code intercept} <b>s'arrete au premier qui rend {@code null}</b>. La deduplication rend
+     * {@code null} sur un doublon, donc la placer en premier priverait la ligne « doublon saute »
+     * du {@code correlationId} — exactement la ligne qu'on cherche quand on se demande pourquoi
+     * un evenement n'a rien produit.
+     *
+     * <p>Dans l'autre sens il n'y a pas de symetrie a payer : {@code afterRecord} est appele sur
+     * <b>tous</b> les delegues, y compris quand le record a ete saute, donc le MDC est nettoye
+     * meme sur le chemin du doublon. Verifie au bytecode du conteneur : la branche « record
+     * saute » acquitte, puis appelle {@code success()} et {@code afterRecord()}.
+     */
+    @SafeVarargs
+    private static RecordInterceptor<String, Object> chain(
+            RecordInterceptor<String, Object>... interceptors) {
+        return new CompositeRecordInterceptor<>(interceptors);
+    }
+
     /**
      * Rend le conteneur observable (P11-T4).
      *

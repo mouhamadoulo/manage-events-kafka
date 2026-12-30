@@ -1,4 +1,4 @@
-package com.formation.eda.analytics.infrastructure.stream;
+package com.formation.eda.kafka.observability;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;

@@ -120,6 +120,21 @@ server:
   address: ${SERVER_ADDRESS:127.0.0.1}
   port: ${SERVER_PORT:8094}
 
+# Journal structure (P11-T5). WHY une variable et non `ecs` en dur : le JSON est illisible a
+# l'oeil, et tout le travail de ce depot consiste a LIRE des journaux. `LOG_FORMAT=` (vide)
+# redonne donc le format texte — Boot choisit l'appender structure seulement si la cle a du
+# contenu (`hasLength` dans LogbackLoggingSystem), donc une valeur vide vaut absence. Le defaut
+# reste `ecs` : c'est ce qu'on veut partout ou une machine lit le journal, et un defaut qui
+# oblige a se souvenir d'activer la bonne chose est un defaut qui ne sert a rien.
+#
+# WHY ecs plutot que logstash ou gelf : ECS place les entrees du MDC a la RACINE de l'objet,
+# donc `correlationId` et `traceId` deviennent des champs de premier niveau, filtrables par
+# `jq 'select(.correlationId == "...")'`. C'est tout l'interet de la tache.
+logging:
+  structured:
+    format:
+      console: ${LOG_FORMAT:ecs}
+
 management:
   endpoints:
     web:
