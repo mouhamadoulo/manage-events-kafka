@@ -3179,7 +3179,7 @@ Objectif : savoir ce qui se passe quand ça ne marche pas.
 
       *Vérif* : `./mvnw verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules, **5 min 13**,
       **592 tests unitaires** et **177 d'intégration**, 0 échec, rapports tous frais.
-      Commit [À LIER].
+      Commit [69337a8].
 - [ ] **P11-T5** Logs structurés JSON avec `correlationId` en MDC, propagé depuis les headers Kafka.
 - [ ] **P11-T6** Health indicator custom : broker joignable, lag acceptable, outbox non engorgée.
 - [ ] **P11-T7** **Expérience panne** : couper le broker 60 s, observer le comportement des 6 services et leur reprise.
