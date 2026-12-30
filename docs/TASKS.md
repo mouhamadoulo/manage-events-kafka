@@ -3324,7 +3324,7 @@ Objectif : savoir ce qui se passe quand ça ne marche pas.
 
       *Vérif* : `python -I infra/experiments/p11t7-panne-broker.py journal.json`, journal complet
       conservé ; `./mvnw -pl common-kafka test -Dtest=HealthWiringTest,HealthIndicatorsTest` →
-      **16 tests, 0 échec**.
+      **16 tests, 0 échec**. Commit [daf633d].
 - [ ] **P11-T8** `docs/patterns/11-observabilite.md` : les 5 métriques à regarder en premier.
 
 ---
