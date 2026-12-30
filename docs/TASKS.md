@@ -3350,7 +3350,7 @@ Objectif : savoir ce qui se passe quand ça ne marche pas.
       développement, Flyway calculant sa somme de contrôle sur les commentaires aussi.
 
       *Vérif* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules,
-      **4 min 19**, **630 tests unitaires** et **179 d'intégration**, 0 échec.
+      **4 min 19**, **630 tests unitaires** et **179 d'intégration**, 0 échec. Commit [8472de4].
 - [ ] **P11-T8** `docs/patterns/11-observabilite.md` : les 5 métriques à regarder en premier.
 
 ---
