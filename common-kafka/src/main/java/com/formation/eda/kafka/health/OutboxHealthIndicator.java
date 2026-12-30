@@ -55,8 +55,11 @@ public class OutboxHealthIndicator implements HealthIndicator {
                         + maxOldestAge.toSeconds() + " s");
             }
             if (enQuarantaine > 0) {
-                // WHY des la premiere : une ligne en quarantaine a deja echoue `maxAttempts`
-                // fois. Ce n'est pas un retard, c'est un evenement qui ne partira plus.
+                // WHY des la premiere : une ligne n'arrive en quarantaine que sur un echec
+                // DEFINITIF (payload hors contrat, type inconnu, record trop gros) — depuis
+                // P11-T7, un echec transitoire reporte la ligne au lieu de la condamner. Ce
+                // n'est donc pas un retard, c'est un evenement qui ne partira plus sans
+                // intervention.
                 griefs.add("quarantaine " + enQuarantaine);
             }
             Health.Builder verdict = griefs.isEmpty()

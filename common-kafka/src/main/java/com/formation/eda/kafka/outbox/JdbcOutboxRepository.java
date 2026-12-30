@@ -49,6 +49,11 @@ public class JdbcOutboxRepository implements OutboxRepository {
             from outbox o
             where o.published_at is null
               and o.quarantined_at is null
+              -- Report d'un echec transitoire (P11-T7) : la ligne reste en attente et reste
+              -- comptee comme telle, elle n'est simplement pas reessayee avant son echeance.
+              -- clock_timestamp() et non now() : now() rend l'instant du DEBUT de la
+              -- transaction, donc un tour de polling long comparerait a une heure perimee.
+              and (o.next_attempt_at is null or o.next_attempt_at <= clock_timestamp())
               and not exists (
                   select 1 from outbox q
                   where q.aggregate_id = o.aggregate_id
@@ -95,7 +100,8 @@ public class JdbcOutboxRepository implements OutboxRepository {
     private static final String RECORD_FAILURE = """
             update outbox
                set attempts = attempts + 1,
-                   last_error = ?
+                   last_error = ?,
+                   next_attempt_at = ?
              where id = ?
             """;
 
@@ -103,7 +109,8 @@ public class JdbcOutboxRepository implements OutboxRepository {
             update outbox
                set attempts = attempts + 1,
                    last_error = ?,
-                   quarantined_at = clock_timestamp()
+                   quarantined_at = clock_timestamp(),
+                   next_attempt_at = null
              where id = ?
             """;
 
@@ -189,8 +196,12 @@ public class JdbcOutboxRepository implements OutboxRepository {
     }
 
     @Override
-    public void recordFailure(long id, String cause) {
-        jdbcClient.sql(RECORD_FAILURE).param(cause).param(id).update();
+    public void recordFailure(long id, String cause, java.time.Instant nextAttemptAt) {
+        jdbcClient.sql(RECORD_FAILURE)
+                .param(cause)
+                .param(nextAttemptAt == null ? null : java.sql.Timestamp.from(nextAttemptAt))
+                .param(id)
+                .update();
     }
 
     @Override

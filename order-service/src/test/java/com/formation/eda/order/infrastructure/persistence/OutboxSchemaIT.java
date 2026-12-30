@@ -102,13 +102,15 @@ class OutboxSchemaIT {
     }
 
     @Test
-    @DisplayName("les trois index partiels existent")
-    void theThreePartialIndexesExist() {
+    @DisplayName("les quatre index partiels existent")
+    void thefourPartialIndexesExist() {
         List<String> indexes = jdbc.sql("select indexname from pg_indexes where tablename = 'outbox'")
                 .query(String.class).list();
 
         assertThat(indexes).contains(
-                "outbox_pending_idx", "outbox_pending_age_idx", "outbox_published_idx");
+                "outbox_pending_idx", "outbox_pending_age_idx", "outbox_published_idx",
+                // Sert la requete des candidats depuis que le report existe (P11-T7).
+                "outbox_next_attempt_idx");
     }
 
     @Test

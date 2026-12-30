@@ -86,7 +86,7 @@ public class OutboxConfiguration {
      */
     @Bean
     OutboxQuarantine outboxQuarantine(OutboxRepository outboxRepository, OutboxProperties properties) {
-        return new OutboxQuarantine(outboxRepository, properties.maxAttempts());
+        return new OutboxQuarantine(outboxRepository, properties);
     }
 
     @Bean

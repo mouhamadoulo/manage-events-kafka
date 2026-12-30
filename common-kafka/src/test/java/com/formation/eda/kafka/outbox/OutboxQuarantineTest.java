@@ -27,7 +27,10 @@ class OutboxQuarantineTest {
     @BeforeEach
     void setUp() {
         repository = new RecordingRepository();
-        quarantine = new OutboxQuarantine(repository, MAX_ATTEMPTS);
+        quarantine = new OutboxQuarantine(repository, new OutboxProperties(
+                java.time.Duration.ofMillis(500), 100, MAX_ATTEMPTS, java.time.Duration.ofDays(7),
+                java.time.Duration.ofSeconds(1), java.time.Duration.ofMinutes(1),
+                java.time.Duration.ZERO));
     }
 
     @Test
@@ -106,12 +109,61 @@ class OutboxQuarantineTest {
         assertThat(repository.quarantined).isEmpty();
     }
 
+    @Test
+    @DisplayName("un echec transitoire ne met JAMAIS la ligne en quarantaine")
+    void atransientFailureNeverQuarantinesTheRow() {
+        // Le defaut de P11-T7 : 22,7 s de broker coupe suffisaient a detruire un evenement
+        // accepte en 202. Le budget de tentatives n'a aucun sens face a une panne d'infra —
+        // il mesure une duree de panne, pas une malformation.
+        quarantine.recordFailure(row(1, MAX_ATTEMPTS - 1), new org.apache.kafka.common.errors
+                .TimeoutException("Topic shop.order.events.v1 not present in metadata after 2000 ms."));
+
+        assertThat(repository.quarantined).isEmpty();
+        assertThat(repository.failures).hasSize(1);
+    }
+
+    @Test
+    @DisplayName("une panne longue ne quarantaine toujours pas, meme tres au-dela du seuil")
+    void along0utageStillDoesNotQuarantineFarBeyondTheThreshold() {
+        // Un redemarrage roulant de broker dure plus longtemps que maxAttempts x le delai :
+        // c'est le cas NORMAL, pas le cas extreme.
+        for (int tentative = 0; tentative < MAX_ATTEMPTS * 5; tentative++) {
+            quarantine.recordFailure(row(1, tentative), new org.apache.kafka.common.errors
+                    .TimeoutException("Topic non present"));
+        }
+
+        assertThat(repository.quarantined).isEmpty();
+    }
+
+    @Test
+    @DisplayName("un echec transitoire reporte la ligne, un echec definitif ne la reporte pas")
+    void atransientFailureDefersTheRowAndADefinitiveOneDoesNot() {
+        quarantine.recordFailure(row(1, 1), new org.apache.kafka.common.errors
+                .TimeoutException("Topic non present"));
+        quarantine.recordFailure(row(2, 1), new IllegalStateException("bug applicatif"));
+
+        // WHY le report ne vaut que pour le transitoire : une ligne definitive doit atteindre
+        // maxAttempts VITE, pour etre signalee vite. La reporter retarderait son signalement.
+        assertThat(repository.failures.get(0).nextAttemptAt()).isNotNull();
+        assertThat(repository.failures.get(1).nextAttemptAt()).isNull();
+    }
+
+    @Test
+    @DisplayName("un type d'evenement inconnu reste en quarantaine immediate malgre le report")
+    void anUnknownEventTypeStaysImmediatelyQuarantinedDespiteTheDeferral() {
+        // Regression : cet echec-la ne passe PAS par la frontiere transitoire.
+        quarantine.recordFailure(row(1, 0),
+                new TransactionalOutboxRowPublisher.UnknownEventTypeException("OrderShippedV7"));
+
+        assertThat(repository.quarantined).containsExactly(1L);
+    }
+
     private static OutboxRecord row(long id, int attempts) {
         return new OutboxRecord(id, "order-1", 1, "OrderPlaced", java.util.UUID.randomUUID(),
                 "corr-1", "order-1", "shop.order.events.v1", "{\"a\":1}", attempts, null);
     }
 
-    private record Failure(long id, String cause) {
+    private record Failure(long id, String cause, java.time.Instant nextAttemptAt) {
     }
 
     private static final class RecordingRepository implements OutboxRepository {
@@ -140,8 +192,8 @@ class OutboxQuarantineTest {
         }
 
         @Override
-        public void recordFailure(long id, String cause) {
-            failures.add(new Failure(id, cause));
+        public void recordFailure(long id, String cause, java.time.Instant nextAttemptAt) {
+            failures.add(new Failure(id, cause, nextAttemptAt));
         }
 
         @Override

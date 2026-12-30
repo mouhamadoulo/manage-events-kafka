@@ -91,6 +91,7 @@ class JdbcPaymentLedgerIT {
 
         assertThat(applied).containsExactly(
                 "V1__processed_event.sql", "V2__outbox.sql", "V3__outbox_traceparent.sql",
+                "V4__outbox_next_attempt.sql",
                 "V100__payment.sql",
                 "V101__payment_refund.sql", "V102__payment_cancellation.sql");
     }

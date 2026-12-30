@@ -113,6 +113,46 @@ class OutboxMaintenanceIT {
     }
 
     @Test
+    @DisplayName("une ligne reportee disparait des candidats, puis revient a l'echeance")
+    void adeferredRowLeavesTheCandidatesThenComesBackWhenDue() {
+        long reportee = insert("order-reporte", 1);
+        long normale = insert("order-normal", 1);
+
+        // Le report est la contrepartie de « un echec transitoire ne quarantaine jamais » :
+        // sans lui la ligne est reessayee a chaque tour de polling tant que dure la panne, soit
+        // 7 200 fois par heure a 500 ms le tour, chacune tenant une transaction le temps de son
+        // delai d'envoi. Mesure sur une coupure de 60 s : 6 tentatives au lieu de 24.
+        repository.recordFailure(reportee, "TimeoutException : Topic non present",
+                Instant.now().plus(Duration.ofMinutes(5)));
+
+        assertThat(repository.pendingCandidates(100).stream().map(OutboxRecord::aggregateId))
+                .containsExactly("order-normal");
+
+        // A l'echeance la ligne redevient candidate : le report retarde, il n'ecarte pas.
+        jdbc.sql("update outbox set next_attempt_at = clock_timestamp() - interval '1 second'"
+                + " where id = ?").param(reportee).update();
+
+        assertThat(repository.pendingCandidates(100).stream().map(OutboxRecord::aggregateId))
+                .containsExactlyInAnyOrder("order-normal", "order-reporte");
+        assertThat(ids()).containsExactlyInAnyOrder(reportee, normale);
+    }
+
+    @Test
+    @DisplayName("une ligne reportee compte toujours comme en attente pour la sante")
+    void adeferredRowStillCountsAsPendingForHealth() {
+        long reportee = insert("order-reporte", 1);
+        createdAt(reportee, NOW.minus(Duration.ofDays(1)));
+        repository.recordFailure(reportee, "TimeoutException", Instant.now().plus(Duration.ofHours(1)));
+
+        // WHY : depuis que le transitoire ne quarantaine plus, l'indicateur de sante et
+        // l'alerte EdaOutboxStuck sont les SEULS a pouvoir signaler une ligne qui ne part pas.
+        // Si le report la sortait aussi des compteurs, la panne deviendrait invisible —
+        // exactement le defaut que cette correction est censee supprimer.
+        assertThat(repository.pendingCount()).isEqualTo(1);
+        assertThat(repository.oldestPendingAgeSeconds()).isGreaterThan(0);
+    }
+
+    @Test
     @DisplayName("une ligne publiee plus vieille que la retention est purgee, la recente reste")
     void aPublishedRowOlderThanTheRetentionIsPurged() {
         long vieille = insert("order-vieux", 1);
@@ -278,7 +318,8 @@ class OutboxMaintenanceIT {
     }
 
     private static OutboxProperties properties(Duration retention) {
-        return new OutboxProperties(Duration.ofMillis(500), 100, 10, retention);
+        return new OutboxProperties(Duration.ofMillis(500), 100, 10, retention,
+                Duration.ofSeconds(1), Duration.ofMinutes(1), Duration.ZERO);
     }
 
     private static Clock fixedClock() {

@@ -99,6 +99,7 @@ class JdbcInventoryLedgerIT {
 
         assertThat(applied).containsExactly(
                 "V1__processed_event.sql", "V2__outbox.sql", "V3__outbox_traceparent.sql",
+                "V4__outbox_next_attempt.sql",
                 "V100__inventory.sql", "V101__stock_demo.sql",
                 "V102__reservation_release.sql");
         assertThat(jdbc.sql("select count(*) from stock").query(Long.class).single())

@@ -3325,6 +3325,32 @@ Objectif : savoir ce qui se passe quand ça ne marche pas.
       *Vérif* : `python -I infra/experiments/p11t7-panne-broker.py journal.json`, journal complet
       conservé ; `./mvnw -pl common-kafka test -Dtest=HealthWiringTest,HealthIndicatorsTest` →
       **16 tests, 0 échec**. Commit [daf633d].
+
+      **Correctif tiré de l'expérience** *(2026-12-30)* — `OutboxQuarantine` distingue désormais
+      l'échec **transitoire** du définitif. La frontière est celle de Kafka,
+      `RetriableException` : `TimeoutException` en hérite directement et
+      `InvalidMetadataException` par `RefreshRetriableException` (hiérarchie vérifiée au
+      bytecode), là où `SerializationException`, `RecordTooLargeException` et
+      `TopicAuthorizationException` n'en héritent pas et gardent leur budget de tentatives. Un
+      échec transitoire n'est **jamais** mis en quarantaine ; il est reporté d'un délai
+      `base × 2^(n-1)` plafonné avec jitter, porté par une colonne `next_attempt_at`
+      (`V4__outbox_next_attempt.sql`). Une ligne reportée reste comptée « en attente » : depuis
+      que le transitoire ne condamne plus, l'indicateur `outbox` et l'alerte `EdaOutboxStuck`
+      sont les seuls à pouvoir la signaler.
+
+      **Preuve par la même expérience, rejouée** : la commande passée pendant la coupure donnait
+      `att=10 publie=false quarantaine=true`, elle donne maintenant
+      **`att=6 publie=true quarantaine=false`**, et la saga repart seule après la relance. Les
+      six tentatives sont espacées de 1,2 s, 2,0 s, 4,1 s, 8,0 s, 15,8 s puis 32,1 s.
+
+      **Une mesure corrigée au passage** : les 1 312 lignes WARN de la coupure avaient été
+      attribuées au réessai de l'outbox. Remesure après correction : **1 311** — ce sont les WARN
+      de reconnexion des clients Kafka, sans rapport avec le polling. Le chiffre était juste, la
+      phrase était fausse ; la corriger a coûté de défaire la migration sur les cinq bases de
+      développement, Flyway calculant sa somme de contrôle sur les commentaires aussi.
+
+      *Vérif* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules,
+      **4 min 19**, **630 tests unitaires** et **179 d'intégration**, 0 échec.
 - [ ] **P11-T8** `docs/patterns/11-observabilite.md` : les 5 métriques à regarder en premier.
 
 ---
