@@ -33,9 +33,9 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 9 | Kafka Streams | 10 | 10 | **terminée** |
 | 10 | Stratégie de test | 7 | 7 | **terminée** |
 | 11 | Observabilité & exploitation | 8 | 8 | **terminée** |
-| 12 | Prod-readiness & sécurité | 9 | 2 | **en cours** |
+| 12 | Prod-readiness & sécurité | 9 | 3 | **en cours** |
 | 13 | Synthèse & restitution | 5 | 0 | à faire |
-| | **Total** | **108** | **96** | |
+| | **Total** | **108** | **97** | |
 
 ---
 
@@ -3576,8 +3576,65 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       *Vérif* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules,
       **5 min 17**, **642 tests unitaires** et **179 d'intégration**, 0 échec, rapports tous frais.
       Commit [ab40d5d].
-- [ ] **P12-T3** Rebalancing : stratégie cooperative-sticky, `max.poll.interval.ms` vs durée de traitement.
-      *Vérif* : expérience de rebalancing sous charge.
+- [x] **P12-T3** Rebalancing : stratégie cooperative-sticky, `max.poll.interval.ms` vs durée de traitement. — 2026-12-31
+      *Vérif* : expérience de rebalancing sous charge, sur l'infra réelle, deux instances de
+      `notification-service` (9 partitions : 3 topics × 3).
+
+      **Le défaut de Kafka contient le coopératif et élit l'eager.** `partition.assignment.strategy`
+      vaut `[RangeAssignor, CooperativeStickyAssignor]` et le groupe prend le premier commun à tous
+      ses membres. Mesuré au broker avant tout réglage : `ASSIGNMENT-STRATEGY = range`. Une valeur
+      explicite qui recopie la liste ne changerait donc rien — le garde-fou l'interdit nommément.
+
+      **Le coopératif est plus LONG, et il faut DEUX clés.** Trou = intervalle où personne ne
+      possède une partition, reconstruit par partition depuis les deux journaux :
+
+      | Stratégie | Durée | Révoquées | Pour rien | Trou/partition | Coût cumulé |
+      |---|---|---|---|---|---|
+      | `range` (défaut) | 317 ms | 9 / 9 | **5** | 295–317 ms | **2 734** |
+      | `cooperative-sticky`, heartbeat 3000 | **3 063 ms** | 3 / 9 | 0 | 3 047–3 063 ms | **9 169** |
+      | `cooperative-sticky`, heartbeat 500 | 559 ms | 3 / 9 | 0 | 556–559 ms | **1 672** |
+
+      Donc 9,7 fois plus long, et 3,4 fois plus cher **laissé au heartbeat par défaut** — le second
+      tour attend un battement de cœur. Ce qu'il optimise est la surface d'arrêt, pas la durée.
+
+      **Face à une panne, la stratégie ne compte pour rien** : instance tuée de force, partitions
+      réassignées **46,97 s** plus tard (17:06:42.517 → 17:07:29.483), soit `session.timeout.ms`,
+      indépendamment de la stratégie.
+
+      **Le changement n'est réversible que dans un sens** : `[Range, Cooperative]` rejoignant un
+      groupe `[Cooperative]` passe (18 membres, stratégie intacte) ; `[Range]` seul donne une
+      intersection vide, `InconsistentGroupProtocolException` **en boucle** — **3,9 Go de journal en
+      2 minutes**, 3 345 occurrences dans les 3 premiers Mo — pendant que l'instance en place reste
+      `Stable` sans rien sentir.
+
+      **`concurrency` était inerte, troisième fois le même découpage de Boot.** Son configurer n'est
+      appliqué qu'à sa fabrique ; les deux de ce dépôt sont construites par `new`, et le champ est un
+      `Integer` testé par `ifnull`. Après câblage : 3 → **9 membres**, **une partition par thread**
+      (threads `#0-0`, `#0-1`, `#0-2` au journal, contre tous en `-0` en P12-T1), 5 000 records
+      répartis 1 666 / 1 731 / 1 603, **622 rec/s** contre ~160. Piège d'outillage trouvé au
+      passage : `javap -c` ne montre pas un appel passé par référence de méthode, il faut `javap -v`.
+
+      **`max.poll.interval.ms` est un budget d'attente, pas de débit** : 500 × 1,61 ms = 0,8 s contre
+      300 s, marge ×370. Ce qui le menace est `on conflict do nothing`, qui attend une insertion
+      concurrente non commitée (P7-T6 : plus de 420 s). Et une rafale ne le réveille pas — 5 000
+      records consommés en moins de 15 s, lag 0 à chaque sondage.
+
+      **Défaut corrigé : `/lab/producer/burst` ne posait aucun header de contrat.** 5 000 lignes
+      « pas de header eventId : traitement SANS deduplication » côté consumer, et **0,13 ms** par
+      record contre **1,61 ms** après correction — facteur 46 sur exactement la grandeur que
+      `max.poll.interval.ms` doit couvrir. L'instrument de mesure du dimensionnement mentait sur le
+      dimensionnement.
+
+      **Kafka Streams ne se règle par aucune de ces clés** : `StreamsConfig` écrase
+      `partition.assignment.strategy` (bytecode), et le parallélisme vient de `num.stream.threads`,
+      par fonction.
+
+      Garde-fou : `RebalanceWiringTest`, 7 tests — le défaut de Kafka figé, le câblage de la
+      concurrency apparié **par bean construit**, les cinq clés par service dérivées de l'import de
+      la fiabilité, l'absence de `RangeAssignor` dans la valeur, le plafond du heartbeat, les
+      headers de la rafale, et le service Streams qui règle sa propre clé **sans** poser l'assignor.
+      **7 sabotages → 7 échecs**, un test en échec chacun, rapports d'âge 0 s, témoin et contrôle
+      final verts. [ADR-008](adr/ADR-008-rebalancing-et-budget-de-poll.md).
 - [ ] **P12-T4** SASL/SCRAM + TLS dans un profil compose dédié.
 - [ ] **P12-T5** ACLs par service : chaque service n'écrit que sur ses topics.
 - [ ] **P12-T6** Multi-broker (3 nœuds KRaft), `replication.factor=3`, `min.insync.replicas=2`.

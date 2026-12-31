@@ -109,6 +109,24 @@ spring:
             auto-create-topics: false
             configuration:
               schema.registry.url: ${SCHEMA_REGISTRY_URL:http://localhost:8081}
+              # Parallelisme d'une topologie Streams (P12-T3). Defaut 1, et c'est UN thread pour
+              # toutes les taches de l'instance : ce service n'a donc jamais traite deux
+              # partitions a la fois, exactement comme les cinq services de la saga avant cette
+              # tache — mais par une cle DIFFERENTE. spring.kafka.listener.concurrency n'a aucun
+              # effet ici, le moteur Streams ne lisant pas la configuration de spring-kafka.
+              #
+              # 3 = le nombre de partitions des topics metier, donc le nombre maximal de taches
+              # d'une topologie sans re-clage. Chaque fonction du binder est une instance
+              # KafkaStreams A PART (cf. le bloc functions ci-dessus), donc cette valeur vaut PAR
+              # FONCTION : quatre fonctions x 3 threads.
+              num.stream.threads: ${NUM_STREAM_THREADS:3}
+              # ATTENTION, et c'est la raison pour laquelle la strategie d'assignation n'est PAS
+              # posee ici : StreamsConfig ECRASE partition.assignment.strategy par son propre
+              # StreamsPartitionAssignor. Verifie au bytecode de kafka-streams 4.4.0 —
+              # map.put("partition.assignment.strategy",
+              # StreamsPartitionAssignor.class.getName()) — donc toute valeur ecrite ici serait
+              # ignoree en silence. Le rebalancing de Streams est deja incrementiel par
+              # construction, et son protocole se regle par upgrade.from, pas par un assignor.
               # State stores EN MEMOIRE, et non RocksDB (le defaut).
               #
               # WHY: ce poste est en Windows ARM64 (os.arch=aarch64) et rocksdbjni-10.1.3 ne

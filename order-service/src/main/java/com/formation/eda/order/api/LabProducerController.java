@@ -163,7 +163,7 @@ public class LabProducerController {
                 // s'arrete et l'endpoint renvoie 500 au lieu de rendre ses compteurs. Or
                 // c'est precisement pendant une panne que les compteurs interessent.
                 try {
-                futures.add(template.send(Topics.ORDER_EVENTS, event.partitionKey(), event)
+                futures.add(template.send(contractRecord(event))
                         .whenComplete((result, failure) -> {
                             if (failure == null) {
                                 acknowledged.incrementAndGet();
@@ -267,18 +267,7 @@ public class LabProducerController {
                 List.of(new OrderLine("SKU-LAB", 1, new BigDecimal("4.20"))),
                 "EUR");
 
-        ProducerRecord<String, Object> record =
-                new ProducerRecord<>(Topics.ORDER_EVENTS, null, event.partitionKey(), event);
-        // Les memes headers de contrat que KafkaEventPublisher : sans eventId, l'intercepteur
-        // d'idempotence du consumer traiterait le message SANS dedupliquer.
-        header(record, EventHeaders.EVENT_ID, event.envelope().eventId().toString());
-        header(record, EventHeaders.EVENT_TYPE, event.envelope().eventType());
-        header(record, EventHeaders.CORRELATION_ID, event.envelope().correlationId());
-        // Nul ici, toujours : ce controleur ne publie que des OrderPlaced, qui sont des
-        // racines. Le header n'est donc jamais pose — mais l'appel reste, parce qu'un
-        // producteur qui recopie la liste a la main est exactement l'endroit ou un header
-        // nouveau se perd (constate en P6-T8 : le rejeu depuis la DLT en avait oublie un).
-        header(record, EventHeaders.CAUSATION_ID, event.envelope().causationId());
+        ProducerRecord<String, Object> record = contractRecord(event);
         if (failTimes != null) {
             header(record, EventHeaders.FAIL_TIMES, String.valueOf(failTimes));
         }
@@ -302,6 +291,45 @@ public class LabProducerController {
                 defaultFactory.destroy();
             }
         }
+    }
+
+    /**
+     * Construit le record avec les memes headers de contrat que {@code KafkaEventPublisher}.
+     *
+     * <p>Extrait en P12-T3, et c'est une <b>correction</b> : {@code /burst} appelait
+     * {@code template.send(topic, cle, evenement)}, donc publiait <b>sans aucun header</b>,
+     * pendant que {@code /one} les posait tous — et portait meme le commentaire qui dit
+     * pourquoi. Le symptome etait muet du cote du producteur et bruyant du mauvais cote :
+     * 5 000 lignes « pas de header eventId : traitement SANS deduplication » dans le journal de
+     * {@code notification-service}, qu'on ne lit pas en mesurant un producteur.
+     *
+     * <p>Trois consequences, et la troisieme est celle qui compte ici. La deduplication cesse,
+     * donc une rafale ne peut pas servir a eprouver l'idempotence. L'aiguillage par
+     * {@code eventType} tombe sur son repli dans le payload. Et surtout le <b>temps de
+     * traitement</b> d'un record n'est plus le meme : sans {@code eventId} il n'y a pas
+     * d'insertion dans {@code processed_event}, donc pas d'aller-retour en base — mesure du
+     * 2026-12-31, {@code notification-service} sur 5 000 records, <b>0,13 ms</b> par record
+     * contre 6,23 ms mesurees en P12-T1. Un facteur 46 sur exactement la grandeur que
+     * {@code max.poll.interval.ms} doit couvrir : l'instrument de mesure du dimensionnement
+     * mentait sur le dimensionnement.
+     *
+     * <p>Rappel de methode (CLAUDE.md §5) : apres avoir ajoute un header, {@code grep
+     * "EventHeaders."} et traiter chaque site qui reconstruit un {@code ProducerRecord}. Ici le
+     * site existait, le commentaire aussi, et l'autre endpoint du meme fichier l'a quand meme
+     * oublie — d'ou une seule methode, plutot que deux listes a tenir d'accord.
+     */
+    private static ProducerRecord<String, Object> contractRecord(OrderPlaced event) {
+        ProducerRecord<String, Object> record =
+                new ProducerRecord<>(Topics.ORDER_EVENTS, null, event.partitionKey(), event);
+        header(record, EventHeaders.EVENT_ID, event.envelope().eventId().toString());
+        header(record, EventHeaders.EVENT_TYPE, event.envelope().eventType());
+        header(record, EventHeaders.CORRELATION_ID, event.envelope().correlationId());
+        // Nul ici, toujours : ce controleur ne publie que des OrderPlaced, qui sont des
+        // racines. Le header n'est donc jamais pose — mais l'appel reste, parce qu'un
+        // producteur qui recopie la liste a la main est exactement l'endroit ou un header
+        // nouveau se perd (constate en P6-T8 : le rejeu depuis la DLT en avait oublie un).
+        header(record, EventHeaders.CAUSATION_ID, event.envelope().causationId());
+        return record;
     }
 
     /** Une valeur nulle ne pose aucun header, comme dans {@code KafkaEventPublisher}. */
