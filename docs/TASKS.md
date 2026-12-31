@@ -3391,6 +3391,7 @@ Objectif : savoir ce qui se passe quand ça ne marche pas.
       `outbox {pending: 3, quarantined: 2, oldestPendingAgeSeconds: 1 010 739}` et `kafkaBroker UP`
       en 3 ms, `/actuator/prometheus` rend les trois jauges `eda_outbox_*`. La fiche fait
       **396 lignes**, en CRLF comme les dix autres.
+      Commit [631235d].
 
 ---
 
