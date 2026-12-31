@@ -3771,6 +3771,10 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       *Verif* : **4 tests** ecrits avant le correctif, dont un echouait ; **2 sabotages -> 2
       attrapes**, chacun par son seul test, rapports FRAIS. Sur l'infra reelle, **1 855 lignes en
       attente -> 0** apres redemarrage, 10 601 publiees, zero agregat sous sa marque, zero ERROR.
+      Build complet : **BUILD SUCCESS**, 11 modules, 5 min 54, **850 tests**, 0 echec — le garde-fou
+      de chaque service fige la liste EXACTE de ses migrations, donc la `V5` a fait echouer quatre
+      modules d'un coup, franchement, ce qui est exactement ce qu'on lui demande.
+      Commit [`364d9e6`](../../../commit/364d9e6).
 - [ ] **P12-T6** Multi-broker (3 nœuds KRaft), `replication.factor=3`, `min.insync.replicas=2`.
       *Vérif* : tuer un broker, le cluster reste disponible.
 - [ ] **P12-T7** `docs/patterns/12-prod-readiness.md`.
