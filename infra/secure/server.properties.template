@@ -24,7 +24,14 @@ controller.quorum.voters=1@localhost:9093
 #
 # INTERNAL : schema-registry et kafka-ui, depuis le reseau Docker. Porte aussi l'inter-broker.
 # EXTERNAL : les services Spring, lances sur l'hote. Seul port publie, et seulement sur 127.0.0.1.
-listeners=CONTROLLER://0.0.0.0:9093,INTERNAL://0.0.0.0:19094,EXTERNAL://0.0.0.0:9094
+# CONTROLLER sur localhost, et non 0.0.0.0 : c'est la regle de CLAUDE.md §1 appliquee a un
+# listener INTERNE, ce qui ne va pas de soi puisque son port n'est publie nulle part. Mais « non
+# publie » ne veut pas dire « injoignable » : tout conteneur du reseau Docker atteint
+# kafka-secure:9093, en clair, sur un listener qui sert des operations d'administration — et
+# P11-T2 a mesure que les conteneurs de ce poste atteignent tout. Le quorum (1@localhost:9093) et
+# le healthcheck (--bootstrap-controller localhost:9093) passaient deja par localhost : ce bind ne
+# retire donc rien, il ferme seulement ce qui n'avait aucune raison d'etre ouvert.
+listeners=CONTROLLER://localhost:9093,INTERNAL://0.0.0.0:19094,EXTERNAL://0.0.0.0:9094
 advertised.listeners=INTERNAL://kafka-secure:19094,EXTERNAL://localhost:9094
 listener.security.protocol.map=CONTROLLER:PLAINTEXT,INTERNAL:SASL_SSL,EXTERNAL:SASL_SSL
 inter.broker.listener.name=INTERNAL

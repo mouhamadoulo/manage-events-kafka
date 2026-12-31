@@ -3689,6 +3689,12 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       broker, donc n'importe quel certificat signé par l'autorité passerait sur l'inter-broker) et
       `ssl.enabled.protocols=TLSv1.3` (défaut `[TLSv1.2, TLSv1.3]`). Le bind loopback **reste** :
       l'authentification s'y ajoute, elle ne le remplace pas.
+      *Vérif — le seul listener en clair est fermé* : le `CONTROLLER` était lié à `0.0.0.0:9093`,
+      et « son port n'est publié nulle part » ne suffisait pas. Mesure depuis un conteneur voisin :
+      `nc -z kafka-secure 9093` **réussit** avec `0.0.0.0`, **refuse** avec `localhost`, pendant que
+      `19094` (SASL_SSL) reste joignable, que le conteneur reste `healthy` et que les 22 topics se
+      listent toujours. Garde-fou ajouté : tout listener déclaré `PLAINTEXT` dans la carte des
+      protocoles doit être lié au loopback — sabotage → 1 échec sur 10 tests, rapport FRAIS.
       *Limite assumée* : `eda-app` est un compte unique pour les six services. Il authentifie mais
       ne distingue personne, donc aucune ACL ne peut encore dire « payment-service n'écrit pas dans
       `shop.inventory.events.v1` » — c'est l'objet de P12-T5.

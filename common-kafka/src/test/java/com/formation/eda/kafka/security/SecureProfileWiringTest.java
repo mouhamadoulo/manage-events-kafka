@@ -150,6 +150,40 @@ class SecureProfileWiringTest {
     }
 
     @Test
+    @DisplayName("le seul listener en clair n'ecoute que sur le loopback")
+    void thePlaintextListenerIsBoundToLoopback() throws IOException {
+        String properties = withoutComments(lire(GABARIT));
+
+        String carte = valeurDe(properties, "listener.security.protocol.map");
+        String listeners = valeurDe(properties, "listeners");
+        assertThat(listeners).as("les listeners doivent etre declares").isNotNull();
+
+        // « Non publie » ne veut pas dire « injoignable » : un listener en clair lie a 0.0.0.0
+        // reste atteignable depuis tout conteneur du reseau Docker, et P11-T2 a mesure que les
+        // conteneurs de ce poste atteignent tout. La regle de CLAUDE.md §1 vaut donc aussi pour
+        // un listener interne, ce qui ne va pas de soi — et c'est pourquoi rien ne le garde.
+        for (String entree : carte.split(",")) {
+            String[] paire = entree.trim().split(":");
+            if (!paire[1].equals("PLAINTEXT")) {
+                continue;
+            }
+            String prefixe = paire[0] + "://";
+            String adresse = Stream.of(listeners.split(","))
+                    .map(String::trim)
+                    .filter(l -> l.startsWith(prefixe))
+                    .map(l -> l.substring(prefixe.length()))
+                    .findFirst()
+                    .orElse(null);
+            assertThat(adresse)
+                    .as("le listener %s doit figurer dans listeners", paire[0])
+                    .isNotNull();
+            assertThat(adresse.split(":")[0])
+                    .as("%s est en clair : il ne doit ecouter que sur le loopback", paire[0])
+                    .isIn("localhost", "127.0.0.1");
+        }
+    }
+
+    @Test
     @DisplayName("aucun mot de passe n'est ecrit dans le gabarit du broker")
     void noPasswordIsWrittenInTheTemplate() throws IOException {
         String properties = lire(GABARIT);
