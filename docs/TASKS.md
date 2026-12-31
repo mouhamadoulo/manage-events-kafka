@@ -3775,6 +3775,32 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       de chaque service fige la liste EXACTE de ses migrations, donc la `V5` a fait echouer quatre
       modules d'un coup, franchement, ce qui est exactement ce qu'on lui demande.
       Commit [`364d9e6`](../../../commit/364d9e6).
+
+      **Suite, le 2026-12-31 — les deux dernieres lignes figees, d'une AUTRE cause.** Le controle
+      final a laisse `orders` a `2 en attente | 2 en quarantaine`, que la `V5` ne touche pas, et
+      c'est voulu : elle ne libere que ce que son propre motif a condamne. Ces deux-la etaient des
+      `OrderPlaced` du 30/12 condamnes par l'ANCIEN budget de tentatives sur
+      `TimeoutException : Topic shop.order.events.v1 not present in metadata` — la panne de broker
+      de P11-T7 elle-meme, donc l'echec le plus transitoire qui soit, et precisement ce que la
+      correction de P11-T7 a rendu non condamnable. Derriere chacun, l'`OrderCancelled` ecrit par le
+      balayage d'expiration cinq minutes plus tard attendait : la commande etait annulee en base et
+      **personne en aval n'en savait rien** — zero paiement, zero reservation, mesure a l'appui.
+      *Libere a la main*, par un `update` filtrant sur le texte de la cause et sur
+      `published_at is null`, la cause d'origine ayant d'abord ete verifiee disparue (l'indicateur
+      `kafkaBroker` d'order-service rend le `clusterId` du broker securise). Resultat : les quatre
+      lignes publiees en **98 ms**, chaque agregat dans l'ordre de ses sequences — le tourniquet
+      sert a PRENDRE le lot, le retri de `OutboxPublisher` a le PUBLIER, et les deux se voient ici
+      cote a cote. La saga a tout rattrape : autorisation puis remboursement en **93 ms**,
+      `PaymentAuthorized` et `PaymentRefunded` publies, reservation `CANCELLED`, **zero expedition**.
+      `orders` est a `0 | 0`.
+      *Au passage, une conclusion fausse evitee de justesse* : `select order_id, status, amount,
+      currency` rendait `AUTHORIZED`, donc « client debite, aucune compensation ». La ligne entiere
+      dit l'inverse — `refund_id` et `refunded_at` sont renseignes. Le remboursement ne vit pas dans
+      `status`, qui n'enregistre que la decision d'autorisation. Consigne dans CLAUDE.md §5.
+      *Lacune restante, non traitee* : la quarantaine est **a sens unique**. Aucun chemin de reprise
+      n'existe dans le code (`grep` sur `quarantined_at = null` : aucun site), alors que
+      `/admin/dlt/replay` existe pour la DLT. Une ligne condamnee ne se recupere donc que par un
+      `update` manuel sur la base — ce qui va pour un poste de developpement, pas pour le reste.
 - [ ] **P12-T6** Multi-broker (3 nœuds KRaft), `replication.factor=3`, `min.insync.replicas=2`.
       *Vérif* : tuer un broker, le cluster reste disponible.
 - [ ] **P12-T7** `docs/patterns/12-prod-readiness.md`.
