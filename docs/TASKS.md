@@ -3635,6 +3635,7 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       headers de la rafale, et le service Streams qui règle sa propre clé **sans** poser l'assignor.
       **7 sabotages → 7 échecs**, un test en échec chacun, rapports d'âge 0 s, témoin et contrôle
       final verts. [ADR-008](adr/ADR-008-rebalancing-et-budget-de-poll.md).
+      Commit [762dcc6].
 - [ ] **P12-T4** SASL/SCRAM + TLS dans un profil compose dédié.
 - [ ] **P12-T5** ACLs par service : chaque service n'écrit que sur ses topics.
 - [ ] **P12-T6** Multi-broker (3 nœuds KRaft), `replication.factor=3`, `min.insync.replicas=2`.
