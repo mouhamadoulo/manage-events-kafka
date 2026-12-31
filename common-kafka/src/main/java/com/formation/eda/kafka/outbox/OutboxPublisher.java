@@ -80,12 +80,36 @@ public class OutboxPublisher {
             }
 
             long next = expected.computeIfAbsent(aggregateId, this::nextExpectedSequence);
-            if (candidate.aggregateSequence() != next) {
-                // Trou dans la sequence : la ligne manquante n'a pas encore commite, ou elle a
+            if (candidate.aggregateSequence() > next) {
+                // Trou VERS L'AVANT : la ligne manquante n'a pas encore commite, ou elle a
                 // echoue. Publier celle-ci maintenant casserait l'ordre de l'agregat, et
-                // l'ordre des offsets Kafka ne se corrige pas apres coup.
+                // l'ordre des offsets Kafka ne se corrige pas apres coup. Situation normale,
+                // donc DEBUG : elle se resout d'elle-meme au commit de la ligne manquante.
                 log.debug("agregat {} en attente : sequence {} attendue, {} disponible",
                         aggregateId, next, candidate.aggregateSequence());
+                stalled.add(aggregateId);
+                continue;
+            }
+            if (candidate.aggregateSequence() < next) {
+                // Trou VERS L'ARRIERE, et il ne se resout JAMAIS. Les sequences ne reculent pas,
+                // et l'index unique (aggregate_id, aggregate_sequence) interdit de reecrire celle
+                // qui manque : cette ligne ne deviendra publiable par aucune ecriture future.
+                //
+                // WHY la quarantaine plutot qu'un log : l'agregat est deja bloque pour toujours,
+                // donc la quarantaine ne retire rien — elle rend le blocage VISIBLE, par ce que
+                // l'indicateur de sante et l'alerte EdaOutboxStuck regardent deja. Mesure du
+                // 2026-12-31 : en log.debug, 1 843 lignes sont restees figees une journee entiere
+                // sans un mot, et le seul symptome etait une saga qui n'avancait plus.
+                //
+                // Le cas naissait de ceci : la sequence venait de max(outbox.aggregate_sequence)
+                // et la marque de progres vit dans une AUTRE table, donc toute perte de lignes
+                // publiees faisait redemarrer le compteur SOUS la marque. Corrige dans
+                // JdbcOutboxRepository, mais une base deja abimee garde ses lignes.
+                log.error("agregat {} definitivement bloque : sequence {} attendue, {} disponible "
+                                + "— la sequence a redemarre sous la marque de progres, la ligne "
+                                + "{} est mise en quarantaine",
+                        aggregateId, next, candidate.aggregateSequence(), candidate.id());
+                quarantine.sequenceFellBehind(candidate, next);
                 stalled.add(aggregateId);
                 continue;
             }

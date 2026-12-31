@@ -16,10 +16,24 @@ import java.util.OptionalLong;
  */
 public class JdbcOutboxRepository implements OutboxRepository {
 
+    // WHY le greatest avec outbox_progress : les deux tables n'ont pas la meme DUREE DE VIE. Les
+    // lignes publiees de `outbox` sont effacees — par la purge de P5-T5, par un nettoyage de
+    // laboratoire, par le truncate d'un test — alors que la marque de progres, elle, reste. Tirer
+    // la sequence du seul max(outbox.aggregate_sequence) la fait donc REDEMARRER sous la marque,
+    // et le publisher attend alors une ligne qui ne sera jamais ecrite : l'index unique
+    // (aggregate_id, aggregate_sequence) interdit de reecrire celle qui manque.
+    //
+    // Mesure du 2026-12-31, sur la base de developpement d'inventory-service : progres a 6 pour
+    // SKU-9, plus petite ligne en attente a 1, 500 lignes en attente, aucune publiee. 1 843 lignes
+    // figees au total, attempts a 0 — jamais tentees, donc aucune erreur, aucun log au-dessus de
+    // DEBUG. Le seul symptome etait une saga qui n'avancait plus.
     private static final String NEXT_SEQUENCE = """
-            select coalesce(max(aggregate_sequence), 0) + 1
-            from outbox
-            where aggregate_id = ?
+            select greatest(
+                       coalesce((select max(aggregate_sequence) from outbox
+                                  where aggregate_id = ?), 0),
+                       coalesce((select last_published_sequence from outbox_progress
+                                  where aggregate_id = ?), 0)
+                   ) + 1
             """;
 
     // ?::jsonb et non ? : un setString sur une colonne jsonb echoue avec
@@ -43,9 +57,27 @@ public class JdbcOutboxRepository implements OutboxRepository {
     // Tri par (aggregate_id, aggregate_sequence) et NON par id : un bigserial est attribue a
     // l'INSERT, pas au COMMIT. L'index partiel outbox_pending_idx porte exactement ces deux
     // colonnes, donc ce tri est servi sans lecture supplementaire.
+    //
+    // Le tri final est (rang, aggregate_id) et non (aggregate_id, aggregate_sequence) : le rang
+    // etant le rang de la ligne DANS son agregat, le lot prend donc la premiere ligne de chaque
+    // agregat, puis la deuxieme de chaque, et ainsi de suite. WHY : avec un tri par agregat, le
+    // lot est BORNE (batch-size) et un agregat bloque qui porte plus de lignes que le lot le
+    // remplit entierement, a chaque tour, pour toujours — tous les autres agregats sont affames,
+    // y compris ceux dont la sequence est parfaitement contigue. Mesure du 2026-12-31 : 1 843
+    // lignes figees alors que trois agregats sur cinq etaient sains, le premier dans l'ordre
+    // alphabetique portant a lui seul 500 lignes bloquees.
+    //
+    // La contiguite n'y perd rien : OutboxPublisher retrie par (agregat, sequence) avant de
+    // publier, et un agregat dont le rang 1 n'est pas publiable est de toute facon arrete.
     private static final String PENDING_CANDIDATES = """
             select id, aggregate_id, aggregate_sequence, event_type, event_id,
-                   correlation_id, partition_key, topic, payload::text, attempts, traceparent
+                   correlation_id, partition_key, topic, payload, attempts, traceparent
+            from (
+            select id, aggregate_id, aggregate_sequence, event_type, event_id,
+                   correlation_id, partition_key, topic, payload::text as payload, attempts,
+                   traceparent,
+                   row_number() over (partition by aggregate_id
+                                      order by aggregate_sequence) as rang
             from outbox o
             where o.published_at is null
               and o.quarantined_at is null
@@ -59,7 +91,8 @@ public class JdbcOutboxRepository implements OutboxRepository {
                   where q.aggregate_id = o.aggregate_id
                     and q.quarantined_at is not null
               )
-            order by o.aggregate_id, o.aggregate_sequence
+            ) candidats
+            order by rang, aggregate_id
             limit ?
             """;
 
@@ -152,7 +185,11 @@ public class JdbcOutboxRepository implements OutboxRepository {
 
     @Override
     public long nextSequenceFor(String aggregateId) {
-        return jdbcClient.sql(NEXT_SEQUENCE).param(aggregateId).query(Long.class).single();
+        return jdbcClient.sql(NEXT_SEQUENCE)
+                .param(aggregateId)
+                .param(aggregateId)
+                .query(Long.class)
+                .single();
     }
 
     @Override

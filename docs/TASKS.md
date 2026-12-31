@@ -3743,6 +3743,34 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       *Limite assumée* : un seul mot de passe pour les six comptes — ce qui s'apprend ici est le
       cloisonnement par identité, pas la gestion de six secrets.
       [ADR-010](adr/ADR-010-acls-par-service.md). Commit [e88412b].
+
+      **Correctif trouve en verifiant cette tache — l'outbox d'`inventory-service` etait figee.**
+      La verification de bout en bout n'a pas pu observer l'ecriture reelle de `shipping-service` :
+      **1 855 lignes** attendaient dans l'outbox d'`inventory-service` depuis le 30/12, `attempts`
+      a **0**, donc jamais tentees — ni erreur, ni quarantaine, ni metrique, et le blocage
+      journalise en **DEBUG**. Diagnostic : un `jstack` montre le thread `outbox-1` endormi dans la
+      file de l'ordonnanceur avec 4,3 s de CPU sur 1 866 s, ce qui innocente d'un coup le tour
+      bloque, le `@Scheduled` mort et le verrou, et ramene a la donnee. Cause : `aggregate_sequence`
+      venait de `max(outbox.aggregate_sequence)` alors que la marque de progres vit dans
+      **`outbox_progress`** — deux tables, deux durees de vie, et c'est la plus courte qui decide.
+      Toute perte de lignes publiees (purge de P5-T5, nettoyage de laboratoire, `truncate` d'un
+      test) fait redemarrer le compteur SOUS la marque, et l'index unique interdit d'ecrire la
+      ligne attendue : l'agregat est bloque pour toujours. Mesure : progres a 6 pour SKU-9, plus
+      petite ligne en attente a 1. L'amplificateur etait purement SQL — le lot est trie par
+      `aggregate_id` et borne, donc un agregat bloque de 500 lignes remplissait seul les 100 places
+      et **affamait les trois agregats sains sur cinq**. Et aucun test ne pouvait l'attraper : le
+      `@BeforeEach` d'`OutboxPublisherIT` vide les deux tables **ensemble**, confondant par
+      construction les deux durees de vie.
+      *Remede en quatre pieces* : la sequence prend le `greatest` des deux sources ; le lot passe en
+      tourniquet (`row_number` par agregat, tri par `(rang, aggregate_id)`) ; une sequence retombee
+      sous la marque est desormais mise en **quarantaine avec un ERROR** — le blocage est deja
+      definitif, la quarantaine le rend seulement visible par ce que l'indicateur de sante et
+      l'alerte `EdaOutboxStuck` regardent deja — et la migration partagee `V5` repare les bases
+      abimees, en levant d'abord la quarantaine que ce meme garde-fou pose **69 ms** apres le
+      demarrage du contexte, sans quoi l'ordre des operations deciderait du resultat.
+      *Verif* : **4 tests** ecrits avant le correctif, dont un echouait ; **2 sabotages -> 2
+      attrapes**, chacun par son seul test, rapports FRAIS. Sur l'infra reelle, **1 855 lignes en
+      attente -> 0** apres redemarrage, 10 601 publiees, zero agregat sous sa marque, zero ERROR.
 - [ ] **P12-T6** Multi-broker (3 nœuds KRaft), `replication.factor=3`, `min.insync.replicas=2`.
       *Vérif* : tuer un broker, le cluster reste disponible.
 - [ ] **P12-T7** `docs/patterns/12-prod-readiness.md`.

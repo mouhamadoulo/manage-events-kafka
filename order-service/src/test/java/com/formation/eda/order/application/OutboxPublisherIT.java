@@ -194,6 +194,68 @@ class OutboxPublisherIT {
         assertThat(endOffset()).isEqualTo(after);
     }
 
+    @Test
+    @DisplayName("la sequence ne redemarre pas sous la marque de progres")
+    void theSequenceNeverRestartsBelowTheProgressMark() {
+        // Le defaut trouve le 2026-12-31. La sequence venait de max(outbox.aggregate_sequence),
+        // et la marque de progres vit dans une AUTRE table : les deux n'ont pas la meme duree de
+        // vie. Des que la table outbox perd ses lignes publiees — purge de P5-T5, nettoyage de
+        // laboratoire, truncate d'un test — le compteur redemarre SOUS la marque, et l'agregat
+        // est bloque pour toujours. Le harnais de ce test est d'ailleurs ce qui l'a cache : son
+        // clean() vide les deux tables ensemble, donc aucune execution ne pouvait les desaccorder.
+        write(orderPlaced("order-purge", 1));
+        publisher.publishPending();
+        assertThat(progressOf("order-purge")).isEqualTo(1L);
+
+        jdbc().sql("delete from outbox where aggregate_id = 'order-purge'").update();
+        write(orderPlaced("order-purge", 1));
+
+        assertThat(sequencesPendingOf("order-purge"))
+                .as("la ligne neuve doit porter 2 : la 1 a deja ete publiee, et une sequence ne "
+                        + "se rejoue pas. A 1, l'agregat attend une 2 qui n'arrivera jamais")
+                .containsExactly(2L);
+
+        publisher.publishPending();
+        assertThat(sequencesPendingOf("order-purge"))
+                .as("et elle doit partir : c'est tout l'objet de la correction")
+                .isEmpty();
+    }
+
+    @Test
+    @DisplayName("un agregat bloque n'affame pas les autres")
+    void oneStalledAggregateDoesNotStarveTheOthers() {
+        // Le lot est trie par aggregate_id et BORNE (batch-size, 100 par defaut). Un agregat
+        // bloque qui porte plus de lignes que le lot le remplit donc entierement, a chaque tour,
+        // pour toujours : tous les autres agregats sont affames, y compris ceux dont la sequence
+        // est parfaitement contigue. C'est ce qui a fige 1 843 lignes alors que trois agregats sur
+        // cinq etaient sains.
+        for (long sequence = 2; sequence <= 102; sequence++) {
+            writeRaw("aaa-bloque", sequence);   // la 1 manque : l'agregat attend
+        }
+        writeRaw("zzz-pret", 1);
+
+        publisher.publishPending();
+
+        assertThat(sequencesPendingOf("zzz-pret"))
+                .as("l'agregat sain doit avoir ete publie, meme derriere 101 lignes bloquees")
+                .isEmpty();
+        assertThat(sequencesPendingOf("aaa-bloque"))
+                .as("et l'agregat bloque doit le rester : son ordre passe avant le debit")
+                .hasSize(101);
+    }
+
+    private Long progressOf(String aggregateId) {
+        return jdbc().sql("select last_published_sequence from outbox_progress "
+                        + "where aggregate_id = ?")
+                .param(aggregateId).query(Long.class).optional().orElse(null);
+    }
+
+    private List<Long> sequencesPendingOf(String aggregateId) {
+        return jdbc().sql("select aggregate_sequence from outbox where aggregate_id = ? "
+                        + "and published_at is null order by aggregate_sequence")
+                .param(aggregateId).query(Long.class).list();
+    }
+
     private void write(OrderPlaced event) {
         transactions.executeWithoutResult(status -> outbox.write(Topics.ORDER_EVENTS, event));
     }
