@@ -3692,6 +3692,7 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       *Limite assumée* : `eda-app` est un compte unique pour les six services. Il authentifie mais
       ne distingue personne, donc aucune ACL ne peut encore dire « payment-service n'écrit pas dans
       `shop.inventory.events.v1` » — c'est l'objet de P12-T5.
+      Commit [0ec568c].
 - [ ] **P12-T5** ACLs par service : chaque service n'écrit que sur ses topics.
 - [ ] **P12-T6** Multi-broker (3 nœuds KRaft), `replication.factor=3`, `min.insync.replicas=2`.
       *Vérif* : tuer un broker, le cluster reste disponible.
