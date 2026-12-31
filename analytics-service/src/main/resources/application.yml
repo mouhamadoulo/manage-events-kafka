@@ -157,6 +157,27 @@ spring:
               # on l'ecrit : la valeur par defaut de Kafka nu est latest, et la difference entre
               # les deux est exactement ce qu'on oublie en relisant.
               auto.offset.reset: earliest
+              # Configuration des topics INTERNES (changelogs, repartition). Le prefixe
+              # `topic.` est StreamsConfig.TOPIC_PREFIX (verifie au bytecode) : la suite de
+              # la cle part telle quelle dans le topic que Streams cree.
+              #
+              # WHY: les deux topics metier compactes de ce depot recoivent segment.ms=60000
+              # et min.cleanable.dirty.ratio=0.1 des scripts d'amorcage ; les changelogs, non
+              # — ils heritaient donc des defauts du broker, segment.ms a 7 jours et ratio a
+              # 0,5. Or un segment ACTIF n'est jamais compacte : mesure en P12-T2, le
+              # changelog de la KTable d'etat n'avait qu'un seul segment, l'actif, donc etait
+              # incompactable par construction — absent jusque du cleaner-offset-checkpoint.
+              # La moitie « KTable » de la compaction n'existait pas.
+              #
+              # ATTENTION : ces cles ne valent qu'a la CREATION du topic interne. Un
+              # changelog deja cree garde ses reglages et ne les relit jamais — a alterer une
+              # fois a la main (kafka-configs.sh --alter), cf. ADR-007.
+              #
+              # 10 minutes, et non les 60 secondes des topics metier : un segment par minute
+              # borne mal le nombre de fichiers d'un changelog de fenetre, dont la retention
+              # calculee atteint 31 jours (P9-T7).
+              topic.segment.ms: 600000
+              topic.min.cleanable.dirty.ratio: 0.1
 
 eda:
   analytics:

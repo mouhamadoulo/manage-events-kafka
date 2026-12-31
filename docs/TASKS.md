@@ -33,9 +33,9 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 9 | Kafka Streams | 10 | 10 | **terminée** |
 | 10 | Stratégie de test | 7 | 7 | **terminée** |
 | 11 | Observabilité & exploitation | 8 | 8 | **terminée** |
-| 12 | Prod-readiness & sécurité | 9 | 1 | **en cours** |
+| 12 | Prod-readiness & sécurité | 9 | 2 | **en cours** |
 | 13 | Synthèse & restitution | 5 | 0 | à faire |
-| | **Total** | **108** | **95** | |
+| | **Total** | **108** | **96** | |
 
 ---
 
@@ -3488,7 +3488,93 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       *Vérif* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules,
       **4 min 31**, **635 tests unitaires** et **179 d'intégration**, 0 échec, rapports tous frais.
       Commit [b58a20e].
-- [ ] **P12-T2** Compaction : log compacté pour l'event store et les KTable, rétention pour le reste.
+- [x] **P12-T2** Compaction : log compacté pour l'event store et les KTable, rétention pour le reste. *(2026-12-31)*
+      [ADR-007](adr/ADR-007-compaction-et-retention.md).
+
+      **L'énoncé contient une erreur de conception, et la mesure la chiffre : un event store ne
+      se compacte pas.** La compaction ne garde que la **dernière** valeur par clé ; un journal
+      existe pour garder les autres. Les 228 événements réellement en base, rejoués dans un topic
+      compacté de mêmes réglages que `shop.order.store.v1`, avec les deux formes de clé :
+
+      ```
+      cle = aggregate_id            228 -> 114 records   14 817 o -> 7 680 o
+                                    les 114 survivants sont TOUS des OrderCancelled
+      cle = aggregate_id:sequence   228 -> 228 records   14 817 o -> 14 817 o
+                                    114 OrderPlaced + 114 OrderCancelled
+      ```
+
+      Zéro `OrderPlaced` survit au premier cas. L'événement perdu est celui qui porte les lignes,
+      le client et le montant : plus **aucun** agrégat n'est reconstructible. La perte n'est pas de
+      « la moitié au hasard » — c'est exactement ce dont l'état courant se déduit. La compaction
+      garde la réponse et jette la question. Dans le second cas le nettoyeur est passé aussi
+      (`cleaner-offset-checkpoint` à 228 pour les deux) et n'a pas retiré un octet : une clé
+      composite rend la compaction sans objet, ce qui revient à ne pas compacter.
+
+      **Ce qui a permis à l'erreur de tenir quatre phases est que le topic est vide.** Le tableau
+      de `CLAUDE.md` §2, les deux scripts d'amorçage et leur commentaire annonçaient tous trois
+      « event store » en face d'un `compact` — deux affirmations incompatibles côte à côte depuis
+      la phase 0 — et `shop.order.store.v1` n'a **ni producteur ni consumer** : `Topics.ORDER_STORE`
+      n'est référencé nulle part, les trois partitions sont à l'offset 0, et la fiche 08 ne le
+      mentionne pas une fois. Le journal vit en base (`order_events`, clé primaire
+      `(aggregate_id, sequence)`, 228 événements pour 114 agrégats). C'est la forme la plus durable
+      d'une erreur de conception : celle qu'aucune exécution ne contredit.
+
+      **La moitié « KTable » de la compaction n'existait pas non plus.** Les deux topics métier
+      compactés reçoivent `segment.ms=60000` et `min.cleanable.dirty.ratio=0.1` de leur script de
+      création ; les changelogs, non — Streams les crée lui-même, par l'AdminClient, et ils
+      héritaient des défauts du broker (segment à 7 jours, ratio 0,5). Résultat mesuré : les deux
+      changelogs de KTable n'avaient qu'**un seul segment**, l'actif, sur quatre partitions sur six,
+      donc étaient incompactables par construction, et
+      `analytics-service-stock-state-stock-state-by-sku-changelog` n'apparaissait **même pas** dans
+      `cleaner-offset-checkpoint` : le nettoyeur ne l'avait jamais regardé. Rien ne le réclamait —
+      un changelog qui ne se compacte pas se lit très bien, il grossit seulement, et le rejeu qui le
+      relit s'allonge.
+
+      *Et la configuration seule ne corrige rien* : après avoir posé `topic.segment.ms` et
+      `topic.min.cleanable.dirty.ratio` puis **redémarré le service en entier**, les sept topics
+      internes n'avaient toujours rien reçu. Ces clés ne valent qu'à la **création**. D'où
+      `infra/topics/align-internal-topics.{sh,ps1}`, qui aligne l'existant et ne contient **aucun
+      nom de topic** — les noms dérivent des `application.id`, donc les écrire en dur ferait une
+      déclaration parallèle de plus. Les deux scripts rendent `Changelogs alignes : 4 (ignores : 0)`.
+
+      **Un segment actif n'est jamais compacté, et `segment.ms` ne s'y substitue pas.** Relevé sur
+      `shop.inventory.state.v1-0`, pourtant réglée depuis P9-T10 :
+
+      ```
+      API (--time -2 / --time -1)  debut 0, fin 55            -> on lit « 55 records »
+      disque                       2 segments
+        ...0000.log  1 807 o  FERME  ->  3 records (offsets 1, 6, 31)
+        ...0032.log 14 861 o  ACTIF  -> 23 records, UNE SEULE cle (SKU-2)
+      ```
+
+      Le segment fermé est parfaitement compacté : 32 records entrés, 3 sortis, un par clé. L'actif
+      garde ses 23 versions, et les gardera pour toujours — un segment ne roule qu'à l'arrivée d'un
+      record après expiration, et plus rien n'est écrit sur ce topic. Sur un laboratoire,
+      « l'écriture s'arrête » est la règle. On ne peut pas contourner par la taille :
+      `segment.bytes` a un **plancher de 1 048 576 octets** en Kafka 4.4. Et le relevé ment dans
+      l'autre sens — **`--time -2` ne recule pas** sur un topic compacté, la compaction réécrivant
+      les segments sans toucher au `log-start-offset` : 55 annoncés, 26 réels. Un topic compacté se
+      mesure au `kafka-dump-log.sh`, jamais aux offsets. La rétention `delete`, elle, tient sa
+      promesse et est le seul des trois mécanismes dont la mesure n'a rien révélé :
+      `shop.order.events.v1` commence à l'offset 6 665.
+
+      **Garde-fou** : `TopicCleanupPolicyCoherenceTest`, 6 tests, plus un test de câblage dans
+      `StreamWiringTest`. La politique est déclarée aux mêmes trois endroits que les partitions, et
+      elle y a été fausse plus longtemps. Le test refuse aussi qu'« event store », « journal » ou
+      « historique » revienne dans la cellule d'un topic compacté : vérifier le mot-clé `compact`
+      ne suffit pas, c'est l'**étiquette** qui mentait. La lecture des trois fichiers a été extraite
+      dans `BootstrapScripts`, partagée avec le test de P12-T1 — leur faire recopier chacun ses
+      motifs aurait reconstruit le défaut qu'ils surveillent.
+
+      *Vérif par sabotage* : 7 sabotages, **7 échecs**, rapports tous d'âge 0 s, témoin et contrôle
+      final verts. Politique divergente entre les deux scripts, tableau annonçant l'autre politique,
+      `segment.ms` retiré de la branche compact, rétention par durée sur un topic compacté (qui
+      casse **2** tests), valeurs divergentes entre les deux scripts d'alignement, « event store »
+      remis dans la cellule, et `topic.segment.ms` ramené au défaut du broker. Script rejouable :
+      `scratchpad/p12t2/sabotage.py`.
+
+      *Vérif* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules,
+      **5 min 17**, **642 tests unitaires** et **179 d'intégration**, 0 échec, rapports tous frais.
 - [ ] **P12-T3** Rebalancing : stratégie cooperative-sticky, `max.poll.interval.ms` vs durée de traitement.
       *Vérif* : expérience de rebalancing sous charge.
 - [ ] **P12-T4** SASL/SCRAM + TLS dans un profil compose dédié.

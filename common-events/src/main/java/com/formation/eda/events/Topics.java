@@ -15,6 +15,28 @@ package com.formation.eda.events;
 public final class Topics {
 
     public static final String ORDER_EVENTS = "shop.order.events.v1";
+
+    /**
+     * Les <b>snapshots</b> d'agregat Order, <b>compactes</b> — et non le journal
+     * d'evenements, que le tableau de CLAUDE.md §2 a longtemps appele « event store ».
+     *
+     * <p>WHY ce n'est pas un journal. La compaction ne garde que la <b>derniere</b> valeur
+     * par cle. Mesure en P12-T2 sur les 228 evenements de la base de developpement, clees
+     * par {@code orderId} : il en reste 114 apres compaction, et les 114 survivants sont
+     * tous des {@code OrderCancelled}. Chaque {@code OrderPlaced} — l'evenement qui porte
+     * les lignes, le client et le montant — a disparu, donc plus aucun agregat n'est
+     * reconstructible. La perte n'est pas de la moitie « au hasard » : c'est exactement
+     * tout ce dont l'etat courant se deduit.
+     *
+     * <p>Le journal vit donc en base ({@code order_events}, cle primaire
+     * {@code (aggregate_id, sequence)}), ou l'arbitre est le <b>couple</b> et non l'agregat.
+     * Un journal sur Kafka demanderait la meme chose : une cle composite, et alors la
+     * compaction ne retirerait plus rien, ce qui revient a ne pas compacter.
+     *
+     * <p>Ce topic est <b>vide</b> : aucun producteur, aucun consumer. Il attend une
+     * publication de snapshots, dont la cle serait le seul {@code orderId} — et pour
+     * laquelle la compaction est alors la politique juste.
+     */
     public static final String ORDER_STORE = "shop.order.store.v1";
     public static final String PAYMENT_EVENTS = "shop.payment.events.v1";
     public static final String INVENTORY_EVENTS = "shop.inventory.events.v1";

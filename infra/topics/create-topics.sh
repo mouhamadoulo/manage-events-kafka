@@ -62,8 +62,14 @@ create_topic "shop.fraud.events.v1"     3 delete "${THIRTY_DAYS}"
 echo "Etat du stock, compacte (phase 9, P9-T10) :"
 create_topic "shop.inventory.state.v1"  3 compact
 
-echo "Event store (phase 8) :"
-# Compacte : la derniere valeur par cle est conservee indefiniment.
+echo "Snapshots d'agregat, compacte (phase 8) :"
+# Compacte : la derniere valeur par cle est conservee indefiniment. C'est la bonne politique
+# pour un SNAPSHOT (un etat par agregat) et la MAUVAISE pour un journal d'evenements. Mesure en
+# P12-T2, sur les 228 evenements reellement en base : clees par orderId et compactees, il en
+# reste 114, et les 114 survivants sont TOUS des OrderCancelled. Chaque OrderPlaced a disparu,
+# donc plus aucun agregat n'est reconstructible — la compaction garde la reponse et jette la
+# question. Le journal vit en base (order_events, cle primaire (aggregate_id, sequence)) ; ce
+# topic attend des snapshots d'agregat, et reste vide jusqu'a ce qu'on en publie.
 create_topic "shop.order.store.v1"      3 compact
 
 # Laboratoire des transactions (phase 7). 1 partition : l'experience P7-T4 observe le dernier

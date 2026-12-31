@@ -300,4 +300,47 @@ class StreamWiringTest extends com.formation.eda.analytics.OfflineStreamsTest {
 
         assertThat(threshold).isNotNull().isGreaterThanOrEqualTo(2);
     }
+
+    /**
+     * P12-T2 : les topics INTERNES de Kafka Streams sont compactes, et personne ne les reglait.
+     *
+     * <p>Les deux topics metier compactes du depot recoivent {@code segment.ms} et
+     * {@code min.cleanable.dirty.ratio} de leur script d'amorcage. Les changelogs, non : Streams
+     * les cree lui-meme, par l'AdminClient, et ils heritaient donc des defauts du broker —
+     * {@code segment.ms} a 7 jours, ratio a 0,5. Or <b>un segment actif n'est jamais
+     * compacte</b> : mesure en P12-T2, le changelog de la KTable d'etat n'avait qu'un seul
+     * segment, l'actif, donc etait incompactable par construction, et n'apparaissait meme pas
+     * dans {@code cleaner-offset-checkpoint}. La moitie « KTable » de la compaction n'existait
+     * pas, et aucun symptome ne la reclamait : un changelog qui ne se compacte pas se lit tres
+     * bien, il grossit seulement, et le rejeu qui le relit devient de plus en plus long.
+     *
+     * <p>Le prefixe {@code topic.} est {@code StreamsConfig.TOPIC_PREFIX}, verifie au bytecode.
+     * Rien ne le valide a l'execution : une faute de frappe dans la cle serait simplement
+     * ignoree, comme l'ont ete les deux reglages permutes du profil {@code cloud-stream} de
+     * {@code notification-service} pendant trois phases.
+     */
+    @Test
+    @DisplayName("les topics internes de Streams sont reglables, donc compactables")
+    void theStreamsInternalTopicsAreConfiguredForCompaction() {
+        String prefix = "spring.cloud.stream.kafka.streams.binder.configuration.topic.";
+
+        Long segmentMs = context.getEnvironment()
+                .getProperty(prefix + "segment.ms", Long.class);
+        Double dirtyRatio = context.getEnvironment()
+                .getProperty(prefix + "min.cleanable.dirty.ratio", Double.class);
+
+        assertThat(segmentMs).as("sans segment.ms, un changelog de labo garde un seul segment, "
+                        + "l'actif, que le nettoyeur ne touche jamais")
+                .isNotNull()
+                // Borne haute : le defaut du broker est 7 jours (604 800 000 ms), et le laisser
+                // revient a ne rien poser. Borne basse : un segment par minute borne mal le
+                // nombre de fichiers d'un changelog de fenetre, dont la retention calculee
+                // atteint 31 jours (P9-T7).
+                .isBetween(60_000L, 3_600_000L);
+
+        assertThat(dirtyRatio).as("le defaut de 0,5 attend que la moitie du log soit sale, ce "
+                        + "qui n'arrive pas sur quelques dizaines de records")
+                .isNotNull()
+                .isLessThanOrEqualTo(0.2d);
+    }
 }
