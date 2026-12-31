@@ -3742,7 +3742,7 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       documentation, quatrième occurrence de ce défaut après P11-T3, P11-T4 et P11-T6.
       *Limite assumée* : un seul mot de passe pour les six comptes — ce qui s'apprend ici est le
       cloisonnement par identité, pas la gestion de six secrets.
-      [ADR-010](adr/ADR-010-acls-par-service.md).
+      [ADR-010](adr/ADR-010-acls-par-service.md). Commit [e88412b].
 - [ ] **P12-T6** Multi-broker (3 nœuds KRaft), `replication.factor=3`, `min.insync.replicas=2`.
       *Vérif* : tuer un broker, le cluster reste disponible.
 - [ ] **P12-T7** `docs/patterns/12-prod-readiness.md`.
