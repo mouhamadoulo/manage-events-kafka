@@ -1,0 +1,26 @@
+-- Contexte de trace porte par l'outbox (P11-T4).
+--
+-- Pourquoi une colonne, alors que les autres headers de contrat viennent du payload. L'enveloppe
+-- d'un evenement porte eventId, eventType, correlationId, causationId : le publisher y puise les
+-- headers sans rien lire d'autre. Le contexte de trace, lui, n'est PAS dans l'enveloppe, et il
+-- n'a rien a y faire — ce n'est pas une donnee metier, c'est un detail d'exploitation, et l'y
+-- mettre obligerait a faire evoluer les douze schemas JSON et leurs sujets au Schema Registry
+-- pour une information qui ne concerne pas le contrat.
+--
+-- Pourquoi il faut le stocker tout de meme. L'ecriture de la ligne se fait DANS la transaction
+-- metier, donc sous le span du cas d'usage ; la publication se fait plus tard, dans un thread de
+-- @Scheduled, ou plus aucun span n'est actif. Sans cette colonne, le span de publication n'a
+-- aucun parent : chaque service demarre sa propre trace et la saga n'en a pas une seule mais
+-- cinq, chacune complete en apparence. C'est la rancon du pattern — l'outbox decouple en temps
+-- ce que la trace cherche a raccorder.
+--
+-- Nullable, et c'est definitif : une ligne ecrite avant cette migration n'a pas de contexte, et
+-- une ligne ecrite par un service dont l'echantillonnage a ecarte la trace n'en a pas non plus.
+-- Un `not null` obligerait a inventer une valeur, donc a fabriquer une trace qui n'existe pas.
+--
+-- Format : W3C trace context, soit « 00-<32 hex>-<16 hex>-<flags> », 55 caracteres. Pas de
+-- contrainte de longueur : la version 00 est la seule publiee aujourd'hui, mais le format est
+-- explicitement concu pour grandir, et une contrainte rendrait la ligne INSERABLE impossible le
+-- jour ou une version 01 apparait — pour une colonne de diagnostic.
+alter table outbox
+    add column traceparent text;

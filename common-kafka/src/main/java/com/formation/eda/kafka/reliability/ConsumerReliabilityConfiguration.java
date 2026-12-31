@@ -1,5 +1,8 @@
 package com.formation.eda.kafka.reliability;
 
+import org.springframework.kafka.listener.RecordInterceptor;
+import org.springframework.kafka.listener.CompositeRecordInterceptor;
+import com.formation.eda.kafka.observability.CorrelationIdRecordInterceptor;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -13,6 +16,7 @@ import org.apache.kafka.common.serialization.StringSerializer;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.kafka.core.ConsumerFactory;
 import com.formation.eda.kafka.observability.ProducerFactoryMetrics;
+import com.formation.eda.kafka.observability.TemplateObservability;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.kafka.core.DefaultKafkaProducerFactory;
 import org.springframework.kafka.core.KafkaOperations;
@@ -66,6 +70,10 @@ import java.util.function.BiFunction;
  * service de le declarer.
  */
 @Configuration(proxyBeanMethods = false)
+// Cf. le commentaire jumeau dans OutboxConfiguration : notification-service n'importe QUE
+// cette configuration, et son rejeu depuis la DLT a besoin de TracePropagation.
+@org.springframework.context.annotation.Import(
+        com.formation.eda.kafka.observability.ObservabilityConfiguration.class)
 @EnableConfigurationProperties(ConsumerReliabilityProperties.class)
 public class ConsumerReliabilityConfiguration {
 
@@ -225,8 +233,13 @@ public class ConsumerReliabilityConfiguration {
      * ByteArraySerializer} — bug trouve par {@code RetryChainTest}, invisible en test unitaire.
      */
     @Bean
-    KafkaTemplate<String, Object> eventDltTemplate(ProducerFactory<?, ?> producerFactory) {
+    KafkaTemplate<String, Object> eventDltTemplate(ProducerFactory<?, ?> producerFactory,
+            ObjectProvider<io.micrometer.observation.ObservationRegistry> observationRegistries) {
         KafkaTemplate<String, Object> template = new KafkaTemplate<>(typedProducer(producerFactory));
+        // Un abandon en DLT est precisement ce qu'on veut retrouver dans une trace : le span de
+        // publication porte alors le meme traceId que l'evenement d'origine, donc le chemin
+        // complet — commande, autorisation, echec, etages de retry, abandon — se lit d'un bloc.
+        TemplateObservability.enable(template, observationRegistries);
         // WHY allowNonTransactional, ajoute en P7-T1. Ce template est le SEUL a recevoir la
         // fabrique de Boot elle-meme ; les deux autres (byteArrayDltTemplate ici,
         // outboxKafkaTemplate dans OutboxConfiguration) en recopient les proprietes par
@@ -267,6 +280,7 @@ public class ConsumerReliabilityConfiguration {
     @Bean
     KafkaTemplate<String, byte[]> byteArrayDltTemplate(ProducerFactory<?, ?> producerFactory,
             ObjectProvider<io.micrometer.core.instrument.MeterRegistry> meterRegistries,
+            ObjectProvider<io.micrometer.observation.ObservationRegistry> observationRegistries,
             @Value("${spring.application.name:eda}") String applicationName) {
         Map<String, Object> configs = new HashMap<>(producerFactory.getConfigurationProperties());
         configs.put(org.apache.kafka.clients.producer.ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG,
@@ -307,6 +321,10 @@ public class ConsumerReliabilityConfiguration {
         if (prefix != null) {
             template.setAllowNonTransactional(true);
         }
+        // Ce template ne publie que sur echec de DESERIALISATION, donc ses spans sont rares — et
+        // c'est justement le cas ou l'on cherche : un payload illisible n'a plus de correlationId
+        // exploitable, le traceparent du record etant alors la seule piste qui reste.
+        TemplateObservability.enable(template, observationRegistries);
         return template;
     }
 
@@ -496,6 +514,8 @@ public class ConsumerReliabilityConfiguration {
 
     @Bean
     ConcurrentKafkaListenerContainerFactory<String, Object> retryContainerFactory(
+            ObjectProvider<io.micrometer.observation.ObservationRegistry> observationRegistries,
+            CorrelationIdRecordInterceptor correlationIdRecordInterceptor,
             ConsumerFactory<?, ?> consumerFactory,
             @Qualifier("retryErrorHandler") DefaultErrorHandler retryErrorHandler,
             IdempotentRecordInterceptor idempotentRecordInterceptor,
@@ -505,7 +525,9 @@ public class ConsumerReliabilityConfiguration {
                 new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(typed(consumerFactory));
         factory.setCommonErrorHandler(retryErrorHandler);
-        factory.setRecordInterceptor(idempotentRecordInterceptor);
+        factory.setRecordInterceptor(
+                chain(correlationIdRecordInterceptor, idempotentRecordInterceptor));
+        observeContainer(factory, observationRegistries);
         // Les etages de retry republient vers l'etage suivant ou la DLT : ils produisent, donc ils
         // ont la meme raison que le topic principal d'etre transactionnels.
         applyProducerTransaction(factory, kafkaTransactionManager);
@@ -578,6 +600,8 @@ public class ConsumerReliabilityConfiguration {
      */
     @Bean
     ConcurrentKafkaListenerContainerFactory<String, Object> mainContainerFactory(
+            ObjectProvider<io.micrometer.observation.ObservationRegistry> observationRegistries,
+            CorrelationIdRecordInterceptor correlationIdRecordInterceptor,
             ConsumerFactory<?, ?> consumerFactory,
             DefaultErrorHandler mainErrorHandler,
             IdempotentRecordInterceptor idempotentRecordInterceptor,
@@ -587,7 +611,9 @@ public class ConsumerReliabilityConfiguration {
                 new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(typed(consumerFactory));
         factory.setCommonErrorHandler(mainErrorHandler);
-        factory.setRecordInterceptor(idempotentRecordInterceptor);
+        factory.setRecordInterceptor(
+                chain(correlationIdRecordInterceptor, idempotentRecordInterceptor));
+        observeContainer(factory, observationRegistries);
         // P7-T2 : le listener tourne dans une transaction de producteur, donc son offset est
         // commite PAR cette transaction (cf. applyProducerTransaction).
         applyProducerTransaction(factory, kafkaTransactionManager);
@@ -600,6 +626,50 @@ public class ConsumerReliabilityConfiguration {
      * code. La conversion est donc sans risque reel ici, et la faire une seule fois dans une
      * methode nommee vaut mieux que de la repandre.
      */
+    /**
+     * Compose les intercepteurs de record, <b>dans cet ordre</b> (P11-T5).
+     *
+     * <p>{@code setRecordInterceptor} n'en accepte qu'un ; {@code CompositeRecordInterceptor} les
+     * enchaine. L'ORDRE n'est pas cosmetique, et il se deduit du bytecode du composite :
+     * {@code intercept} <b>s'arrete au premier qui rend {@code null}</b>. La deduplication rend
+     * {@code null} sur un doublon, donc la placer en premier priverait la ligne « doublon saute »
+     * du {@code correlationId} — exactement la ligne qu'on cherche quand on se demande pourquoi
+     * un evenement n'a rien produit.
+     *
+     * <p>Dans l'autre sens il n'y a pas de symetrie a payer : {@code afterRecord} est appele sur
+     * <b>tous</b> les delegues, y compris quand le record a ete saute, donc le MDC est nettoye
+     * meme sur le chemin du doublon. Verifie au bytecode du conteneur : la branche « record
+     * saute » acquitte, puis appelle {@code success()} et {@code afterRecord()}.
+     */
+    @SafeVarargs
+    private static RecordInterceptor<String, Object> chain(
+            RecordInterceptor<String, Object>... interceptors) {
+        return new CompositeRecordInterceptor<>(interceptors);
+    }
+
+    /**
+     * Rend le conteneur observable (P11-T4).
+     *
+     * <p><b>C'est la moitie qui manque le plus facilement.</b> La propriete
+     * {@code spring.kafka.listener.observation-enabled} est lue par Boot et appliquee a SA
+     * fabrique de conteneurs ; les deux fabriques ci-dessus sont construites a la main, et tous
+     * les {@code @KafkaListener} de ce depot passent par elles. Sans cet appel, la propriete est
+     * posee dans les six {@code application.yml}, le contexte demarre, les tests passent — et
+     * chaque service <b>demarre sa propre trace</b> a la consommation, parce que le
+     * {@code traceparent} du record n'est jamais extrait.
+     *
+     * <p>Le symptome est le plus trompeur du tracing : il n'y a pas d'erreur, il y a des traces,
+     * elles sont completes <i>pour un service</i>. Mesure avant correction : cinq services, zero
+     * trace a plus d'un service. Ce qui le trahit dans le journal est une colonne de MDC vide sur
+     * les threads {@code ...Container#N-0-C-1}, alors que le thread {@code outbox-N} du meme
+     * service en porte une.
+     */
+    private static void observeContainer(ConcurrentKafkaListenerContainerFactory<String, Object> factory,
+            ObjectProvider<io.micrometer.observation.ObservationRegistry> observationRegistries) {
+        com.formation.eda.kafka.observability.TemplateObservability.enable(
+                factory.getContainerProperties(), observationRegistries);
+    }
+
     @SuppressWarnings("unchecked")
     static ConsumerFactory<String, Object> typed(ConsumerFactory<?, ?> consumerFactory) {
         return (ConsumerFactory<String, Object>) consumerFactory;

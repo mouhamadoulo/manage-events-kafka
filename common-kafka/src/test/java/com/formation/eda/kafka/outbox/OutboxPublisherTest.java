@@ -33,7 +33,10 @@ class OutboxPublisherTest {
         // OutboxQuarantineTest, et ce qu'on veut verifier ici est que la boucle l'APPELLE.
         // Ce qu'aucun des deux tests ne peut prouver, c'est le REQUIRES_NEW — il demande
         // une vraie transaction, donc OutboxMaintenanceIT.
-        publisher = new OutboxPublisher(repository, rows, new OutboxQuarantine(repository, 10), 100);
+        publisher = new OutboxPublisher(repository, rows, new OutboxQuarantine(repository, new OutboxProperties(
+                java.time.Duration.ofMillis(500), 100, 10, java.time.Duration.ofDays(7),
+                java.time.Duration.ofSeconds(1), java.time.Duration.ofMinutes(1),
+                java.time.Duration.ZERO)), 100);
     }
 
     @Test
@@ -177,7 +180,7 @@ class OutboxPublisherTest {
 
     private static OutboxRecord row(long id, String aggregateId, long sequence) {
         return new OutboxRecord(id, aggregateId, sequence, "OrderPlaced", UUID.randomUUID(),
-                "corr-1", aggregateId, "shop.order.events.v1", "{\"a\":1}", 0);
+                "corr-1", aggregateId, "shop.order.events.v1", "{\"a\":1}", 0, null);
     }
 
     private static final class FakeRepository implements OutboxRepository {
@@ -217,7 +220,7 @@ class OutboxPublisherTest {
         }
 
         @Override
-        public void recordFailure(long id, String cause) {
+        public void recordFailure(long id, String cause, java.time.Instant nextAttemptAt) {
             failures.add(id);
         }
 

@@ -5,6 +5,9 @@ import org.slf4j.LoggerFactory;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Duration;
+import java.time.Instant;
+
 /**
  * Ce qui arrive à une ligne qui échoue, et à celle qui n'y arrivera jamais.
  *
@@ -37,11 +40,11 @@ public class OutboxQuarantine {
     private static final Logger log = LoggerFactory.getLogger(OutboxQuarantine.class);
 
     private final OutboxRepository repository;
-    private final int maxAttempts;
+    private final OutboxProperties properties;
 
-    public OutboxQuarantine(OutboxRepository repository, int maxAttempts) {
+    public OutboxQuarantine(OutboxRepository repository, OutboxProperties properties) {
         this.repository = repository;
-        this.maxAttempts = maxAttempts;
+        this.properties = properties;
     }
 
     /**
@@ -78,19 +81,43 @@ public class OutboxQuarantine {
         }
 
         int attempts = row.attempts() + 1;
-        if (attempts >= maxAttempts) {
+
+        // WHY la nature de l'echec AVANT le budget de tentatives : face a une panne
+        // d'infrastructure, le budget ne mesure pas une malformation, il mesure une duree de
+        // panne. Mesure P11-T7 : dix tours a 2,5 s, donc 22,7 s de broker coupe suffisaient a
+        // mettre en quarantaine un OrderPlaced accepte en 202 — et a bloquer derriere lui
+        // l'OrderCancelled que le balayage d'expiration ecrivait ensuite.
+        if (OutboxRetryPolicy.isTransient(cause)) {
+            Duration report = OutboxRetryPolicy.backoff(attempts, properties.retryBackoff(),
+                    properties.retryBackoffMax(), properties.retryJitter().toMillis());
+            // WARN et non ERROR : le systeme reessaiera, et c'est la distinction que ce depot
+            // tient partout ailleurs (cf. les etages de retry). Le compteur est journalise sans
+            // le seuil, justement parce qu'il n'y en a plus pour ce chemin.
+            log.warn("echec TRANSITOIRE de la ligne {} (tentative {}), nouvelle tentative dans"
+                            + " {} ms : {}", row.id(), attempts, report.toMillis(), message);
+            repository.recordFailure(row.id(), message, Instant.now().plus(report));
+            return;
+        }
+
+        if (attempts >= maxAttempts()) {
             log.error("ligne {} en quarantaine apres {} tentatives, agregat {} arrete : {}",
                     row.id(), attempts, row.aggregateId(), message);
             repository.quarantine(row.id(), message);
             return;
         }
 
+        // Pas de report ici : un echec definitif doit atteindre max-attempts VITE, pour etre
+        // signale vite. Le reporter ne ferait que retarder le signalement.
         log.warn("echec de publication de la ligne {} ({}/{}) : {}",
-                row.id(), attempts, maxAttempts, message);
-        repository.recordFailure(row.id(), message);
+                row.id(), attempts, maxAttempts(), message);
+        repository.recordFailure(row.id(), message, null);
     }
 
     /** La racine, pas l'enveloppe : une pile d'enveloppes ne dit rien à un opérateur. */
+    private int maxAttempts() {
+        return properties.maxAttempts();
+    }
+
     private static Throwable rootOf(Throwable cause) {
         Throwable current = cause;
         while (current.getCause() != null && current.getCause() != current) {

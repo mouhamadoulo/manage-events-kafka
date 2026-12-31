@@ -1,0 +1,284 @@
+{
+  "uid": "eda-saga",
+  "title": "EDA — saga, lag, debit, erreurs",
+  "description": "Les cinq grandeurs a regarder en premier quand la saga ne marche pas. Toutes les requetes portent sur des metriques REELLEMENT exposees par les services : relevees sur /actuator/prometheus, pas devinees.",
+  "tags": [
+    "eda",
+    "kafka"
+  ],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Services collectes",
+      "description": "up vaut 1 par cible repondant. Un service ARRETE ne produit pas un lag enorme : ses series disparaissent, et seul `up` le dit. C'est pour cela que ce panneau est le premier : sans lui, l'absence de donnees se lit comme une absence de probleme.",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 8,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "up{job=\"eda-services\"}",
+          "legendFormat": "{{service}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {}
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background"
+      }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Lag consumer (max par topic)",
+      "description": "kafka_consumer_fetch_manager_records_lag est une jauge CLIENT, publiee par partition assignee et rafraichie au fetch. Elle ne voit donc que les consumers vivants, et vaut 0 a l'arret du trafic. Le lag d'un groupe dont plus aucun membre ne tourne est invisible ici — il ne se lit qu'au broker (--describe), ou par un exporter dedie. Et le filtre topic=~\".*[.].*\" n'est pas cosmetique : chaque serie de lag existe EN DOUBLE, une fois avec le nom du topic tel quel et une fois avec ses points remplaces par des underscores (27 series reelles, 54 exposees, mesure). Le filtre ne garde que la premiere forme, en s'appuyant sur la convention de nommage du depot, ou tout topic porte des points : sans lui, chaque topic apparait deux fois dans la legende, et une alerte batie dessus part deux fois pour un seul incident (P11-T3). Filtrer ICI et non a la collecte : la donnee reste dans Prometheus, et le choix se lit dans le panneau. La classe [.] plutot que \\\\. : PromQL suit les regles d'echappement de Go, ou \\\\. dans une chaine est une sequence INVALIDE (« unknown escape sequence U+002E »), refusee en 400 — et un panneau provisionne affiche alors son erreur sans qu'aucun log ne la mentionne.",
+      "gridPos": {
+        "x": 8,
+        "y": 0,
+        "w": 16,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "max by (service, topic) (kafka_consumer_fetch_manager_records_lag{topic=~\".*[.].*\"})",
+          "legendFormat": "{{service}} / {{topic}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {},
+          "unit": "short"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Debit consomme",
+      "description": "Enregistrements consommes par seconde, par service et par topic. rate() sur 1 min : quatre points de collecte a 10 s, donc le minimum utile.",
+      "gridPos": {
+        "x": 0,
+        "y": 5,
+        "w": 12,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum by (service, topic) (rate(kafka_consumer_fetch_manager_records_consumed_total[1m]))",
+          "legendFormat": "{{service}} / {{topic}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {},
+          "unit": "reqps"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Debit produit",
+      "description": "Enregistrements envoyes par seconde et par client producteur. Le client_id distingue les fabriques : `<service>-outbox` est celle de l'outbox, `<service>-dlt-bytes` celle de la DLT brute, les autres sont celles de Boot (P11-T1).",
+      "gridPos": {
+        "x": 12,
+        "y": 5,
+        "w": 12,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum by (service, client_id) (rate(kafka_producer_record_send_total[1m]))",
+          "legendFormat": "{{service}} / {{client_id}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {},
+          "unit": "reqps"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Erreurs producteur",
+      "description": "record-error-rate du client Kafka : un envoi que le producteur a cesse de reessayer. Doit rester plat a zero ; tout point non nul est un evenement metier PERDU cote publication, que seul le `whenComplete` de l'appelant rattrape.",
+      "gridPos": {
+        "x": 0,
+        "y": 12,
+        "w": 8,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum by (service, client_id) (rate(kafka_producer_record_error_total[1m]))",
+          "legendFormat": "{{service}} / {{client_id}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {},
+          "unit": "reqps"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Echecs de listener",
+      "description": "spring_kafka_listener_seconds_count filtre sur result=failure : une methode @KafkaListener qui a leve. C'est l'entree de la chaine de retry — un plateau non nul signifie que des records partent vers .retry-1, donc vers la DLT a terme.",
+      "gridPos": {
+        "x": 8,
+        "y": 12,
+        "w": 8,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum by (service, exception) (rate(spring_kafka_listener_seconds_count{result=\"failure\"}[1m]))",
+          "legendFormat": "{{service}} / {{exception}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {},
+          "unit": "reqps"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Outbox",
+      "description": "Les trois jauges de P5-T6. `pending` qui monte sans redescendre = publisher arrete ou sequence manquante ; `quarantined` non nul = lignes abandonnees apres 10 tentatives ; l'age de la plus ancienne non publiee est la seule des trois qui distingue un creux de trafic d'un blocage.",
+      "gridPos": {
+        "x": 16,
+        "y": 12,
+        "w": 8,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "eda_outbox_pending",
+          "legendFormat": "{{service}} pending",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        },
+        {
+          "expr": "eda_outbox_quarantined",
+          "legendFormat": "{{service}} quarantined",
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        },
+        {
+          "expr": "eda_outbox_oldest_unpublished_age_seconds",
+          "legendFormat": "{{service}} age (s)",
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {},
+          "unit": "short"
+        },
+        "overrides": []
+      }
+    }
+  ]
+}

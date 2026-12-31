@@ -9,6 +9,7 @@ import com.formation.eda.events.payment.PaymentAuthorized;
 import com.formation.eda.events.shipping.ShipmentCreated;
 import com.formation.eda.kafka.outbox.OutboxRecord;
 import com.formation.eda.kafka.outbox.OutboxRepository;
+import com.formation.eda.kafka.observability.TracePropagation;
 import com.formation.eda.kafka.outbox.OutboxWriter;
 import com.formation.eda.kafka.reliability.TransientProcessingException;
 import com.formation.eda.shipping.domain.OrderScopeProjection;
@@ -57,7 +58,8 @@ class CreateShipmentServiceTest {
     private final InMemoryReservations reservations = new InMemoryReservations();
     private final InMemoryShipments shipments = new InMemoryShipments();
     private final RecordingOutboxRepository outboxRepository = new RecordingOutboxRepository();
-    private final OutboxWriter outbox = new OutboxWriter(outboxRepository, mapper);
+    private final OutboxWriter outbox = new OutboxWriter(outboxRepository, mapper,
+                    TracePropagation.disabled());
 
     private final CreateShipmentService service = new CreateShipmentService(
             orders,

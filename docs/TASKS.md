@@ -32,10 +32,10 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 8 | Event sourcing & CQRS | 10 | 10 | **terminée** |
 | 9 | Kafka Streams | 10 | 10 | **terminée** |
 | 10 | Stratégie de test | 7 | 7 | **terminée** |
-| 11 | Observabilité & exploitation | 8 | 1 | **en cours** |
+| 11 | Observabilité & exploitation | 8 | 8 | **terminée** |
 | 12 | Prod-readiness & sécurité | 9 | 0 | à faire |
 | 13 | Synthèse & restitution | 5 | 0 | à faire |
-| | **Total** | **108** | **87** | |
+| | **Total** | **108** | **94** | |
 
 ---
 
@@ -3000,14 +3000,398 @@ Objectif : savoir ce qui se passe quand ça ne marche pas.
       **BUILD SUCCESS**, 10 modules, 3 min 53, **580 tests unitaires** et **177 d'intégration**,
       0 échec.
       Commit [9e6d60e].
-- [ ] **P11-T2** Prometheus + Grafana dans le compose, dashboard lag / débit / erreurs.
-- [ ] **P11-T3** Alerte sur consumer lag au-delà d'un seuil.
-- [ ] **P11-T4** Tracing distribué OpenTelemetry : un trace unique couvrant toute la saga.
+- [x] **P11-T2** Prometheus + Grafana dans le compose, dashboard lag / débit / erreurs. *(2026-12-29)*
+      `prom/prometheus:v3.17.0` et `grafana/grafana:13.4.1` (versions relevées sur Docker Hub ce
+      jour), ports liés à `127.0.0.1` comme le reste de l'infra. Source de données et dashboard
+      **provisionnés par fichier** : un `down -v` les restitue sans un clic.
+
+      *La question centrale* : les six services tournent sur l'**hôte**, liés à `127.0.0.1` (§1),
+      et Prometheus dans un conteneur. On attend donc un échec de collecte. Mesure faite avant
+      d'écrire le fichier : `docker run --add-host=host.docker.internal:host-gateway alpine/curl`
+      rend **200** sur `http://host.docker.internal:8091/actuator/health`. La passerelle de Docker
+      Desktop relaie depuis l'hôte, donc la connexion arrive par le loopback. **Le bind loopback
+      n'isole pas des conteneurs sur Docker Desktop** — et cela ne se transpose pas à un hôte
+      Linux, où la même collecte échouerait.
+
+      *Le dashboard* : 7 panneaux, 9 requêtes, toutes bâties sur des métriques **relevées** sur
+      `/actuator/prometheus` et non devinées — `up`, lag, débit consommé, débit produit, erreurs
+      producteur, échecs de listener (`result="failure"`), et les trois jauges d'outbox. Le
+      premier panneau est `up` : un service **arrêté** ne produit pas un lag énorme, ses séries
+      **disparaissent**, et sans `up` l'absence de données se lit comme une absence de problème.
+
+      *Trois défauts payés, tous silencieux.* (1) Chaque série de lag existe **en double**, une
+      fois avec le nom du topic tel quel et une fois **points remplacés par des underscores** : 54
+      lignes pour 27 séries réelles, 18 couples `(service, topic)` pour 9 topics. Micrometer porte
+      déjà les deux (`/actuator/metrics` liste 18 valeurs de tag `topic`), donc ce n'est pas le
+      rendu Prometheus. Conséquence : un même retard produit **deux séries donc deux alertes**.
+      *(La formulation d'origine — « `sum by (topic)` compte double » — était fausse ; corrigée
+      et mesurée en P11-T3.)*
+      (2) Écrire ce filtre `topic=~".+\\..+"` donne un **400** `unknown escape sequence U+002E` :
+      PromQL suit les règles d'échappement de Go, où `\.` dans une chaîne est invalide. D'où la
+      classe `[.]`. Et un panneau **provisionné** affiche son erreur dans le navigateur, nulle part
+      ailleurs. (3) `allowUiUpdates: true` fait que Grafana **cesse de relire le fichier** :
+      `provisioned` passe à `false`, la première version importée au démarrage reste servie, et les
+      deux corrections suivantes du JSON n'ont **jamais** été servies — sans un log. On croit
+      éditer un dashboard alors qu'on édite un fichier que plus personne ne lit.
+
+      *Garde-fous* : 3 tests ajoutés à `ObservabilityWiringTest` (7 au total), tous dérivés des
+      fichiers. `everyServiceIsScrapedByPrometheus` dérive la liste des services **et leurs ports**
+      des `application.yml` et vérifie les deux sens — chaque service exposé est collecté *et*
+      étiqueté, aucune cible ne désigne un module inexistant. WHY : `prometheus.yml` est une
+      **seconde déclaration** de la liste des services, exactement comme les deux scripts de
+      création de topics qui avaient divergé pendant quatre tâches.
+
+      *Vérif par sabotage* : cible de `shipping-service` remplacée par une cible fantôme,
+      `allowUiUpdates` repassé à `true`, uid de source de données du dashboard changé en `prom` →
+      **3 échecs sur 7**, chacun nommant sa cible. Puis cible fantôme **seule**, les six vraies
+      intactes → **1 échec sur 7**, `Expecting empty but was: ["ghost-service"]` — les deux
+      branches du test sont donc éprouvées séparément, et non supposées.
+
+      *Vérif* : les 9 requêtes du dashboard passent **par le proxy Grafana → Prometheus → services**
+      et rendent toutes `success` ; le panneau de lag rend **9** séries après filtre contre 18
+      avant. 6 cibles déclarées, `order-service` **up**, les cinq autres `down` (non démarrés).
+      Grafana 13.4.1 `database: ok`, source de données `prometheus` provisionnée, dashboard
+      `eda-saga` servi avec `provisioned: true`. `./mvnw verify -Pintegration -fae` →
+      **BUILD SUCCESS**, 10 modules, 4 min 10, **583 tests unitaires** et **177 d'intégration**,
+      0 échec (âge des rapports relevé pour ne pas lire ceux d'un run précédent).
+      Commit [e212269].
+- [x] **P11-T3** Alerte sur consumer lag au-delà d'un seuil. *(2026-12-29)*
+      `prom/alertmanager:v0.35.1`, port loopback, **récepteur sans aucune intégration sortante**
+      (`receivers: [{name: labo}]`) : rien ne quitte le poste, l'alerte reste lisible par
+      `/api/v2/alerts`. Trois règles dans `infra/prometheus/rules/eda.yml`.
+
+      *La mesure qui a dicté la conception.* 5 000 événements publiés à **9 310 msg/s** ont été
+      consommés par `notification-service` en **moins de deux secondes** :
+      `max_over_time(kafka_consumer_fetch_manager_records_lag[10m])` vaut **0** sur les trois
+      partitions, et le lag **côté broker** vaut 0 à chaque sondage. Le retard a existé, aucun
+      instrument ne l'a vu. **Un retard plus court que l'intervalle de collecte est invisible, et
+      aucun seuil n'y change rien** : une alerte de lag détecte un consumer **bloqué**, jamais
+      une rafale. Le `for:` n'est donc pas un réglage de confort, c'est l'énoncé des pannes qu'on
+      est capable de voir.
+
+      *Les trois règles, et pourquoi la deuxième n'est pas un bonus.* `EdaConsumerLagHigh`
+      (> 100, `for: 30s`) ; `EdaServiceDown` (`up == 0`, `for: 1m`) ; `EdaOutboxStuck` (âge de la
+      plus ancienne ligne non publiée > 60 s). La jauge de lag étant **côté client**, un service
+      arrêté emporte ses séries : l'alerte de lag **s'éteint** au moment où le problème est
+      maximal, et `EdaServiceDown` est la seule à parler alors. Un `inhibit_rule` empêche de
+      garder en plus une alerte de lag périmée, **cantonné par `equal: [service]`** — sans quoi
+      un seul service à l'arrêt éteindrait le lag des cinq autres.
+
+      *Vérifié en vrai, de bout en bout* : les six services arrêtés → 6 `EdaServiceDown`
+      **firing** côté Prometheus, **6 reçues** par Alertmanager, routées vers `labo`, en **6
+      groupes** `(alertname, service)` conformes au `group_by`. Inhibition éprouvée par deux
+      alertes **synthétiques** postées en `POST /api/v2/alerts` : celle du service arrêté ressort
+      `suppressed` avec son `inhibitedBy`, celle d'un service témoin reste `active`.
+
+      *Logique des règles* : 6 cas `promtool test rules` — déclenchement après 30 s et pas avant,
+      pic plus court que le `for` qui ne déclenche jamais, une **seule** alerte malgré les deux
+      orthographes du topic, agrégation sans le topic, `up == 0` à une minute, outbox bloquée.
+      `docker exec prometheus promtool test rules /etc/prometheus/rules/eda_test.yml` → **SUCCESS**.
+
+      *Trois défauts trouvés par sabotage, dont deux dans mes propres garde-fous.* (1) Le premier
+      test du comptage double est passé **vert sous sabotage** : `sum by (service, topic)` ne
+      somme **rien**, les deux orthographes étant deux **valeurs** du même label — l'affirmation
+      écrite en P11-T2 était fausse, et elle est corrigée ici. Ce qui double, c'est le **nombre**
+      de séries donc d'alertes ; la valeur ne double que si l'agrégation laisse tomber le topic
+      (`sum by (service)` → **120** pour un retard réel de 60, **300** pour 150, mesuré).
+      (2) `assertThat(...).contains("equal: [service]")` est passé **vert** alors que la ligne
+      avait été retirée de la configuration : le **commentaire** qui explique le réglage contient
+      la même chaîne. Deux exemplaires du défaut (`equal`, `allowUiUpdates`), le sabotage de
+      P11-T2 ne l'ayant pas vu parce qu'il remplaçait *toutes* les occurrences. D'où
+      `withoutComments()`, appliqué aussi aux deux lectures de `ObservabilityWiringTest`.
+      (3) `-Dtest='A+B'` n'exécute **aucun** test — le séparateur est la virgule — et
+      `failIfNoSpecifiedTests=false` avale l'erreur : deux sabotages ont été déclarés « non
+      attrapés » sur les chiffres du run précédent, reconnaissables à leur `Time elapsed`
+      identique au centième.
+
+      *Vérif par sabotage, refaite proprement* : ligne de configuration seule, commentaires
+      intacts → `theInhibitionIsScopedToTheService` et `theDashboardFileStaysAuthoritative`
+      échouent, rapports d'âge **0 s**. Règle `sum by (service)` sans filtre → les **trois** cas
+      promtool du lag échouent, l'alerte annonçant 120 et 300. Alerte ajoutée sans cas de test →
+      `everyAlertHasAUnitTest` la nomme. Restaurés → 11 tests verts.
+
+      *Vérif* : `./mvnw verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules, 4 min 24,
+      **587 tests unitaires** et **177 d'intégration**, 0 échec (âge des rapports relevé).
+      Commit [6314a35].
+- [x] **P11-T4** Tracing distribué OpenTelemetry : un trace unique couvrant toute la saga. *(2026-12-30)*
       *Vérif* : trace complète visible dans Jaeger/Tempo.
-- [ ] **P11-T5** Logs structurés JSON avec `correlationId` en MDC, propagé depuis les headers Kafka.
-- [ ] **P11-T6** Health indicator custom : broker joignable, lag acceptable, outbox non engorgée.
-- [ ] **P11-T7** **Expérience panne** : couper le broker 60 s, observer le comportement des 6 services et leur reprise.
-- [ ] **P11-T8** `docs/patterns/11-observabilite.md` : les 5 métriques à regarder en premier.
+
+      **Ce que la tâche a dû résoudre.** La saga publie par **outbox** : la ligne est écrite dans
+      la transaction métier, sous le span du cas d'usage, et publiée plus tard par un `@Scheduled`
+      où plus aucun span n'est actif. Le `traceparent` ne survit donc pas au découplage, et
+      l'enveloppe des événements n'a aucune raison de le porter — l'y mettre obligerait à faire
+      évoluer les douze schémas JSON pour une information qui n'est pas du contrat. D'où une
+      **colonne** `traceparent` sur `outbox` (migration partagée `V3`, nullable), capturée à
+      l'écriture et restaurée à la publication par `TracePropagation` (`Propagator.extract`
+      + `Tracer.withSpan`), injectée en `ObjectProvider` pour qu'un service sans tracing démarre.
+
+      **Infra et configuration.** `jaegertracing/jaeger:2.23.0` dans le compose — la **v2**, bâtie
+      sur le collecteur OTel, qui reçoit l'OTLP nativement et dispense d'un collecteur séparé — UI
+      sur `127.0.0.1:16686` et OTLP HTTP sur `4318` (4317 délibérément non publié). `common-kafka`
+      prend `spring-boot-starter-opentelemetry`, **en excluant** `micrometer-registry-otlp`. Les
+      six `application.yml` posent l'échantillonnage à 1.0, l'endpoint OTLP des traces seul, un
+      `schedule-delay` d'1 s, et l'observation **des deux côtés** du broker.
+
+      **Le défaut trouvé, et qui était la tâche entière.** Après tout ce câblage :
+      **560 traces, aucune à plus d'un service**. `spring.kafka.listener.observation-enabled` ne
+      vaut que pour la fabrique de conteneurs de *Boot*, et les cinq services passent tous par les
+      deux fabriques construites dans `ConsumerReliabilityConfiguration` — donc le `traceparent`
+      du record n'était jamais **extrait**, et chaque service ouvrait sa propre trace. Aucune
+      erreur, des traces partout, complètes *pour un service*. Le seul indice était une **colonne
+      de MDC vide** sur les threads `...Container#N-0-C-1` alors que le thread `outbox-N` du même
+      service en portait une. Même famille qu'en P11-T1 (« Boot n'instrumente que SA fabrique »),
+      côté consumer, avec une conséquence pire : une métrique absente laisse un graphe vide, une
+      extraction absente **fabrique** des traces plausibles.
+
+      **Mesure après correction**, sur l'infra réelle et cinq services lancés en JVM séparées :
+      une commande `POST /orders` → **une trace de 25 spans couvrant les 5 services**, 2 641 ms,
+      arbre correct, aucun parent hors trace.
+
+      ```
+        +     0.0 ms    246.6 ms  order         http post /orders
+        +   542.3 ms    311.4 ms    order         outbox publish
+        +   591.6 ms    262.6 ms      order         shop.order.events.v1 send
+        +  1193.8 ms     23.8 ms        payment       shop.order.events.v1 process
+        +  1197.1 ms      6.9 ms        notification  shop.order.events.v1 process
+        +  1205.2 ms     10.7 ms        shipping      shop.order.events.v1 process
+        +  1334.0 ms      7.1 ms        inventory     shop.order.events.v1 process
+        +  1496.3 ms     86.6 ms          payment       outbox publish
+        +  1498.4 ms     84.9 ms            payment       shop.payment.events.v1 send
+        ...  (25 spans, 5 services, jusqu'a la compensation)
+      ```
+
+      **Gain pédagogique mesuré** : le délai de l'outbox est devenu une **barre visible** — 296 ms
+      et 476 ms de trou entre la fin du span métier et le début d'`outbox publish` sur deux
+      commandes, soit l'attente du prochain tour de polling, lisible commande par commande.
+
+      **Rejeu depuis la DLT.** `DltReplayService` restaure lui aussi le contexte (`dlt replay`) :
+      recopier le header ne servirait à rien, un template observé le **réécrit**. Le test assertait
+      la liste **exacte** des headers republiés, donc il a échoué franchement — la seule fois où un
+      header ajouté s'est signalé tout seul. Il assert désormais que l'**identifiant de trace** du
+      rejeu est celui de l'événement abandonné, et que le span est distinct.
+
+      **Garde-fous** : `TracingWiringTest`, 5 tests dérivés des fichiers (échantillonnage et
+      endpoint par service, observation des deux côtés, appariement bean construit ↔ bean observé,
+      colonne portée par chaque instruction SQL qui transporte une ligne d'outbox, contexte absent
+      rendu `null`). **Vérifiés par sabotage** : 5 sabotages, 5 échecs nommant chacun leur cible —
+      mais **deux d'entre eux sont passés au vert à la première écriture**, le garde-fou étant
+      satisfait par la déclaration puis par le corps de sa propre méthode d'assistance (cf. §5).
+
+      *Vérif* : `./mvnw verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules, **5 min 13**,
+      **592 tests unitaires** et **177 d'intégration**, 0 échec, rapports tous frais.
+      Commit [69337a8].
+- [x] **P11-T5** Logs structurés JSON avec `correlationId` en MDC, propagé depuis les headers Kafka. *(2026-12-30)*
+
+      **Le JSON est natif sous Boot 4.** `logging.structured.format.console: ${LOG_FORMAT:ecs}` dans
+      les six services, et rien d'autre : les formatters ECS / GELF / Logstash et
+      `StructuredLogEncoder` vivent dans `spring-boot`, donc **aucun** `logstash-logback-encoder`
+      et aucun `logback.xml` maison, contrairement à tous les tutoriels. ECS place les entrées du
+      MDC **à la racine** de l'objet (`ContextPairs`), ce qui est tout l'intérêt de la tâche :
+      `correlationId`, `traceId` et `spanId` deviennent des champs de premier niveau. Et comme
+      Boot teste la clé par `hasLength`, `LOG_FORMAT=` (vide) redonne le texte lisible à l'œil —
+      un interrupteur complet, nécessaire dans un dépôt qui lit ses journaux comme **preuve**.
+
+      **Pourquoi un `correlationId` alors que P11-T4 vient de relier les six services.** Un
+      `traceId` identifie une **exécution** ; le `correlationId` identifie une **affaire**. Rejouer
+      un événement depuis la DLT trois jours plus tard ouvre une trace neuve, et plus aucun champ
+      ne relie les deux — alors que l'enveloppe porte le `correlationId` depuis la phase 1.
+
+      **Pose** : `CorrelationIdRecordInterceptor` (lecture du **header**, pas du payload : un record
+      dont la désérialisation a échoué est précisément celui qu'on cherchera), valeur assainie par
+      `LogSafe.oneLine` — remonté d'`analytics-service` vers `common-kafka` plutôt que dupliqué, un
+      second assainisseur étant une déclaration parallèle de plus. **L'ordre de composition est une
+      décision** : `CompositeRecordInterceptor.intercept` s'arrête au premier délégué qui rend
+      `null` et la déduplication rend `null` sur un doublon, donc la correlation passe **devant**,
+      sans quoi la ligne « doublon sauté » — celle qu'on va chercher — n'aurait pas d'identifiant.
+      Dans l'autre sens rien à payer : `afterRecord` est appelé sur **tous** les délégués, y compris
+      quand le record a été sauté (vérifié au bytecode du conteneur).
+
+      **Le trou qui ne se devine pas.** L'intercepteur ne couvre que les records **consommés** :
+      le thread de l'outbox n'en consomme aucun. Mesure avant correction — **40 lignes** avec un
+      `traceId` et aucun `correlationId`, toutes sur `outbox-N`, dont les **5** lignes
+      « publie <Type> eventId=… », c'est-à-dire celles qu'on lit pour savoir si l'événement est
+      parti. Repris **de la ligne d'outbox**, comme le `traceparent` de P11-T4 et pour la même
+      raison. Après : un `correlationId` → **5 services, 74 lignes** (contre 46), et il ne reste
+      hors couverture que trois lignes de validation Hibernate sur un thread HTTP.
+
+      **Mesure sur l'infra réelle**, une commande, cinq services : **115 lignes sur 115 en JSON**
+      valide dès le premier démarrage ; champs racine
+      `@timestamp, correlationId, ecs, log, message, process, service, spanId, traceId` ;
+      `490fb1e4-…` → `{order: 23, payment: 14, inventory: 32, shipping: 3, notification: 2}`.
+
+      **Garde-fous** : `CorrelationIdRecordInterceptorTest` (5 tests de contrat — dont « un record
+      sans header n'hérite pas du `correlationId` du précédent », le seul qui compte vraiment : un
+      journal faux et plausible est pire qu'un champ absent) et `StructuredLoggingWiringTest`
+      (3 tests dérivés des fichiers — format par service et surchargeable, ordre des intercepteurs
+      apparié au nombre de fabriques **et** absence de la déduplication seule, `MDC.put` dans la
+      publication **et** nettoyage dans un `finally`). **Vérifiés par sabotage** : 7 sabotages,
+      7 échecs. Deux enseignements de méthode : un sabotage par **suppression** ne se défait pas,
+      et la restauration ratée a contaminé les sept résultats (`shipping-service` partout) ; un
+      sabotage qui ne **compile** pas laisse les rapports du run précédent, attrapé seulement
+      parce que leur âge était affiché (8 s contre 0 s). Cf. §5.
+
+      *Vérif* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules,
+      **4 min 23**, **600 tests unitaires** et **177 d'intégration**, 0 échec, rapports tous frais.
+      Commit [a2e2b1d].
+- [x] **P11-T6** Health indicator custom : broker joignable, lag acceptable, outbox non engorgée. *(2026-12-30)*
+
+      **Le point de depart.** Boot 4 ne livre **aucun** indicateur de sante pour Kafka — zero classe
+      dans `spring-boot-kafka`, verifie par `jar tf`, la ou `spring-boot-jdbc` apporte celui de la
+      `DataSource`. Les six services repondaient donc `UP` en etant, le cas echeant, incapables de
+      lire ou d'ecrire un seul evenement.
+
+      **Trois indicateurs, et le vrai contenu de la tache est le choix du STATUT.** `DOWN` est une
+      instruction, pas une description : sur un orchestrateur il fait redemarrer le conteneur. Or
+      aucune des trois pannes ne se repare par un redemarrage, et deux l'aggravent — rebalance pour
+      le retard, et la file d'outbox vit en base, donc on n'interrompt que celui qui la vidait.
+      D'ou : `kafkaBroker` rend **DOWN** et n'est que dans **readiness** ; `consumerLag` et
+      `outbox` rendent **DEGRADED** et ne sont dans **aucun** groupe de sonde. Et un echec de
+      *mesure* n'est pas une panne : broker injoignable, `consumerLag` rend **UNKNOWN**, sinon la
+      meme panne serait comptee deux fois.
+
+      **Le retard se lit au BROKER**, offsets commites contre fin de log, et non par
+      `kafka_consumer_fetch_manager_records_lag` : cette jauge client disparait avec le consumer
+      (P11-T3), donc un indicateur bati dessus repondrait `UP` au moment ou il devrait parler.
+      Les groupes sont **derives** du registre des conteneurs, jamais declares — un service sans
+      conteneur (`analytics-service`, Kafka Streams) rend `UNKNOWN` avec sa raison plutot qu'un
+      `UP` qui ne mesure rien.
+
+      **L'outbox se juge sur TROIS chiffres** : le nombre seul confond une rafale (mille lignes de
+      l'instant) et une panne (une ligne vieille d'une heure), et la quarantaine est un fait de
+      nature differente — ces lignes-la ne partiront plus sans intervention, donc le seuil est 1.
+
+      **Mesure sur l'infra reelle.** Broker debout : `order-service` sort **DEGRADED en HTTP 200**,
+      et l'indicateur a trouve des son premier demarrage une ligne d'outbox **vieille de 11 jours**
+      (`960 234 s`) que personne n'avait vue — exactement ce pour quoi il existe. `docker stop
+      kafka` : **liveness 200 UP en 49 ms**, **readiness 503 DOWN en 2 020 ms** (le delai de 2 s
+      tenu), `kafkaBroker` DOWN, `consumerLag` UNKNOWN, `outbox` toujours DEGRADED — la base, elle,
+      repond. Et le message d'erreur a du etre ecrit : la panne la plus frequente de cette sonde
+      est un `TimeoutException` au message **null**, et le detail affichait litteralement
+      « TimeoutException: null ».
+
+      **Garde-fous** : `HealthIndicatorsTest` (12 tests de contrat — quel statut pour quelle panne,
+      message lisible, cache) et `HealthWiringTest` (4 tests derives des fichiers — import par les
+      six services, `DEGRADED` dans `status.order`, broker dans readiness et **jamais** dans
+      liveness, sondes activees). **Verifies par sabotage** : 8 sabotages, 8 echecs — mais le
+      cinquieme est d'abord passe au **vert**, l'aiguille `enabled: true` etant satisfaite par une
+      ligne voisine du meme fichier (troisieme forme de cette famille, cf. §5).
+
+      *Vérif* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules,
+      **5 min 26**, **616 tests unitaires** et **177 d'intégration**, 0 échec, rapports tous frais.
+      Commit [cf4d00f].
+- [x] **P11-T7** **Expérience panne** : couper le broker 60 s, observer le comportement des 6 services et leur reprise. *(2026-12-30)*
+
+      **Le protocole.** Six services lancés, infra debout, une commande de référence avant la
+      coupure, une commande **pendant** la coupure, 60,0 s mesurées, puis `docker start kafka`
+      et sondage jusqu'à convergence. Script rejouable :
+      `infra/experiments/p11t7-panne-broker.py`. Deux défauts de banc ont été payés à la
+      première passe et sont documentés dans son en-tête : un SKU **sans stock** (la commande
+      témoin sort `CANCELLED`, donc on ne distingue plus rien) et le **coût du sondage de
+      santé** — trois appels par service × 2 s de délai de sonde = ~35 s par passe sur six
+      services, ce qui a fait durer la « coupure de 60 s » **82 s** et n'a posté qu'une des
+      quatre commandes prévues.
+
+      **Ce qui tient : la reprise.** Aucun service ne meurt, aucun ne perd son groupe.
+      `readiness` repasse à 200 en **5,9 s** après la relance (11,6 s pour `order-service`),
+      `liveness` n'est jamais sorti de 200 (17 à 30 ms), et `kafkaBroker` a détecté la panne en
+      **moins de 8,5 s**. La saga reprend sans intervention.
+
+      **Ce qui casse : l'outbox, en 23 secondes.** Au journal, à la milliseconde : première
+      tentative **21:07:59.403**, `ligne 90 en quarantaine apres 10 tentatives` **21:08:22.107**
+      — **22,7 s**. Dix tours à ~2,5 s, parce que `max.block.ms` vaut 2 s sur la fabrique de
+      l'outbox et que `OutboxQuarantine` ne regarde pas la **nature** de l'échec : un
+      `TimeoutException: Topic shop.order.events.v1 not present in metadata` — l'échec le plus
+      transitoire qui soit — compte comme un événement malformé. Mesure de bout en bout :
+      `POST /orders` répond **202 en 41 ms** pendant la coupure, la commande est en base, son
+      `OrderPlaced` est en quarantaine, **personne en aval n'en saura jamais rien**. Et la
+      cascade est pire : la quarantaine **arrête l'agrégat**, donc l'`OrderCancelled` écrit
+      ensuite par le balayage d'expiration (ligne 88, `attempts=0`) reste bloqué derrière lui —
+      la commande est annulée en base et l'annulation est invisible elle aussi. Un redémarrage
+      roulant de broker dure plus de 23 s : ce n'est pas un cas de laboratoire.
+
+      **Ce que l'outillage de la phase 11 a vu.** `up` vaut **1 pour les six** pendant toute la
+      panne, et c'est correct — la cible est le service, qui répond en HTTP. Les séries de
+      retard côté client ne disparaissent pas non plus (76, puis 82, puis 88 : elles
+      *augmentent*). La seule alerte à avoir parlé est `EdaOutboxStuck`, et seulement parce
+      qu'une ligne ancienne la tenait déjà active. **Seul l'indicateur de santé a vu la panne.**
+
+      **Le prix dans le journal** : **4 931 lignes WARN** de reconnexion sur les cinq services de
+      la saga en cinq minutes, et `analytics-service` seul en a écrit **27 949**, dont **21 633
+      INFO d'AdminClient**. Dans un dépôt où le journal sert de preuve, une panne de broker noie
+      l'instrument de mesure.
+
+      Corrigé au passage : l'`AdminClient` de la sonde s'appelait `health-health`.
+
+      *Vérif* : `python -I infra/experiments/p11t7-panne-broker.py journal.json`, journal complet
+      conservé ; `./mvnw -pl common-kafka test -Dtest=HealthWiringTest,HealthIndicatorsTest` →
+      **16 tests, 0 échec**. Commit [daf633d].
+
+      **Correctif tiré de l'expérience** *(2026-12-30)* — `OutboxQuarantine` distingue désormais
+      l'échec **transitoire** du définitif. La frontière est celle de Kafka,
+      `RetriableException` : `TimeoutException` en hérite directement et
+      `InvalidMetadataException` par `RefreshRetriableException` (hiérarchie vérifiée au
+      bytecode), là où `SerializationException`, `RecordTooLargeException` et
+      `TopicAuthorizationException` n'en héritent pas et gardent leur budget de tentatives. Un
+      échec transitoire n'est **jamais** mis en quarantaine ; il est reporté d'un délai
+      `base × 2^(n-1)` plafonné avec jitter, porté par une colonne `next_attempt_at`
+      (`V4__outbox_next_attempt.sql`). Une ligne reportée reste comptée « en attente » : depuis
+      que le transitoire ne condamne plus, l'indicateur `outbox` et l'alerte `EdaOutboxStuck`
+      sont les seuls à pouvoir la signaler.
+
+      **Preuve par la même expérience, rejouée** : la commande passée pendant la coupure donnait
+      `att=10 publie=false quarantaine=true`, elle donne maintenant
+      **`att=6 publie=true quarantaine=false`**, et la saga repart seule après la relance. Les
+      six tentatives sont espacées de 1,2 s, 2,0 s, 4,1 s, 8,0 s, 15,8 s puis 32,1 s.
+
+      **Une mesure corrigée au passage** : les 1 312 lignes WARN de la coupure avaient été
+      attribuées au réessai de l'outbox. Remesure après correction : **1 311** — ce sont les WARN
+      de reconnexion des clients Kafka, sans rapport avec le polling. Le chiffre était juste, la
+      phrase était fausse ; la corriger a coûté de défaire la migration sur les cinq bases de
+      développement, Flyway calculant sa somme de contrôle sur les commentaires aussi.
+
+      *Vérif* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules,
+      **4 min 19**, **630 tests unitaires** et **179 d'intégration**, 0 échec. Commit [8472de4].
+- [x] **P11-T8** `docs/patterns/11-observabilite.md` : les 5 métriques à regarder en premier. *(2026-12-31)*
+
+      **Les cinq, et l'ordre n'est pas décoratif** : `up{job="eda-services"}`, l'âge de la plus
+      ancienne ligne d'outbox non publiée, le lag consumer filtré sur la première orthographe du
+      topic, les échecs de listener par exception, les erreurs producteur par `client_id`. Chacune
+      est accompagnée dans la fiche de **ce qu'elle est incapable de voir**, parce que c'est le
+      résultat que la phase a établi : `up` ne dit rien du travail d'un service, le lag ne voit
+      qu'un consumer **vivant** et aucune rafale plus courte que la collecte, et la série d'un
+      producteur jamais créé n'existe pas. L'âge de l'outbox est la seule à avoir trouvé quelque
+      chose toute seule — une ligne vieille de onze jours, que personne n'avait vue.
+
+      **Le verdict de l'expérience de panne est le cœur de la fiche.** Des cinq métriques, aucune
+      n'a vu la coupure du broker : `up` valait 1 pour les six, les séries de lag ont *augmenté*
+      en nombre, et la seule alerte à parler l'était déjà avant. Seul `/actuator/health` a basculé.
+      La fiche répond donc à son énoncé et le dément dans le même mouvement, avec une sixième
+      section pour l'indicateur de santé et le choix du **statut**, qui est une instruction et non
+      une description.
+
+      **Trois couches, trois angles morts** (métriques : une seule commande, et tout ce qui est
+      plus court que la collecte ; traces : échantillonnées, et sans valeur passée la rétention ;
+      journaux : aucune vue d'ensemble, et noyés dès que ça va mal — **4 931 WARN** sur la saga et
+      **27 949 lignes** pour `analytics-service` pendant la panne). Plus la distinction qui justifie
+      P11-T5 après P11-T4 : un `traceId` identifie une **exécution**, un `correlationId` une
+      **affaire**.
+
+      **Section « comment le casser »** : six expériences, toutes faites, dont la moitié ne montre
+      rien — et c'est l'information. Le tableau des pièges range ensemble les **trois garde-fous
+      défaillants** de la phase (satisfait par son propre commentaire, par la déclaration de sa
+      méthode d'assistance, par une ligne voisine du même fichier) : une seule faute sous trois
+      formes, pire que l'absence de contrôle, et seul le sabotage l'établit.
+
+      *Vérif* — les commandes citées par la fiche, exécutées :
+      `docker exec prometheus promtool test rules /etc/prometheus/rules/eda_test.yml` → **SUCCESS** ;
+      `./mvnw -pl common-kafka test -Dtest=ObservabilityWiringTest,TracingWiringTest,StructuredLoggingWiringTest,HealthIndicatorsTest,HealthWiringTest,AlertingRulesTest`
+      → **35 tests, 0 échec** (rapports d'âge 5 à 6 s, les autres classes du module à 46 393 s — le
+      piège du rapport périmé, visible parce que l'âge est affiché) ; `order-service` relancé seul,
+      `/actuator/health` rend **DEGRADED en HTTP 200** avec
+      `outbox {pending: 3, quarantined: 2, oldestPendingAgeSeconds: 1 010 739}` et `kafkaBroker UP`
+      en 3 ms, `/actuator/prometheus` rend les trois jauges `eda_outbox_*`. La fiche fait
+      **396 lignes**, en CRLF comme les dix autres.
+      Commit [631235d].
 
 ---
 

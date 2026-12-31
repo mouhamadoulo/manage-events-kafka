@@ -1,4 +1,4 @@
-package com.formation.eda.analytics.infrastructure.stream;
+package com.formation.eda.kafka.observability;
 
 /**
  * Neutralise une valeur venue d'un evenement avant de la journaliser.

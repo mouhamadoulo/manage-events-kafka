@@ -28,6 +28,14 @@ import java.util.UUID;
  *                          {@code aggregate_sequence} fait deja ici, mieux et par agregat. Le
  *                          header, lui, est bien pose : il vient du payload.
  * @param attempts          nombre d'echecs de publication deja enregistres.
+ * @param traceparent       le contexte de trace W3C capture a l'ECRITURE, ou {@code null}.
+ *                          <b>Pas</b> une donnee metier : la publication a lieu plus tard, dans
+ *                          un thread de {@code @Scheduled} ou plus aucun span n'est actif, donc
+ *                          sans cette colonne le span de publication n'aurait aucun parent et la
+ *                          saga se lirait comme cinq traces distinctes au lieu d'une. Nul quand
+ *                          la ligne precede P11-T4, ou quand l'echantillonnage a ecarte la trace
+ *                          — cas normaux, d'ou l'absence de {@code not null} : inventer une
+ *                          valeur fabriquerait une trace qui n'a jamais existe.
  */
 public record OutboxRecord(
         long id,
@@ -39,5 +47,6 @@ public record OutboxRecord(
         String partitionKey,
         String topic,
         String payload,
-        int attempts) {
+        int attempts,
+        String traceparent) {
 }

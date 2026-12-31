@@ -13,6 +13,7 @@ import com.formation.eda.inventory.domain.Reservation;
 import com.formation.eda.inventory.domain.StockState;
 import com.formation.eda.kafka.outbox.OutboxRecord;
 import com.formation.eda.kafka.outbox.OutboxRepository;
+import com.formation.eda.kafka.observability.TracePropagation;
 import com.formation.eda.kafka.outbox.OutboxWriter;
 import com.formation.eda.kafka.reliability.TransientProcessingException;
 import org.junit.jupiter.api.DisplayName;
@@ -53,7 +54,8 @@ class ReleaseStockServiceTest {
     private final InMemoryLines lines = new InMemoryLines();
     private final InMemoryLedger ledger = new InMemoryLedger();
     private final RecordingOutboxRepository outboxRepository = new RecordingOutboxRepository();
-    private final OutboxWriter outbox = new OutboxWriter(outboxRepository, mapper);
+    private final OutboxWriter outbox = new OutboxWriter(outboxRepository, mapper,
+                    TracePropagation.disabled());
 
     private final ReleaseStockService service = new ReleaseStockService(
             lines,

@@ -94,7 +94,15 @@ public interface OutboxRepository {
     }
 
     /** Incremente {@code attempts} et ecrit {@code last_error}. La ligne reste retentable. */
-    default void recordFailure(long id, String cause) {
+    /**
+     * Enregistre un echec et, pour un echec transitoire, repousse la prochaine tentative.
+     *
+     * @param nextAttemptAt echeance avant laquelle la ligne n'est plus candidate ;
+     *                      {@code null} signifie « des que possible », donc des le prochain
+     *                      tour de polling — c'est le cas d'un echec DEFINITIF, qui doit
+     *                      atteindre max-attempts vite pour etre signale vite.
+     */
+    default void recordFailure(long id, String cause, java.time.Instant nextAttemptAt) {
         throw new UnsupportedOperationException("implemente par JdbcOutboxRepository");
     }
 

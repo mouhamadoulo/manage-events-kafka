@@ -1,0 +1,65 @@
+# Regles d'alerte (P11-T3).
+#
+# Rappel de la mesure de P11-T2, qui commande toute la forme de ce fichier : le lag expose par
+# les services est une jauge CLIENT (`kafka_consumer_fetch_manager_records_lag`), publiee par
+# partition assignee et rafraichie au fetch. Elle ne voit donc que les consumers VIVANTS. Un
+# service arrete ne fait pas monter le lag : ses series disparaissent. L'alerte de lag est donc
+# aveugle au cas ou le lag est le pire, et c'est pourquoi EdaServiceDown n'est pas une alerte
+# « en plus » mais la moitie manquante de celle-ci.
+
+groups:
+
+  - name: eda-lag
+    # Doit rester >= scrape_interval (10 s) : evaluer plus souvent que l'on ne collecte ne fait
+    # que reevaluer le meme echantillon.
+    interval: 10s
+    rules:
+
+      - alert: EdaConsumerLagHigh
+        # WHY max et non sum : chaque serie de lag existe EN DOUBLE (nom du topic avec points et
+        # avec underscores, 54 lignes pour 27 series reelles, mesure de P11-T2). `sum` compterait
+        # donc double, et ce seuil de 100 se declencherait a 50. Le filtre sur le point ne garde
+        # que la premiere orthographe ; `max` est juste de toute facon, le lag etant un maximum
+        # par partition et non une somme.
+        expr: max by (service, topic) (kafka_consumer_fetch_manager_records_lag{topic=~".*[.].*"}) > 100
+        # 30 s, soit trois collectes : assez pour ignorer le pic normal d'un demarrage ou d'un
+        # rebalancing, trop court pour une production (ou l'on parlerait en minutes).
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.service }} accumule du retard sur {{ $labels.topic }}"
+          description: >-
+            Lag maximal de {{ $value | printf "%.0f" }} enregistrements depuis plus de 30 s.
+            Le consumer tourne — sans quoi cette serie n'existerait pas — mais il ne suit pas.
+            A regarder : le temps de traitement du listener, et si des records partent en retry.
+
+      - alert: EdaServiceDown
+        # La moitie manquante d'EdaConsumerLagHigh. Un service arrete emporte ses series de lag,
+        # donc l'alerte ci-dessus s'ETEINT au moment ou le probleme est maximal. Celle-ci est la
+        # seule a parler alors.
+        expr: up{job="eda-services"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.service }} ne repond plus a la collecte"
+          description: >-
+            Aucune reponse sur {{ $labels.instance }}/actuator/prometheus depuis plus d'une
+            minute. Son lag reel est invisible tant qu'il est absent : il ne se lit qu'au broker
+            (kafka-consumer-groups.sh --describe).
+
+      - alert: EdaOutboxStuck
+        # L'age de la plus ancienne ligne non publiee, et non `pending` : un `pending` eleve peut
+        # n'etre qu'une rafale en cours, alors qu'un AGE qui grandit ne peut etre qu'un blocage
+        # (publisher arrete, @Scheduled qui a leve et n'est plus reprogramme, sequence manquante).
+        expr: max by (service) (eda_outbox_oldest_unpublished_age_seconds) > 60
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.service }} n'arrive plus a vider son outbox"
+          description: >-
+            La plus ancienne ligne non publiee a {{ $value | printf "%.0f" }} s. L'evenement est
+            en base mais pas sur le topic : la transaction metier a reussi et personne en aval
+            ne le sait.

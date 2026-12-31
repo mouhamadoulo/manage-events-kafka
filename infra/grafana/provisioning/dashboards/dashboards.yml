@@ -1,0 +1,20 @@
+apiVersion: 1
+
+providers:
+  - name: eda
+    type: file
+    # updateIntervalSeconds bas : editer le JSON a la main est le mode de travail ici.
+    updateIntervalSeconds: 10
+    # allowUiUpdates: false — et ce n'est PAS le reglage anodin qu'il parait. A `true`, Grafana
+    # cesse de considerer le dashboard comme provisionne (`provisioned: false` dans /api/dashboards)
+    # pour ne pas ecraser les retouches faites a la souris : il ne relit donc PLUS le fichier.
+    # Mesure faite ici : la premiere version a ete importee au demarrage, les deux corrections
+    # suivantes du JSON n'ont jamais ete servies, et Grafana n'a emis aucun log a ce sujet. On
+    # croit donc editer un dashboard alors qu'on edite un fichier que plus personne ne lit.
+    # A `false`, le fichier est la source de verite : toute modification est reprise au tour
+    # suivant, et une retouche a la souris est perdue — ce qui est le contrat voulu, le
+    # dashboard etant versionne dans le depot.
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

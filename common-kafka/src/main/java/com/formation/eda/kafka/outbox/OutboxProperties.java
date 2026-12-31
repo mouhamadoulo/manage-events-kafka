@@ -24,6 +24,12 @@ import java.time.Duration;
  *                              et c'est ce qu'on regarde quand un consumer pretend n'avoir
  *                              rien recu.
  *
+ * <p>{@code retryBackoff}, {@code retryBackoffMax} et {@code retryJitter} bornent le report d'une
+ * ligne dont l'echec est TRANSITOIRE (P11-T7) : le delai vaut {@code retryBackoff × 2^(n-1)},
+ * plafonne a {@code retryBackoffMax}, plus un tirage dans {@code ±retryJitter}. Le jitter existe
+ * pour la meme raison que celui du backoff consumer : sans lui, N instances du meme service
+ * reessaient a la meme milliseconde, donc se jettent ensemble sur un broker qui revient a peine.
+ *
  * <p>La retention de {@code processed_event} n'est PAS ici, bien que le plan l'y ait prevue :
  * cette table est celle du registre d'idempotence de la phase 4, et les services qui l'ont
  * sans avoir d'outbox ({@code notification-service} aujourd'hui) ne lisent pas ce prefixe. Elle
@@ -35,7 +41,10 @@ public record OutboxProperties(
         @DefaultValue("500ms") Duration pollInterval,
         @DefaultValue("100") int batchSize,
         @DefaultValue("10") int maxAttempts,
-        @DefaultValue("7d") Duration retention) {
+        @DefaultValue("7d") Duration retention,
+        @DefaultValue("1s") Duration retryBackoff,
+        @DefaultValue("1m") Duration retryBackoffMax,
+        @DefaultValue("250ms") Duration retryJitter) {
 
     public OutboxProperties {
         if (batchSize < 1) {
@@ -43,6 +52,18 @@ public record OutboxProperties(
         }
         if (maxAttempts < 1) {
             throw new IllegalArgumentException("maxAttempts doit etre >= 1, recu : " + maxAttempts);
+        }
+        if (retryBackoff.isNegative() || retryBackoff.isZero()) {
+            throw new IllegalArgumentException("retryBackoff doit etre > 0, recu : " + retryBackoff);
+        }
+        // WHY ce controle : un plafond inferieur a la base rendrait le delai DECROISSANT avec
+        // les tentatives, et rien ne le signalerait — le report existerait sans reporter.
+        if (retryBackoffMax.compareTo(retryBackoff) < 0) {
+            throw new IllegalArgumentException(
+                    "retryBackoffMax doit etre >= retryBackoff, recu : " + retryBackoffMax);
+        }
+        if (retryJitter.isNegative()) {
+            throw new IllegalArgumentException("retryJitter doit etre >= 0, recu : " + retryJitter);
         }
     }
 }

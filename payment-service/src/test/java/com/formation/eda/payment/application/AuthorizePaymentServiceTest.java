@@ -7,6 +7,7 @@ import com.formation.eda.events.payment.PaymentAuthorized;
 import com.formation.eda.events.payment.PaymentDeclined;
 import com.formation.eda.kafka.outbox.OutboxRecord;
 import com.formation.eda.kafka.outbox.OutboxRepository;
+import com.formation.eda.kafka.observability.TracePropagation;
 import com.formation.eda.kafka.outbox.OutboxWriter;
 import com.formation.eda.payment.domain.AuthorizationPolicy;
 import com.formation.eda.payment.domain.PaymentLedger;
@@ -41,7 +42,8 @@ class AuthorizePaymentServiceTest {
     private final JsonMapper mapper = JsonMapper.builder().build();
     private final InMemoryLedger ledger = new InMemoryLedger();
     private final RecordingOutboxRepository outboxRepository = new RecordingOutboxRepository();
-    private final OutboxWriter outbox = new OutboxWriter(outboxRepository, mapper);
+    private final OutboxWriter outbox = new OutboxWriter(outboxRepository, mapper,
+                    TracePropagation.disabled());
 
     private final AuthorizePaymentService service = new AuthorizePaymentService(
             ledger,

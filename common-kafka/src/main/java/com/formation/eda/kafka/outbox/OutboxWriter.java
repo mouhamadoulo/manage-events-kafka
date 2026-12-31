@@ -1,5 +1,6 @@
 package com.formation.eda.kafka.outbox;
 
+import com.formation.eda.kafka.observability.TracePropagation;
 import com.formation.eda.events.DomainEvent;
 import tools.jackson.databind.ObjectMapper;
 
@@ -20,10 +21,13 @@ public class OutboxWriter {
 
     private final OutboxRepository repository;
     private final ObjectMapper objectMapper;
+    private final TracePropagation tracePropagation;
 
-    public OutboxWriter(OutboxRepository repository, ObjectMapper objectMapper) {
+    public OutboxWriter(OutboxRepository repository, ObjectMapper objectMapper,
+            TracePropagation tracePropagation) {
         this.repository = repository;
         this.objectMapper = objectMapper;
+        this.tracePropagation = tracePropagation;
     }
 
     /**
@@ -43,7 +47,10 @@ public class OutboxWriter {
                 event.partitionKey(),
                 topic,
                 objectMapper.writeValueAsString(event),
-                0));
+                0,
+                // Capture ICI, et nulle part ailleurs : c'est le seul moment ou le span du cas
+                // d'usage est actif. Au moment de la publication, ce thread n'existe plus.
+                tracePropagation.currentTraceparent()));
 
         return sequence;
     }

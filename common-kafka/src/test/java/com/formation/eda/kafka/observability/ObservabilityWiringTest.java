@@ -30,7 +30,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * ligne de plus.
  */
 @DisplayName("le cablage de l'observabilite")
-class ObservabilityWiringTest {
+public class ObservabilityWiringTest {
 
     /**
      * Plancher de services explores.
@@ -134,10 +134,112 @@ class ObservabilityWiringTest {
                 .hasSize(2);
     }
 
+    @Test
+    @DisplayName("chaque service expose est collecte par prometheus, et aucune cible n'est morte")
+    void everyServiceIsScrapedByPrometheus() throws Exception {
+        Map<String, String> ports = servicePorts();
+        assertThat(ports).hasSizeGreaterThanOrEqualTo(MINIMUM_SERVICES);
+        // Commentaires retires : un commentaire de prometheus.yml cite « host.docker.internal:8091 »
+        // pour expliquer l'etiquette `instance`, et satisferait donc a lui seul la verification de
+        // la cible d'order-service. Defaut trouve par sabotage sur AlertingRulesTest, meme cause.
+        String scrapeConfig = AlertingRulesTest.withoutComments(Files.readString(
+                repositoryRoot().resolve("infra/prometheus/prometheus.yml"), StandardCharsets.UTF_8));
+
+        List<String> missing = new ArrayList<>();
+        for (Map.Entry<String, String> service : ports.entrySet()) {
+            // Les deux moities de la declaration : la cible ET son etiquette. Une cible sans
+            // etiquette collecte bien, mais toutes les legendes du dashboard portent alors
+            // « host.docker.internal:8094 » — exact, illisible, donc jamais regarde.
+            boolean target = scrapeConfig.contains("host.docker.internal:" + service.getValue());
+            boolean label = scrapeConfig.contains("service: " + service.getKey());
+            if (!target || !label) {
+                missing.add(service.getKey() + ":" + service.getValue()
+                        + " (cible=" + target + ", etiquette=" + label + ")");
+            }
+        }
+        // WHY ce test : prometheus.yml est une SECONDE declaration de la liste des services, a
+        // cote des application.yml. Les deux scripts de creation de topics avaient deja diverge
+        // ainsi pendant quatre taches — un topic present dans le .sh, absent du .ps1 — et le
+        // symptome n'arrive qu'a l'usage. Un septieme service ajoute en phase 12 n'echouerait
+        // nulle part : il serait simplement invisible.
+        assertThat(missing).as("services exposes mais non collectes").isEmpty();
+
+        List<String> dead = new ArrayList<>();
+        for (String declared : scrapeConfig.split("\\R")) {
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("service: ([a-z-]+)").matcher(declared.strip());
+            if (m.find() && !ports.containsKey(m.group(1))) {
+                dead.add(m.group(1));
+            }
+        }
+        // Et le sens inverse : une cible qui ne correspond a aucun module reste `down` pour
+        // toujours. Elle ne derange personne — sauf l'alerte « un service est tombe » de P11-T3,
+        // qui serait alors vraie en permanence, donc ignoree.
+        assertThat(dead).as("cibles declarees sans module correspondant").isEmpty();
+    }
+
+    @Test
+    @DisplayName("le fichier du dashboard reste la source de verite")
+    void theDashboardFileStaysAuthoritative() throws Exception {
+        // Sans retirer les commentaires, ce test gardait sa propre explication : le commentaire
+        // qui justifie `allowUiUpdates: false` contient la chaine cherchee, donc un passage du
+        // reglage a `true` seul serait passe inapercu. Le sabotage de P11-T2 n'avait rien vu de
+        // ce trou parce qu'il remplacait TOUTES les occurrences, commentaire compris.
+        String provider = AlertingRulesTest.withoutComments(Files.readString(
+                repositoryRoot().resolve("infra/grafana/provisioning/dashboards/dashboards.yml"),
+                StandardCharsets.UTF_8));
+
+        // WHY cette assertion, qui a l'air d'epingler une preference : a `true`, Grafana cesse de
+        // considerer le dashboard comme provisionne — pour ne pas ecraser les retouches faites a
+        // la souris — et ne relit donc PLUS le fichier. Mesure faite pendant P11-T2 : la premiere
+        // version a ete importee au demarrage, les deux corrections suivantes du JSON n'ont jamais
+        // ete servies, et aucun log ne l'a signale. On croit editer un dashboard alors qu'on edite
+        // un fichier que plus personne ne lit. Le dashboard etant versionne dans le depot, le
+        // fichier doit gagner.
+        assertThat(provider)
+                .as("allowUiUpdates a true coupe silencieusement la relecture du fichier")
+                .contains("allowUiUpdates: false");
+    }
+
+    @Test
+    @DisplayName("chaque panneau du dashboard vise la source de donnees provisionnee")
+    void everyDashboardPanelTargetsTheProvisionedDatasource() throws Exception {
+        Path root = repositoryRoot();
+        String datasource = Files.readString(
+                root.resolve("infra/grafana/provisioning/datasources/prometheus.yml"),
+                StandardCharsets.UTF_8);
+        String uid = valueOf(datasource, "uid:");
+        assertThat(uid).as("la source de donnees doit figer son uid").isNotNull();
+
+        List<Path> dashboards;
+        try (Stream<Path> files = Files.list(root.resolve("infra/grafana/dashboards"))) {
+            dashboards = files.filter(path -> path.toString().endsWith(".json")).sorted().toList();
+        }
+        assertThat(dashboards).as("aucun dashboard : chemin faux ?").isNotEmpty();
+
+        List<String> wrong = new ArrayList<>();
+        for (Path dashboard : dashboards) {
+            String text = Files.readString(dashboard, StandardCharsets.UTF_8);
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("\"uid\"\\s*:\\s*\"([^\"]+)\"").matcher(text);
+            while (m.find()) {
+                // L'uid du dashboard lui-meme n'est pas celui d'une source de donnees.
+                if (!m.group(1).equals(uid) && !text.contains("\"uid\": \"" + m.group(1) + "\",")) {
+                    wrong.add(dashboard.getFileName() + " -> " + m.group(1));
+                }
+            }
+            assertThat(text).as("%s ne reference aucune source de donnees", dashboard.getFileName())
+                    .contains("\"uid\": \"" + uid + "\"");
+        }
+        // Un uid qui ne correspond a rien ne casse ni le demarrage ni le provisionnement : les
+        // panneaux affichent « datasource not found » dans le navigateur, et nulle part ailleurs.
+        assertThat(wrong).as("panneaux visant une source de donnees inconnue").isEmpty();
+    }
+
     // ---------------------------------------------------------------- outils
 
     /** Le bloc {@code management:} de chaque service, par nom de module. */
-    private static Map<String, String> serviceConfigurations() throws IOException {
+    public static Map<String, String> serviceConfigurations() throws IOException {
         Map<String, String> configurations = new LinkedHashMap<>();
         Path root = repositoryRoot();
         try (Stream<Path> modules = Files.list(root)) {
@@ -156,6 +258,27 @@ class ObservabilityWiringTest {
         return configurations;
     }
 
+    /**
+     * Le port HTTP de chaque service qui expose un actuator, par nom de module.
+     *
+     * <p>Derive des memes fichiers que {@link #serviceConfigurations()} : la liste des services a
+     * collecter n'est donc pas une liste, c'est une consequence.
+     */
+    private static Map<String, String> servicePorts() throws IOException {
+        Map<String, String> ports = new LinkedHashMap<>();
+        Path root = repositoryRoot();
+        for (String module : serviceConfigurations().keySet()) {
+            String text = Files.readString(root.resolve(module)
+                    .resolve("src/main/resources/application.yml"), StandardCharsets.UTF_8);
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("port: \\$\\{SERVER_PORT:(\\d+)}").matcher(text);
+            if (m.find()) {
+                ports.put(module, m.group(1));
+            }
+        }
+        return ports;
+    }
+
     /** La valeur qui suit une cle YAML, sans analyser le document. */
     private static String valueOf(String block, String key) {
         for (String line : block.split("\\R")) {
@@ -167,7 +290,7 @@ class ObservabilityWiringTest {
         return null;
     }
 
-    private static List<Path> mainSources() throws IOException {
+    public static List<Path> mainSources() throws IOException {
         List<Path> files = new ArrayList<>();
         try (Stream<Path> modules = Files.list(repositoryRoot())) {
             for (Path module : modules.filter(Files::isDirectory).toList()) {
@@ -183,7 +306,7 @@ class ObservabilityWiringTest {
         return files;
     }
 
-    private static Path repositoryRoot() {
+    public static Path repositoryRoot() {
         Path current = Paths.get(System.getProperty("user.dir")).toAbsolutePath();
         while (current != null) {
             Path pom = current.resolve("pom.xml");

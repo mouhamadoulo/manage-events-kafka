@@ -30,6 +30,20 @@ spring:
     out-of-order: true
 
   kafka:
+    # Tracing a travers Kafka (P11-T4). Les DEUX valent `false` par defaut : sans ces deux
+    # lignes, Spring MVC et JDBC produisent bien des spans, mais la trace s'arrete au bord du
+    # broker — aucun `traceparent` n'est pose sur le record, et chaque service demarre sa
+    # propre trace. C'est la panne la plus trompeuse du tracing : chaque service a « du
+    # tracing », et la saga n'en a pas.
+    #
+    # ATTENTION : `template.observation-enabled` ne vaut que pour le KafkaTemplate que Boot
+    # construit. Les templates bâtis a la main de ce depot (outbox, DLT) ne le lisent pas —
+    # meme piege qu'avec les metriques en P11-T1 — et appellent setObservationEnabled(true)
+    # dans leur configuration.
+    template:
+      observation-enabled: true
+    listener:
+      observation-enabled: true
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
     properties:
       schema.registry.url: ${SCHEMA_REGISTRY_URL:http://localhost:8081}
@@ -132,6 +146,21 @@ server:
   address: ${SERVER_ADDRESS:127.0.0.1}
   port: ${SERVER_PORT:8093}
 
+# Journal structure (P11-T5). WHY une variable et non `ecs` en dur : le JSON est illisible a
+# l'oeil, et tout le travail de ce depot consiste a LIRE des journaux. `LOG_FORMAT=` (vide)
+# redonne donc le format texte — Boot choisit l'appender structure seulement si la cle a du
+# contenu (`hasLength` dans LogbackLoggingSystem), donc une valeur vide vaut absence. Le defaut
+# reste `ecs` : c'est ce qu'on veut partout ou une machine lit le journal, et un defaut qui
+# oblige a se souvenir d'activer la bonne chose est un defaut qui ne sert a rien.
+#
+# WHY ecs plutot que logstash ou gelf : ECS place les entrees du MDC a la RACINE de l'objet,
+# donc `correlationId` et `traceId` deviennent des champs de premier niveau, filtrables par
+# `jq 'select(.correlationId == "...")'`. C'est tout l'interet de la tache.
+logging:
+  structured:
+    format:
+      console: ${LOG_FORMAT:ecs}
+
 management:
   endpoints:
     web:
@@ -144,6 +173,35 @@ management:
   endpoint:
     health:
       show-details: always
+      # P11-T6. DEGRADED doit etre DANS cette liste, sinon il est ECARTE de l'agregation :
+      # SimpleStatusAggregator.getAggregateStatus vaut stream().filter(this::contains)
+      # .min(comparator).orElse(UNKNOWN), et `contains` teste l'appartenance a cette liste
+      # (verifie au bytecode). Un statut absent ne fait donc pas descendre le statut global, et
+      # s'il est le seul present le groupe entier devient UNKNOWN. Le defaut de Boot est
+      # [DOWN, OUT_OF_SERVICE, UP, UNKNOWN] : l'ordre ci-dessous ne fait qu'y inserer DEGRADED,
+      # entre OUT_OF_SERVICE et UP — pire que UP, meilleur que hors service. Le mapper HTTP par
+      # defaut ne connait que DOWN et OUT_OF_SERVICE (503), donc DEGRADED reste en 200 : visible,
+      # sans declencher d'automatisme.
+      status:
+        order: DOWN,OUT_OF_SERVICE,DEGRADED,UP,UNKNOWN
+      group:
+        # WHY kafkaBroker dans readiness et JAMAIS dans liveness : liveness fait redemarrer le
+        # conteneur, ce qui n'approche pas un broker mort — et ferait redemarrer les N instances
+        # ensemble, puis se jeter ensemble sur le broker a son retour. readiness se contente de
+        # retirer le service du service, ce qui est exact.
+        #
+        # consumerLag et outbox ne sont dans AUCUN groupe : ils rendent DEGRADED, qui n'est pas
+        # une instruction. Les mettre dans readiness ferait sortir du service un service qui
+        # fonctionne, et le remede (redemarrer) aggraverait les deux pannes.
+        readiness:
+          include: readinessState,kafkaBroker
+  health:
+    # Sans cela, livenessState et readinessState n'existent pas : leurs deux proprietes valent
+    # false par defaut hors Kubernetes (verifie dans les metadonnees), et un groupe qui nomme un
+    # contributeur inexistant EMPECHE le demarrage — management.endpoint.health
+    # .validate-group-membership vaut true par defaut.
+    probes:
+      enabled: true
   metrics:
     tags:
       # WHY un tag par service : les six services exposent les MEMES noms de metriques
@@ -153,3 +211,28 @@ management:
       # management.metrics.tags existe toujours sous Boot 4, donc un MeterRegistryCustomizer qui
       # poserait le meme tag serait une declaration parallele de plus.
       application: ${spring.application.name}
+  tracing:
+    sampling:
+      # 1.0 et non le defaut 0.1 : sur un labo on veut TOUTES les traces. Avec 0,1, neuf
+      # commandes sur dix ne laisseraient aucune trace — et c'est en cherchant celle qui a
+      # echoue qu'on s'en apercevrait. En production ce chiffre est un budget, pas un oubli.
+      probability: ${TRACING_SAMPLING:1.0}
+    # Les deux listes par defaut conviennent et sont laissees telles quelles : on PRODUIT du
+    # W3C (`traceparent`) et on CONSOMME W3C, B3 et B3_MULTI. C'est le `traceparent` produit
+    # ici qui voyage dans les headers Kafka, donc qui relie les six services.
+  opentelemetry:
+    tracing:
+      export:
+        otlp:
+          # Le nom canonique sous Boot 4. L'alias `management.otlp.tracing.endpoint`, que
+          # donnent tous les exemples Boot 3, existe encore et fonctionne — les metadonnees
+          # listent les DEUX familles — mais c'est celui-ci qui est documente desormais.
+          #
+          # Et seulement l'endpoint des TRACES. Surtout pas `management.opentelemetry.otlp.
+          # endpoint`, qui est l'endpoint partage : `management.logging.export.otlp.enabled`
+          # vaut `true` par defaut, donc le poser enverrait aussi tous les logs a Jaeger.
+          endpoint: ${OTLP_TRACES_ENDPOINT:http://127.0.0.1:4318/v1/traces}
+        # 5 s par defaut : un span n'arrive donc dans Jaeger qu'apres ce delai. Une
+        # verification qui regarde tout de suite ne voit rien, et conclut a tort que rien
+        # n'est trace. Baisse ici pour que le labo reponde a la seconde.
+        schedule-delay: ${OTLP_SCHEDULE_DELAY:1s}

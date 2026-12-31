@@ -1,5 +1,6 @@
 package com.formation.eda.analytics.infrastructure.stream;
 
+import com.formation.eda.kafka.observability.LogSafe;
 import com.formation.eda.analytics.domain.OrderLineDemand;
 import com.formation.eda.analytics.domain.StockCheck;
 import com.formation.eda.analytics.domain.StockPosition;

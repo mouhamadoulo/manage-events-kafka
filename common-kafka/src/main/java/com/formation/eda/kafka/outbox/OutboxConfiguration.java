@@ -1,5 +1,7 @@
 package com.formation.eda.kafka.outbox;
 
+import com.formation.eda.kafka.observability.ObservabilityConfiguration;
+import com.formation.eda.kafka.observability.TracePropagation;
 import com.formation.eda.events.EventTypeRegistry;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -10,6 +12,7 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import com.formation.eda.kafka.observability.ProducerFactoryMetrics;
+import com.formation.eda.kafka.observability.TemplateObservability;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.kafka.core.DefaultKafkaProducerFactory;
@@ -41,7 +44,10 @@ import javax.sql.DataSource;
  */
 @Configuration(proxyBeanMethods = false)
 @EnableConfigurationProperties(OutboxProperties.class)
-@Import(PublicationConfiguration.class)
+// ObservabilityConfiguration porte TracePropagation, partagee avec le rejeu depuis la DLT :
+// Spring dedoublonne les @Import, donc l'importer ici ET dans ConsumerReliabilityConfiguration
+// donne le bean une seule fois, quel que soit le sous-ensemble qu'un service importe.
+@Import({PublicationConfiguration.class, ObservabilityConfiguration.class})
 public class OutboxConfiguration {
 
     @Bean
@@ -50,8 +56,9 @@ public class OutboxConfiguration {
     }
 
     @Bean
-    OutboxWriter outboxWriter(OutboxRepository outboxRepository, ObjectMapper objectMapper) {
-        return new OutboxWriter(outboxRepository, objectMapper);
+    OutboxWriter outboxWriter(OutboxRepository outboxRepository, ObjectMapper objectMapper,
+            TracePropagation tracePropagation) {
+        return new OutboxWriter(outboxRepository, objectMapper, tracePropagation);
     }
 
     @Bean
@@ -64,9 +71,11 @@ public class OutboxConfiguration {
     OutboxRowPublisher outboxRowPublisher(OutboxRepository outboxRepository,
                                           EventPublisher eventPublisher,
                                           EventTypeRegistry eventTypeRegistry,
-                                          ObjectMapper objectMapper) {
+                                          ObjectMapper objectMapper,
+                                          TracePropagation tracePropagation) {
         return new TransactionalOutboxRowPublisher(
-                outboxRepository, eventPublisher, eventTypeRegistry, objectMapper);
+                outboxRepository, eventPublisher, eventTypeRegistry, objectMapper,
+                tracePropagation);
     }
 
     /**
@@ -77,7 +86,7 @@ public class OutboxConfiguration {
      */
     @Bean
     OutboxQuarantine outboxQuarantine(OutboxRepository outboxRepository, OutboxProperties properties) {
-        return new OutboxQuarantine(outboxRepository, properties.maxAttempts());
+        return new OutboxQuarantine(outboxRepository, properties);
     }
 
     @Bean
@@ -176,6 +185,7 @@ public class OutboxConfiguration {
     @Bean
     KafkaTemplate<String, Object> outboxKafkaTemplate(ProducerFactory<?, ?> producerFactory,
             ObjectProvider<io.micrometer.core.instrument.MeterRegistry> meterRegistries,
+            ObjectProvider<io.micrometer.observation.ObservationRegistry> observationRegistries,
             @Value("${spring.application.name:eda}") String applicationName) {
         Map<String, Object> configs = new HashMap<>(producerFactory.getConfigurationProperties());
         // Temps d'attente quand le buffer est plein ou que les metadonnees manquent. Defaut 60 s.
@@ -192,7 +202,14 @@ public class OutboxConfiguration {
         // DefaultKafkaProducerFactoryCustomizer qu'a SA fabrique. Mesure avant correction :
         // zero famille kafka_producer_* exposee apres cinq publications reelles.
         ProducerFactoryMetrics.instrument(this.outboxProducerFactory, meterRegistries);
-        return new KafkaTemplate<>(typed(this.outboxProducerFactory));
+        KafkaTemplate<String, Object> template = new KafkaTemplate<>(typed(this.outboxProducerFactory));
+        // WHY ici aussi, et c'est le cablage le PLUS important des trois (P11-T4) : chaque
+        // evenement metier de ce depot passe par l'outbox. Sans observation sur ce template, le
+        // seul chemin de publication du domaine serait le seul a ne poser aucun traceparent, et
+        // la saga n'aurait aucune trace alors que les six services seraient instrumentes.
+        // `spring.kafka.template.observation-enabled` ne vaut que pour le template de Boot.
+        TemplateObservability.enable(template, observationRegistries);
+        return template;
     }
 
     private DefaultKafkaProducerFactory<?, ?> outboxProducerFactory;

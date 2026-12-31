@@ -1,0 +1,59 @@
+# Collecte des six services EDA (P11-T2).
+#
+# WHY host.docker.internal et non un nom de service Docker : les six services Spring tournent
+# sur l'HOTE (./mvnw spring-boot:run ou java -jar), pas dans ce compose. Ils ne sont donc
+# joignables que par l'hote.
+#
+# Et ils ecoutent sur 127.0.0.1 (CLAUDE.md §1), ce qui ferait attendre un echec de collecte
+# depuis un conteneur. Mesure faite avant d'ecrire ce fichier, sur Docker Desktop / Windows :
+# `docker run --add-host=host.docker.internal:host-gateway alpine/curl` rend **200** sur
+# http://host.docker.internal:8091/actuator/health, service lie a 127.0.0.1. La passerelle de
+# Docker Desktop relaie depuis l'hote, donc la connexion arrive bien par le loopback. C'est une
+# propriete de Docker Desktop, pas de Docker : sur un hote Linux, un service lie a 127.0.0.1
+# n'est pas joignable ainsi, et il faudrait soit un reseau host, soit un bind elargi — ce que
+# §1 interdit jusqu'a la phase 12.
+
+global:
+  # 10 s : un labo ou l'on veut voir une rafale de quelques secondes. Trop court pour de la
+  # production (volume de series), trop long pour voir un pic de 2 s.
+  scrape_interval: 10s
+  evaluation_interval: 10s
+  external_labels:
+    env: labo
+
+# Les regles d'alerte (P11-T3). Un repertoire plutot qu'un fichier : une regle ajoutee demain
+# ne demande pas de toucher a ce fichier-ci.
+rule_files:
+  - /etc/prometheus/rules/*.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+
+  - job_name: eda-services
+    metrics_path: /actuator/prometheus
+    # WHY des labels poses ici EN PLUS du tag `application` que chaque service pose lui-meme
+    # (P11-T1) : `instance` vaut host.docker.internal:8091, illisible dans une legende. Les deux
+    # coexistent sans se contredire — si l'un venait a manquer, l'autre le dirait.
+    static_configs:
+      - targets: ["host.docker.internal:8091"]
+        labels: { service: order-service }
+      - targets: ["host.docker.internal:8092"]
+        labels: { service: payment-service }
+      - targets: ["host.docker.internal:8093"]
+        labels: { service: inventory-service }
+      - targets: ["host.docker.internal:8094"]
+        labels: { service: shipping-service }
+      - targets: ["host.docker.internal:8095"]
+        labels: { service: notification-service }
+      - targets: ["host.docker.internal:8096"]
+        labels: { service: analytics-service }
+
+  # Prometheus se collecte lui-meme : sans cela, une collecte qui echoue pour TOUTES les cibles
+  # ne se distingue pas d'un Prometheus arrete.
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

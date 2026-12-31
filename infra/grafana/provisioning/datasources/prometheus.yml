@@ -1,0 +1,19 @@
+# La source de donnees, provisionnee par fichier : un Grafana recree par `down -v` doit revenir
+# identique sans un clic. WHY `http://prometheus:9090` et non localhost : les deux conteneurs
+# partagent le reseau du compose, ou le nom de service est resolu.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    # uid fige : le JSON du dashboard y fait reference. Sans lui Grafana en genere un
+    # aleatoire, et les panneaux s'affichent avec « datasource not found » — provisionnes, donc
+    # sans qu'aucun log ne le signale.
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    jsonData:
+      # Doit correspondre au scrape_interval de prometheus.yml : Grafana s'en sert pour borner
+      # le pas minimal d'une requete de plage. Plus petit, il demanderait des points inexistants.
+      timeInterval: 10s

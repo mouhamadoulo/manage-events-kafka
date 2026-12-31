@@ -1,0 +1,142 @@
+# Tests unitaires des regles d'alerte, joues par `promtool test rules` (P11-T3).
+#
+# WHY des tests plutot qu'une rafale : mesure faite sur l'infra reelle avant d'ecrire ce fichier.
+# 5 000 enregistrements publies dans shop.order.events.v1 ont ete consommes par
+# notification-service en MOINS DE DEUX SECONDES (9 310 msg/s a la publication), et ni la jauge
+# client ni le lag cote broker n'ont montre un seul echantillon non nul :
+# `max_over_time(kafka_consumer_fetch_manager_records_lag[10m])` vaut 0 sur les trois partitions.
+# Avec une collecte toutes les 10 s, un retard plus court que l'intervalle est INVISIBLE, et
+# aucun seuil n'y change rien. Une alerte de lag detecte donc un consumer BLOQUE, jamais une
+# rafale — ce qui fait du `for:` non pas un reglage de confort mais l'enonce des pannes que l'on
+# est capable de voir. D'ou : la mecanique verifiee en vrai (EdaServiceDown, jusqu'a
+# Alertmanager), la logique des regles verifiee ici, sur des series construites.
+
+rule_files:
+  - eda.yml
+
+evaluation_interval: 10s
+
+tests:
+
+  # ---------------------------------------------------------------- lag soutenu
+  - interval: 10s
+    name: un retard soutenu declenche, mais pas avant 30 s
+    input_series:
+      - series: 'kafka_consumer_fetch_manager_records_lag{service="payment-service",topic="shop.order.events.v1",partition="0",application="payment-service"}'
+        values: "150+0x12"
+    alert_rule_test:
+      - eval_time: 20s
+        alertname: EdaConsumerLagHigh
+        exp_alerts: []
+      - eval_time: 40s
+        alertname: EdaConsumerLagHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: payment-service
+              topic: shop.order.events.v1
+            exp_annotations:
+              summary: "payment-service accumule du retard sur shop.order.events.v1"
+              description: "Lag maximal de 150 enregistrements depuis plus de 30 s. Le consumer tourne — sans quoi cette serie n'existerait pas — mais il ne suit pas. A regarder : le temps de traitement du listener, et si des records partent en retry."
+
+  # ---------------------------------------------------------------- lag passager
+  - interval: 10s
+    name: un pic plus court que le for ne declenche jamais
+    input_series:
+      - series: 'kafka_consumer_fetch_manager_records_lag{service="payment-service",topic="shop.order.events.v1",partition="0"}'
+        values: "0 500 500 0 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: EdaConsumerLagHigh
+        exp_alerts: []
+      - eval_time: 70s
+        alertname: EdaConsumerLagHigh
+        exp_alerts: []
+
+  # ------------------------------------------------ le piege des series en double
+  - interval: 10s
+    name: une seule alerte par retard reel, malgre les deux orthographes du topic
+    input_series:
+      # Le MEME retard, expose deux fois : c'est ce que les services publient reellement.
+      # Mesure sur order-service : 54 series de lag pour 27 reelles, 18 couples
+      # (service, topic) pour 9 topics.
+      - series: 'kafka_consumer_fetch_manager_records_lag{service="payment-service",topic="shop.order.events.v1",partition="0"}'
+        values: "150+0x12"
+      - series: 'kafka_consumer_fetch_manager_records_lag{service="payment-service",topic="shop_order_events_v1",partition="0"}'
+        values: "150+0x12"
+    alert_rule_test:
+      - eval_time: 60s
+        alertname: EdaConsumerLagHigh
+        # UNE alerte, pas deux. Sans le filtre sur le point, le meme incident en produirait
+        # deux, differant par la seule orthographe du topic — donc deux groupes Alertmanager,
+        # deux notifications, et un operateur qui cherche un second probleme qui n'existe pas.
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: payment-service
+              topic: shop.order.events.v1
+            exp_annotations:
+              summary: "payment-service accumule du retard sur shop.order.events.v1"
+              description: "Lag maximal de 150 enregistrements depuis plus de 30 s. Le consumer tourne — sans quoi cette serie n'existerait pas — mais il ne suit pas. A regarder : le temps de traitement du listener, et si des records partent en retry."
+
+  - interval: 10s
+    name: agreger sans le topic additionnerait les deux orthographes
+    input_series:
+      # 60 de retard, vu deux fois. Sous le seuil de 100, donc aucune alerte attendue.
+      - series: 'kafka_consumer_fetch_manager_records_lag{service="payment-service",topic="shop.order.events.v1",partition="0"}'
+        values: "60+0x12"
+      - series: 'kafka_consumer_fetch_manager_records_lag{service="payment-service",topic="shop_order_events_v1",partition="0"}'
+        values: "60+0x12"
+    alert_rule_test:
+      # WHY ce test, et la forme exacte de son sabotage : la premiere version de cette puce
+      # affirmait que « sum by (service, topic) compte double ». C'est FAUX, et le test ecrit
+      # pour le prouver est passe vert sous sabotage — les deux orthographes sont deux valeurs
+      # DIFFERENTES du label topic, donc `sum by (..., topic)` ne les additionne jamais. Ce qui
+      # double reellement, c'est le NOMBRE de series (54 pour 27) et donc d'alertes ; la valeur
+      # ne double que si l'agregation laisse tomber le topic, par exemple `sum by (service)`,
+      # auquel cas 60 + 60 = 120 franchit un seuil de 100 pour un retard de 60.
+      - eval_time: 60s
+        alertname: EdaConsumerLagHigh
+        exp_alerts: []
+
+  # ---------------------------------------------------------------- service absent
+  - interval: 10s
+    name: un service qui ne repond plus declenche au bout d'une minute
+    input_series:
+      - series: 'up{job="eda-services",service="inventory-service",instance="host.docker.internal:8093"}'
+        values: "0+0x12"
+    alert_rule_test:
+      - eval_time: 50s
+        alertname: EdaServiceDown
+        exp_alerts: []
+      - eval_time: 70s
+        alertname: EdaServiceDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: eda-services
+              service: inventory-service
+              instance: host.docker.internal:8093
+            exp_annotations:
+              summary: "inventory-service ne repond plus a la collecte"
+              description: "Aucune reponse sur host.docker.internal:8093/actuator/prometheus depuis plus d'une minute. Son lag reel est invisible tant qu'il est absent : il ne se lit qu'au broker (kafka-consumer-groups.sh --describe)."
+
+  # ---------------------------------------------------------------- outbox bloquee
+  - interval: 10s
+    name: une outbox qui ne se vide plus declenche
+    input_series:
+      - series: 'eda_outbox_oldest_unpublished_age_seconds{service="order-service",application="order-service"}'
+        values: "10 30 70 90 110 130 150 160"
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: EdaOutboxStuck
+        exp_alerts: []
+      - eval_time: 80s
+        alertname: EdaOutboxStuck
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: order-service
+            exp_annotations:
+              summary: "order-service n'arrive plus a vider son outbox"
+              description: "La plus ancienne ligne non publiee a 160 s. L'evenement est en base mais pas sur le topic : la transaction metier a reussi et personne en aval ne le sait."
