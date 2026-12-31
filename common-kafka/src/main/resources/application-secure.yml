@@ -44,12 +44,21 @@ spring:
       # Postgres et Grafana (CLAUDE.md §4). Ce qui change en production n'est pas la valeur mais
       # sa provenance.
       #
-      # eda-app est un compte unique pour les six services : il authentifie, mais il ne distingue
-      # personne. P12-T5 l'eclatera en un compte par service, sans quoi aucune ACL ne peut dire
+      # UNE IDENTITE PAR SERVICE (P12-T5). Le defaut est `spring.application.name`, donc ce
+      # fichier unique donne six identites distinctes sans une ligne par service : order-service
+      # s'authentifie comme `order-service`, et les ACLs du broker peuvent enfin dire
       # « payment-service n'ecrit pas dans shop.inventory.events.v1 ».
+      #
+      # WHY le compte `eda-app` de P12-T4 survit, sans aucune ACL : s'en servir authentifie
+      # parfaitement et fait refuser chaque operation. C'est la demonstration la plus courte de
+      # la difference entre authentification et autorisation — repondre « qui es-tu » ne repond
+      # jamais « as-tu le droit ».
+      #
+      # Le mot de passe, lui, reste commun : en labo, ce qui s'apprend est le cloisonnement par
+      # IDENTITE, pas la gestion de six secrets. En production, un secret par identite.
       sasl.jaas.config: >-
         org.apache.kafka.common.security.scram.ScramLoginModule required
-        username="${KAFKA_APP_USER:eda-app}"
+        username="${KAFKA_APP_USER:${spring.application.name}}"
         password="${KAFKA_APP_PASSWORD:labo-app-scram}";
 
   # --- analytics-service -------------------------------------------------------------------
@@ -69,5 +78,5 @@ spring:
             ssl.truststore.type: PKCS12
             sasl.jaas.config: >-
               org.apache.kafka.common.security.scram.ScramLoginModule required
-              username="${KAFKA_APP_USER:eda-app}"
+              username="${KAFKA_APP_USER:${spring.application.name}}"
               password="${KAFKA_APP_PASSWORD:labo-app-scram}";

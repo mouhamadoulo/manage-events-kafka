@@ -35,15 +35,49 @@ if [ ! -f "$DONNEES/meta.properties" ]; then
   # acceptable pour un labo qui ne sort pas du poste, inacceptable ailleurs (un /proc/<pid>/cmdline
   # est lisible par tout le conteneur). En production, les credentials s'amorcent une fois, hors
   # du demarrage, et le fichier de mots de passe vient d'un gestionnaire de secrets.
+  #
+  # UNE IDENTITE PAR SERVICE (P12-T5). eda-app reste, pour que le profil de P12-T4 continue de
+  # fonctionner tel quel, mais il n'a plus aucune ACL : un client qui s'en sert s'authentifie et
+  # se fait refuser chaque operation — ce qui est la meilleure demonstration de la difference
+  # entre authentification et autorisation.
+  declare -a SCRAM=("--add-scram" "SCRAM-SHA-512=[name=admin,password=${KAFKA_ADMIN_PASSWORD}]")
+  SCRAM+=("--add-scram" "SCRAM-SHA-512=[name=eda-app,password=${KAFKA_APP_PASSWORD}]")
+  for service in order-service payment-service inventory-service \
+                 shipping-service notification-service analytics-service; do
+    SCRAM+=("--add-scram" "SCRAM-SHA-512=[name=${service},password=${KAFKA_APP_PASSWORD}]")
+  done
+
   /opt/kafka/bin/kafka-storage.sh format \
     --cluster-id "$CLUSTER_ID" \
     --config "$CONFIG" \
-    --add-scram "SCRAM-SHA-512=[name=admin,password=${KAFKA_ADMIN_PASSWORD}]" \
-    --add-scram "SCRAM-SHA-512=[name=eda-app,password=${KAFKA_APP_PASSWORD}]"
+    "${SCRAM[@]}"
 else
   echo "===> Stockage deja formate : les credentials SCRAM sont dans les metadonnees existantes"
-  echo "     (changer un mot de passe demande donc kafka-configs --alter, ou un volume neuf)"
+  echo "     Changer la LISTE des comptes demande donc un volume neuf :"
+  echo "       docker compose -f infra/docker-compose.yml --profile secure down -v kafka-secure"
+  echo "     (changer un seul mot de passe se fait a chaud par kafka-configs --alter)"
 fi
+
+#
+# Depuis P12-T5 le listener du controleur est en mTLS, donc le healthcheck ne peut plus le sonder
+# en clair. Le symptome d'un client en clair sur un port TLS merite d'etre connu : l'admin client
+# lit l'en-tete de l'enregistrement TLS comme une taille de reponse Kafka et tente d'allouer ce
+# nombre d'octets — `OutOfMemoryError: Java heap space`, qui ne nomme ni TLS ni le port.
+#
+# WHY un fichier et non des credentials : le controleur s'authentifie par CERTIFICAT, donc la
+# sonde reutilise les magasins deja montes et n'introduit aucun secret de plus.
+CLIENT=/tmp/controller-client.properties
+cat > "$CLIENT" <<PROPS
+security.protocol=SSL
+ssl.keystore.location=/etc/kafka/secrets/kafka.keystore.p12
+ssl.keystore.password=${KAFKA_SSL_PASSWORD}
+ssl.key.password=${KAFKA_SSL_PASSWORD}
+ssl.keystore.type=PKCS12
+ssl.truststore.location=/etc/kafka/secrets/kafka.truststore.p12
+ssl.truststore.password=${KAFKA_SSL_PASSWORD}
+ssl.truststore.type=PKCS12
+PROPS
+chmod 600 "$CLIENT"
 
 echo "===> Demarrage du broker"
 exec /opt/kafka/bin/kafka-server-start.sh "$CONFIG"

@@ -112,11 +112,13 @@ services:
       - kafka-secure-data:/var/lib/kafka/data
     entrypoint: ["/bin/bash", "/etc/kafka/secure/entrypoint.sh"]
     healthcheck:
-      # Le test passe par le listener CONTROLLER, en PLAINTEXT et interne au conteneur : sonder un
-      # listener SASL_SSL demanderait de poser un fichier de proprietes client dans l'image, donc
-      # un second jeu de credentials pour mesurer la sante. Un controleur qui repond prouve que le
-      # broker a demarre ; qu'il accepte une authentification se verifie par les clients.
-      test: ["CMD", "/opt/kafka/bin/kafka-metadata-quorum.sh", "--bootstrap-controller", "localhost:9093", "describe", "--status"]
+      # Le test passe par le listener CONTROLLER, interne au conteneur. Depuis P12-T5 celui-ci
+      # est en mTLS — il lui fallait une identite, l'authorizer refusant `User:ANONYMOUS` — donc
+      # la sonde presente le certificat du broker, par le fichier que l'entrypoint ecrit. Aucun
+      # credential de plus : le controleur s'authentifie par certificat, pas par mot de passe.
+      # Un controleur qui repond prouve que le broker a demarre ; qu'il accepte une
+      # authentification SCRAM, et que les ACLs sont justes, se verifie par les clients.
+      test: ["CMD", "/opt/kafka/bin/kafka-metadata-quorum.sh", "--bootstrap-controller", "localhost:9093", "--command-config", "/tmp/controller-client.properties", "describe", "--status"]
       interval: 10s
       timeout: 10s
       retries: 15

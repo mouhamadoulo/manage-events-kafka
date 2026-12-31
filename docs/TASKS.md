@@ -33,9 +33,9 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 9 | Kafka Streams | 10 | 10 | **terminée** |
 | 10 | Stratégie de test | 7 | 7 | **terminée** |
 | 11 | Observabilité & exploitation | 8 | 8 | **terminée** |
-| 12 | Prod-readiness & sécurité | 9 | 4 | **en cours** |
+| 12 | Prod-readiness & sécurité | 9 | 5 | **en cours** |
 | 13 | Synthèse & restitution | 5 | 0 | à faire |
-| | **Total** | **108** | **98** | |
+| | **Total** | **108** | **99** | |
 
 ---
 
@@ -3700,7 +3700,49 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       `shop.inventory.events.v1` » — c'est l'objet de P12-T5.
       Commits [0ec568c] et [64b9ef7].
       [ADR-009](adr/ADR-009-authentification-et-chiffrement.md).
-- [ ] **P12-T5** ACLs par service : chaque service n'écrit que sur ses topics.
+- [x] **P12-T5** ACLs par service : chaque service n'écrit que sur ses topics. *(2026-12-31)*
+      `StandardAuthorizer` de KRaft — les ACLs vivent dans le log de métadonnées, aucun stockage
+      externe. Huit identités SCRAM amorcées au formatage (`admin`, `eda-app`, et une par service),
+      le profil Spring dérivant l'utilisateur de `spring.application.name` : un fichier unique,
+      six identités. 84 liaisons d'ACL posées par `infra/secure/create-acls.{sh,ps1}`.
+
+      *Vérif — la même identité, quatre topics, trois réponses* (shipping-service, mesure au
+      broker) : son propre topic **ACCEPTÉ**, le topic principal de order **REFUSÉ** (il ne fait
+      que le consommer), la DLT de order **ACCEPTÉE** (il doit pouvoir y envoyer ses échecs), le
+      topic de analytics **REFUSÉ**. Et `order-service` : `shop.order.events.v1` accepté,
+      `shop.inventory.events.v1` refusé. `notification-service`, qui porte `/admin/dlt/replay` :
+      sa propre DLT lisible, `shop.payment.events.v1.dlt` **refusée** — l'endpoint prend son topic
+      en paramètre et n'en validait que la *forme*, c'est le broker qui le ramène à son périmètre.
+      Enfin `eda-app`, authentifié et sans aucune ACL : **refusé partout**, démonstration la plus
+      courte de la différence entre authentification et autorisation.
+
+      *Vérif — la saga tourne sous ACLs* : six services démarrés en profil `lab,secure`, **zéro**
+      `AuthorizationException`. Saga de compensation complète observée de bout en bout (paiement
+      autorisé → stock indisponible → `OrderCancelled` → remboursement confirmé), donc quatre
+      services écrivant chacun son topic. `analytics-service` : moteur Streams `RUNNING`, **7**
+      topics internes créés sous ACL préfixée par `application.id`, **7** alertes de fraude
+      publiées. *Reste non vérifié de bout en bout* : l'écriture de `shipping-service` par un
+      `StockReserved` réel, l'outbox d'`inventory-service` portant 1 843 lignes bloquées depuis
+      le 30/12 (condition d'environnement antérieure à cette tâche) — son droit d'écriture est en
+      revanche mesuré directement ci-dessus.
+
+      *Vérif — le listener du contrôleur a une identité* : en PLAINTEXT il authentifiait comme
+      `User:ANONYMOUS`, et en faire un super-utilisateur aurait annulé la tâche. Passé en mTLS, son
+      principal devient le **sujet complet** du certificat. Écrire `User:CN=localhost` fait refuser
+      au broker l'accès à lui-même (`ClusterAuthorizationException ... needs CLUSTER_ACTION`, en
+      boucle, puis sortie en code 1), sans que le message ne nomme ni le principal attendu ni celui
+      qui a été calculé.
+
+      *Garde-fou* : `SecureAclsWiringTest`, 8 tests, la matrice étant **dérivée des sources Java et
+      des `application.yml`** et comparée au script dans les deux sens — une ACL en trop élargit en
+      silence, une ACL manquante ne se voit qu'au premier usage du droit. **10 sabotages → 10
+      attrapés**, rapports FRAIS, témoin et contrôle final verts. Le onzième n'existe pas : le
+      sabotage du script PowerShell est d'abord passé au **vert**, l'en-tête du fichier citant
+      `shop.fraud.events.v1` pour raconter une divergence passée — le garde-fou gardait sa propre
+      documentation, quatrième occurrence de ce défaut après P11-T3, P11-T4 et P11-T6.
+      *Limite assumée* : un seul mot de passe pour les six comptes — ce qui s'apprend ici est le
+      cloisonnement par identité, pas la gestion de six secrets.
+      [ADR-010](adr/ADR-010-acls-par-service.md).
 - [ ] **P12-T6** Multi-broker (3 nœuds KRaft), `replication.factor=3`, `min.insync.replicas=2`.
       *Vérif* : tuer un broker, le cluster reste disponible.
 - [ ] **P12-T7** `docs/patterns/12-prod-readiness.md`.

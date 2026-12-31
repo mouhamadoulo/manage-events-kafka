@@ -33,7 +33,7 @@ controller.quorum.voters=1@localhost:9093
 # retire donc rien, il ferme seulement ce qui n'avait aucune raison d'etre ouvert.
 listeners=CONTROLLER://localhost:9093,INTERNAL://0.0.0.0:19094,EXTERNAL://0.0.0.0:9094
 advertised.listeners=INTERNAL://kafka-secure:19094,EXTERNAL://localhost:9094
-listener.security.protocol.map=CONTROLLER:PLAINTEXT,INTERNAL:SASL_SSL,EXTERNAL:SASL_SSL
+listener.security.protocol.map=CONTROLLER:SSL,INTERNAL:SASL_SSL,EXTERNAL:SASL_SSL
 inter.broker.listener.name=INTERNAL
 controller.listener.names=CONTROLLER
 
@@ -62,7 +62,19 @@ ssl.truststore.type=PKCS12
 # Pas d'authentification par certificat client : l'identite vient de SCRAM. Mettre "required"
 # ajouterait une seconde identite, qui ne porterait pas le meme nom que la premiere — et c'est
 # le nom SCRAM que liront les ACLs de P12-T5.
+# Le defaut, pour les listeners CLIENTS : ils prouvent leur identite par SCRAM, pas par un
+# certificat. Demander les deux reviendrait a distribuer une paire de cles par service en plus
+# du mot de passe, sans rien autoriser de plus.
 ssl.client.auth=none
+
+# ... MAIS le listener du controleur, lui, exige un certificat (P12-T5). C'est ce qui lui donne
+# WHY: une IDENTITE. Il etait en PLAINTEXT, donc son principal etait `User:ANONYMOUS` — et des
+# qu'un authorizer existe, il faut decider ce qu'ANONYMOUS a le droit de faire. En faire un
+# super-utilisateur serait le plus court chemin pour annuler toute la tache : n'importe quel
+# processus du conteneur joignant ce port deviendrait administrateur du cluster. En mTLS, le
+# broker se presente avec le certificat qu'il a deja, et son principal devient le DN du
+# certificat, seul nom ajoute aux super.users.
+listener.name.controller.ssl.client.auth=required
 # Le broker verifie le nom d'hote de ses PAIRS sur le listener inter-broker. Defaut vide cote
 # broker, https cote client : laisser vide ici reviendrait a accepter n'importe quel certificat
 # signe par l'autorite, ce qui est exactement ce qu'un certificat de labo est le plus susceptible
@@ -85,3 +97,38 @@ share.coordinator.state.topic.replication.factor=1
 share.coordinator.state.topic.min.isr=1
 group.initial.rebalance.delay.ms=0
 auto.create.topics.enable=false
+
+#
+# ---------------------------------------------------------------------------------------------
+# AUTORISATION (P12-T5)
+# ---------------------------------------------------------------------------------------------
+#
+# WHY: sans authorizer, SCRAM ne fait que repondre « qui es-tu » — et tout le monde peut tout.
+# Le StandardAuthorizer de KRaft garde ses ACLs dans le log de metadonnees, donc aucun stockage
+# externe et aucune dependance a ZooKeeper.
+authorizer.class.name=org.apache.kafka.metadata.authorizer.StandardAuthorizer
+
+# WHY: la valeur par DEFAUT est `true`, et elle est un piege a deux detentes. Un cluster dont
+# aucune ACL n'a encore ete posee se comporte alors exactement comme un cluster sans authorizer,
+# donc « j'ai active l'authorizer » et « mes clients sont cloisonnes » paraissent la meme chose ;
+# et la regle est evaluee PAR RESSOURCE, donc le jour ou une seule ACL est posee sur un topic,
+# ce topic devient le seul protege pendant que tous les autres restent ouverts. Autrement dit le
+# defaut ne s'eteint pas quand on commence a s'en servir : il reste, et il ne couvre plus que ce
+# qu'on a oublie.
+allow.everyone.if.no.acl.found=false
+
+# WHY: deux identites seulement. `admin`, qui pose les ACLs et sert d'echappatoire d'exploitation
+# — un cluster ou PERSONNE ne peut plus rien est un cluster perdu. Et le principal que le broker
+# se voit attribuer quand il se connecte a son propre controleur en mTLS : sans lui, le quorum ne
+# se forme pas, et le broker ne demarre pas du tout.
+#
+# WHY le DN ENTIER : un principal mTLS n'est pas le CN, c'est le sujet complet du certificat au
+# format RFC 2253. Ecrire `User:CN=localhost` compile, demarre, et le broker se refuse l'acces a
+# lui-meme : `ClusterAuthorizationException ... needs CLUSTER_ACTION permission`, en boucle, puis
+# le conteneur sort en code 1. Le message ne nomme pas le principal attendu ni celui qui a ete
+# calcule, donc rien n'indique que le nom est seulement INCOMPLET — on soupconne la poignee de
+# main TLS, qui a pourtant parfaitement reussi (`securityProtocol=SSL` dans la trace).
+# L'alternative serait `ssl.principal.mapping.rules`, qui reduirait le DN a son CN ; ecrire le DN
+# tel quel est plus verbeux mais montre ce que mTLS donne vraiment comme identite.
+# Le separateur est le point-virgule, justement parce qu'un DN contient des virgules.
+super.users=User:admin;User:CN=localhost,OU=labo,O=manage-events-kafka,C=FR
