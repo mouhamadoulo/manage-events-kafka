@@ -3487,6 +3487,7 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
 
       *Vérif* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules,
       **4 min 31**, **635 tests unitaires** et **179 d'intégration**, 0 échec, rapports tous frais.
+      Commit [b58a20e].
 - [ ] **P12-T2** Compaction : log compacté pour l'event store et les KTable, rétention pour le reste.
 - [ ] **P12-T3** Rebalancing : stratégie cooperative-sticky, `max.poll.interval.ms` vs durée de traitement.
       *Vérif* : expérience de rebalancing sous charge.
