@@ -52,3 +52,7 @@ replay_pid*
 
 # Données Docker montées localement
 infra/data/
+
+# Certificats du profil securise (P12-T4) : regenerables par infra/secure/generate-certs.{sh,ps1}.
+# Jamais commites, meme en labo — une cle privee dans un depot est une habitude, pas un incident.
+infra/secure/certs/

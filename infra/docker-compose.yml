@@ -73,6 +73,55 @@ services:
       retries: 15
       start_period: 20s
 
+  # --- Profil securise (P12-T4) -------------------------------------------------
+  # Ne demarre QU'AVEC --profile secure. Le broker en clair ci-dessus reste le defaut, pour que
+  # §3 de CLAUDE.md continue de marcher sans option : les deux brokers coexistent sur des ports
+  # differents, ce qui permet de comparer un client authentifie et un client qui ne l'est pas.
+  #
+  #   infra/secure/generate-certs.sh                               (une fois)
+  #   docker compose -f infra/docker-compose.yml --profile secure up -d kafka-secure
+  #
+  # Ce que ce profil montre, et que le broker en clair ne peut pas montrer : une identite par
+  # client (SCRAM), un transport chiffre (TLS), et le fait qu'un client sans credential est
+  # refuse par le broker et non par le reseau.
+  kafka-secure:
+    image: apache/kafka:4.4.0
+    container_name: kafka-secure
+    profiles: ["secure"]
+    ports:
+      # Un seul port publie, et toujours sur 127.0.0.1 : l'authentification ne remplace pas le
+      # bind loopback, elle s'y ajoute. Un port SASL_SSL ouvert au reseau local resterait une
+      # surface d'attaque — par force brute sur SCRAM, et par tout ce que le broker expose avant
+      # authentification (versions d'API, ce qui suffit a l'identifier).
+      - "127.0.0.1:9094:9094"
+    environment:
+      CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw
+      # Mots de passe de LABORATOIRE, en clair ici comme ceux de Postgres et de Grafana. Ce qui
+      # change par rapport a un vrai deploiement n'est pas leur valeur mais leur provenance : ici
+      # le compose, la un gestionnaire de secrets. L'entrypoint les lit dans l'environnement et
+      # les substitue dans le gabarit, pour qu'aucun ne soit ecrit dans le depot.
+      KAFKA_ADMIN_PASSWORD: ${KAFKA_ADMIN_PASSWORD:-labo-admin-scram}
+      KAFKA_APP_PASSWORD: ${KAFKA_APP_PASSWORD:-labo-app-scram}
+      KAFKA_SSL_PASSWORD: ${TLS_PASSWORD:-labo-kafka-tls}
+    volumes:
+      - ./secure/server.properties.template:/etc/kafka/secure/server.properties.template:ro
+      - ./secure/entrypoint.sh:/etc/kafka/secure/entrypoint.sh:ro
+      # Les magasins ne sont pas dans le depot : generate-certs.{sh,ps1} les produit ici.
+      - ./secure/certs/kafka.keystore.p12:/etc/kafka/secrets/kafka.keystore.p12:ro
+      - ./secure/certs/kafka.truststore.p12:/etc/kafka/secrets/kafka.truststore.p12:ro
+      - kafka-secure-data:/var/lib/kafka/data
+    entrypoint: ["/bin/bash", "/etc/kafka/secure/entrypoint.sh"]
+    healthcheck:
+      # Le test passe par le listener CONTROLLER, en PLAINTEXT et interne au conteneur : sonder un
+      # listener SASL_SSL demanderait de poser un fichier de proprietes client dans l'image, donc
+      # un second jeu de credentials pour mesurer la sante. Un controleur qui repond prouve que le
+      # broker a demarre ; qu'il accepte une authentification se verifie par les clients.
+      test: ["CMD", "/opt/kafka/bin/kafka-metadata-quorum.sh", "--bootstrap-controller", "localhost:9093", "describe", "--status"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+      start_period: 20s
+
   schema-registry:
     image: confluentinc/cp-schema-registry:8.4.1
     container_name: schema-registry
@@ -254,6 +303,7 @@ services:
 
 volumes:
   kafka-data:
+  kafka-secure-data:
   postgres-data:
   prometheus-data:
   grafana-data:

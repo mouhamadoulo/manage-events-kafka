@@ -9,6 +9,14 @@ $Container = if ($env:KAFKA_CONTAINER) { $env:KAFKA_CONTAINER } else { 'kafka' }
 $Bootstrap = if ($env:KAFKA_BOOTSTRAP) { $env:KAFKA_BOOTSTRAP } else { 'localhost:19092' }
 $Kt = '/opt/kafka/bin/kafka-topics.sh'
 
+# Un broker authentifie exige un fichier de proprietes client (P12-T4) ; le broker en clair le
+# refuse. D'ou un tableau vide par defaut plutot qu'une chaine vide : « --command-config '' »
+# ferait echouer la commande sur un fichier introuvable.
+#   $env:KAFKA_CONTAINER = 'kafka-secure'
+#   $env:KAFKA_BOOTSTRAP = 'localhost:9094'
+#   $env:KAFKA_COMMAND_CONFIG = '/tmp/app.properties'
+$Auth = if ($env:KAFKA_COMMAND_CONFIG) { @('--command-config', $env:KAFKA_COMMAND_CONFIG) } else { @() }
+
 $OneDay = 86400000
 $SevenDays = 604800000
 $ThirtyDays = 2592000000
@@ -32,7 +40,7 @@ function New-KafkaTopic {
 
     Write-Host "  -> $Name ($Partitions p, $Policy)"
     $args = @('exec', '-i', $Container, $Kt,
-              '--bootstrap-server', $Bootstrap,
+              '--bootstrap-server', $Bootstrap) + $Auth + @(
               '--create', '--if-not-exists',
               '--topic', $Name,
               '--partitions', $Partitions,
@@ -101,4 +109,4 @@ foreach ($base in @('shop.order.events.v1', 'shop.payment.events.v1', 'shop.inve
 
 Write-Host ''
 Write-Host 'Topics existants :'
-& docker exec -i $Container $Kt --bootstrap-server $Bootstrap --list | Sort-Object
+& docker (@('exec', '-i', $Container, $Kt, '--bootstrap-server', $Bootstrap) + $Auth + @('--list')) | Sort-Object

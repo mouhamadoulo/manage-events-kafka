@@ -15,6 +15,16 @@ CONTAINER="${KAFKA_CONTAINER:-kafka}"
 BOOTSTRAP="${KAFKA_BOOTSTRAP:-localhost:19092}"
 KT="/opt/kafka/bin/kafka-topics.sh"
 
+# Un broker authentifie exige un fichier de proprietes client (P12-T4) ; le broker en clair le
+# refuse. D'ou un tableau vide par defaut plutot qu'une chaine vide : « --command-config "" »
+# ferait echouer la commande sur un fichier introuvable.
+#   KAFKA_CONTAINER=kafka-secure KAFKA_BOOTSTRAP=localhost:9094 \
+#     KAFKA_COMMAND_CONFIG=/tmp/app.properties bash infra/topics/create-topics.sh
+declare -a AUTH=()
+if [[ -n "${KAFKA_COMMAND_CONFIG:-}" ]]; then
+  AUTH=("--command-config" "${KAFKA_COMMAND_CONFIG}")
+fi
+
 # create_topic <nom> <partitions> <politique> [retention_ms]
 create_topic() {
   local name="$1" partitions="$2" policy="$3" retention="${4:-}"
@@ -30,6 +40,7 @@ create_topic() {
   echo "  -> ${name} (${partitions}p, ${policy})"
   docker exec -i "${CONTAINER}" "${KT}" \
     --bootstrap-server "${BOOTSTRAP}" \
+    ${AUTH[@]+"${AUTH[@]}"} \
     --create --if-not-exists \
     --topic "${name}" \
     --partitions "${partitions}" \
@@ -97,4 +108,4 @@ done
 
 echo
 echo "Topics existants :"
-docker exec -i "${CONTAINER}" "${KT}" --bootstrap-server "${BOOTSTRAP}" --list | sort
+docker exec -i "${CONTAINER}" "${KT}" --bootstrap-server "${BOOTSTRAP}" ${AUTH[@]+"${AUTH[@]}"} --list | sort

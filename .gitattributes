@@ -1,0 +1,13 @@
+# Fins de ligne — voir CLAUDE.md §5 : elles different d'un fichier a l'autre dans ce depot, et
+# core.autocrlf=true ne normalise que ce qui entre dans l'index, pas la copie de travail.
+#
+# Un script MONTE DANS UN CONTENEUR doit etre en LF : avec un CRLF, le noyau Linux cherche
+# l'interpreteur « /usr/bin/env bash\r » et repond « no such file or directory » — un message qui
+# designe l'interpreteur, jamais les fins de ligne, donc on verifie le shebang, le chemin, les
+# droits, le montage, et jamais la seule chose qui cloche.
+*.sh text eol=lf
+
+# Les magasins de cles sont binaires. Sans cette ligne, une normalisation les corromprait
+# silencieusement (et ils ne sont pas commites, mais la regle doit survivre a ce choix).
+*.p12 binary
+*.jks binary

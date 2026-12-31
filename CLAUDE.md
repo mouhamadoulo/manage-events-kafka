@@ -40,7 +40,7 @@ Versions vérifiées sur Maven Central / Docker Hub le **2026-11-21**. Ne pas le
 - **Saga chorégraphiée**, pas d'orchestrateur central (pas de Camunda / Temporal).
 - **Outbox transactionnel** pour toute publication issue d'un changement d'état en base.
 - Projet **Maven multi-module**, un module = un service déployable.
-- **Tout port est lié à `127.0.0.1`** — ceux publiés par Docker *et* ceux des services Spring (`server.address`, surchargeable par `SERVER_ADDRESS`). Spring Boot écoute par défaut sur `0.0.0.0` : la règle ne tenait donc que pour Docker jusqu'en P4-T7, alors que `POST /orders`, `/lab/producer/*` et `/admin/dlt/replay` écrivent tous dans des topics métier sans authentification. L'infra locale est entièrement en PLAINTEXT, sans authentification, et Kafka UI tourne avec `DYNAMIC_CONFIG_ENABLED`. Sans bind loopback, n'importe quelle machine du réseau local pourrait lire et écrire dans les topics. Ne jamais republier un port sur `0.0.0.0` — l'authentification arrive en phase 12.
+- **Tout port est lié à `127.0.0.1`** — ceux publiés par Docker *et* ceux des services Spring (`server.address`, surchargeable par `SERVER_ADDRESS`). Spring Boot écoute par défaut sur `0.0.0.0` : la règle ne tenait donc que pour Docker jusqu'en P4-T7, alors que `POST /orders`, `/lab/producer/*` et `/admin/dlt/replay` écrivent tous dans des topics métier sans authentification. L'infra locale est entièrement en PLAINTEXT, sans authentification, et Kafka UI tourne avec `DYNAMIC_CONFIG_ENABLED`. Sans bind loopback, n'importe quelle machine du réseau local pourrait lire et écrire dans les topics. Ne jamais republier un port sur `0.0.0.0`. Depuis P12-T4 le profil Compose `secure` offre un broker authentifie (`kafka-secure`, SASL/SCRAM-SHA-512 + TLS, `127.0.0.1:9094`), mais cela ne change rien a la regle : son port est lie au loopback lui aussi, l'authentification s'ajoutant au bind et ne le remplacant pas. Le broker par defaut reste en PLAINTEXT.
 
 ---
 
@@ -59,6 +59,8 @@ manage-events-kafka/
 ├── analytics-service/         # Kafka Streams : agrégations fenêtrées, détection d'anomalies (greffe projet 3)
 ├── infra/
 │   ├── docker-compose.yml     # kafka, schema-registry, kafka-ui, postgres
+│   ├── secure/                # profil `secure` : gabarit du broker SASL_SSL, point d'entrée,
+│   │                          #   génération des certificats (certs/ ignoré par git)
 │   └── topics/                # scripts de création de topics (partitions, réplication, compaction)
 └── docs/
     ├── TASKS.md               # suivi d'avancement — SOURCE DE VÉRITÉ
@@ -92,6 +94,20 @@ manage-events-kafka/
 docker compose -f infra/docker-compose.yml up -d
 docker compose -f infra/docker-compose.yml ps
 docker compose -f infra/docker-compose.yml down -v
+```
+
+Profil securise (P12-T4) — broker authentifie en plus de celui en clair :
+
+```powershell
+./infra/secure/generate-certs.ps1
+```
+
+```powershell
+docker compose -f infra/docker-compose.yml --profile secure up -d kafka-secure
+```
+
+```powershell
+./mvnw -pl order-service spring-boot:run "-Dspring-boot.run.profiles=lab,secure"
 ```
 
 ```powershell
@@ -141,6 +157,7 @@ docker exec -it kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-serve
 | Service | URL |
 |---|---|
 | Kafka broker | `localhost:9092` |
+| Kafka broker authentifie (profil `secure`) | `localhost:9094` — SASL_SSL, SCRAM-SHA-512 |
 | Schema Registry | http://localhost:8081 |
 | Kafka UI | http://localhost:8080 |
 | order-service | http://localhost:8091 |

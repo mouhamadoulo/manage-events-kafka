@@ -33,9 +33,9 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 9 | Kafka Streams | 10 | 10 | **terminée** |
 | 10 | Stratégie de test | 7 | 7 | **terminée** |
 | 11 | Observabilité & exploitation | 8 | 8 | **terminée** |
-| 12 | Prod-readiness & sécurité | 9 | 3 | **en cours** |
+| 12 | Prod-readiness & sécurité | 9 | 4 | **en cours** |
 | 13 | Synthèse & restitution | 5 | 0 | à faire |
-| | **Total** | **108** | **97** | |
+| | **Total** | **108** | **98** | |
 
 ---
 
@@ -3636,7 +3636,62 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       **7 sabotages → 7 échecs**, un test en échec chacun, rapports d'âge 0 s, témoin et contrôle
       final verts. [ADR-008](adr/ADR-008-rebalancing-et-budget-de-poll.md).
       Commit [762dcc6].
-- [ ] **P12-T4** SASL/SCRAM + TLS dans un profil compose dédié.
+- [x] **P12-T4** SASL/SCRAM + TLS dans un profil compose dédié. *(2026-12-31)*
+      Un profil Compose `secure` monte un second broker, `kafka-secure`, sur `127.0.0.1:9094`.
+      Le broker en clair reste le défaut : §3 continue de marcher sans option, et les deux
+      coexistent, ce qui permet de comparer un client authentifié et un client qui ne l'est pas
+      sans rien redémarrer. Trois listeners : `CONTROLLER` en PLAINTEXT (quorum mono-nœud, jamais
+      publié), `INTERNAL` et `EXTERNAL` en `SASL_SSL`, mécanisme `SCRAM-SHA-512`.
+      *Amorçage* : les credentials sont écrits dans le log de métadonnées **au formatage**, par
+      `kafka-storage format --add-scram`. L'image `apache/kafka:4.4.0` n'expose cette option par
+      aucune variable (son formatage passe par `KafkaDockerWrapper setup`), d'où un point d'entrée
+      à nous — `infra/secure/entrypoint.sh` — qui substitue les mots de passe dans un gabarit,
+      formate au premier démarrage seulement, puis lance le serveur. Vérifié dans les métadonnées :
+      `UserScramCredentialRecord(name='admin', mechanism=2, salt=…, storedKey=…, serverKey=…,
+      iterations=4096)`. Le mot de passe lui-même n'est jamais stocké.
+      *Certificats* : `infra/secure/generate-certs.{sh,ps1}`, `keytool` seul (pas d'openssl) —
+      autorité auto-signée, certificat serveur signé par elle, SAN `localhost`, `kafka-secure`,
+      `127.0.0.1`, magasin de confiance ne contenant que cette autorité. `infra/secure/certs/`
+      est dans `.gitignore` : 3 magasins sur le disque, **0 vu par git**
+      (`git check-ignore -v` → `.gitignore:58`).
+      *Profil client* : **un seul** `application-secure.yml`, dans `common-kafka`, que les six
+      services ont au classpath — vérifié présent dans le jar et chargé à l'exécution. Six copies
+      auraient divergé comme les deux scripts de topics en P12-T2, et le service oublié serait
+      celui qui parlerait en clair à un broker qui exige SASL. Le binder Kafka Streams a sa propre
+      branche dans ce même fichier : il ne lit pas `spring.kafka.*`.
+      *Vérif — cinq accès au listener* : sur les cinq façons de se présenter, **une seule réussit**
+      (SASL_SSL + `eda-app`), et **une seule des quatre autres nomme sa cause** —
+      `SaslAuthenticationException: Authentication failed during authentication due to invalid
+      credentials with SASL mechanism SCRAM-SHA-512`, pour le mauvais mot de passe. Les deux
+      erreurs de protocole rendent `TimeoutException: The AdminClient thread has exited`, soit le
+      symptôme d'un broker absent ; l'absence de magasin de confiance rend
+      `SSLHandshakeException: (certificate_unknown) PKIX path building failed`. L'identité et le
+      transport sont indépendants, et se tromper de protocole est **muet**.
+      *Vérif — bout en bout* : `order-service` en `lab,secure` → `POST /orders` **202 en 197 ms**,
+      puis l'`OrderPlaced` relu **au broker sécurisé** avec un credential SCRAM. Configuration
+      effective au journal : `bootstrap.servers = [localhost:9094]`,
+      `security.protocol = SASL_SSL`, `sasl.mechanism = SCRAM-SHA-512`, magasin de confiance posé
+      sur les **27** `ConsumerConfig` (9 topics × concurrency 3) et sur l'`AdminClient` de
+      l'indicateur de santé. La fabrique de l'outbox, construite par `new`, sort en
+      `order-service-outbox-1 SASL_SSL SCRAM-SHA-512` : **les propriétés voyagent** dans
+      `getConfigurationProperties()`, contrairement aux objets (métriques P11-T1, observation
+      P11-T4).
+      *Vérif — scripts de topics* : `infra/topics/create-topics.{sh,ps1}` acceptent désormais
+      `KAFKA_COMMAND_CONFIG`, donc **une seule** déclaration de topics amorce les deux brokers.
+      Les 22 topics créés sur le broker authentifié par le script existant.
+      *Garde-fou* : `SecureProfileWiringTest`, **9 tests** dérivés des fichiers —
+      **10 sabotages → 10 échecs**, un test en échec chacun (deux pour celui qui touche les deux
+      branches), rapports d'âge 0 s marqués FRAIS, témoin et contrôle final verts. Les assertions
+      sur le `.properties` passent par la **clé exacte en début de ligne**, pas par une
+      sous-chaîne : `contains("ssl.enabled.protocols=TLSv1.3")` serait satisfait par un commentaire
+      qui cite le réglage — défaut déjà payé trois fois (P11-T3, P11-T4, P11-T6).
+      *Durcissements* : `ssl.endpoint.identification.algorithm=https` (vide par défaut côté
+      broker, donc n'importe quel certificat signé par l'autorité passerait sur l'inter-broker) et
+      `ssl.enabled.protocols=TLSv1.3` (défaut `[TLSv1.2, TLSv1.3]`). Le bind loopback **reste** :
+      l'authentification s'y ajoute, elle ne le remplace pas.
+      *Limite assumée* : `eda-app` est un compte unique pour les six services. Il authentifie mais
+      ne distingue personne, donc aucune ACL ne peut encore dire « payment-service n'écrit pas dans
+      `shop.inventory.events.v1` » — c'est l'objet de P12-T5.
 - [ ] **P12-T5** ACLs par service : chaque service n'écrit que sur ses topics.
 - [ ] **P12-T6** Multi-broker (3 nœuds KRaft), `replication.factor=3`, `min.insync.replicas=2`.
       *Vérif* : tuer un broker, le cluster reste disponible.
