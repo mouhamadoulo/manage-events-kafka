@@ -138,6 +138,12 @@ public class JdbcOutboxRepository implements OutboxRepository {
              where id = ?
             """;
 
+    // `published_at is null` : entre le select des candidats et cette mise a jour, une autre
+    // instance a pu publier la ligne — elles se partagent la table, et seul le verrou de
+    // lockForPublication protege la publication elle-meme. Condamner une ligne deja partie
+    // mettrait son agregat entier de cote (le `not exists` de PENDING_CANDIDATES) pour un
+    // evenement qui a pourtant atteint le broker : le pire des deux mondes, un arret complet
+    // sans qu'il manque quoi que ce soit. Le where rend l'instruction sans effet dans ce cas.
     private static final String QUARANTINE = """
             update outbox
                set attempts = attempts + 1,
@@ -145,6 +151,7 @@ public class JdbcOutboxRepository implements OutboxRepository {
                    quarantined_at = clock_timestamp(),
                    next_attempt_at = null
              where id = ?
+               and published_at is null
             """;
 
     // Purge bornee : la purge partage le thread du polling, donc une purge longue retarde la

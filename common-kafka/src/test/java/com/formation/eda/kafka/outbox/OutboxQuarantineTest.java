@@ -3,6 +3,11 @@ package com.formation.eda.kafka.outbox;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.annotation.Propagation;
+import java.util.Arrays;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.Method;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -200,5 +205,36 @@ class OutboxQuarantineTest {
         public void quarantine(long id, String cause) {
             quarantined.add(id);
         }
+    }
+
+    @Test
+    @DisplayName("les deux entrees publiques portent REQUIRES_NEW")
+    void bothPublicEntriesAreRequiresNew() {
+        // WHY ce test : le 2026-12-31, inserer une methode JUSTE AVANT `recordFailure` a glisse
+        // le nouveau javadoc ENTRE son annotation et sa signature. L'annotation est restee la,
+        // parfaitement lisible, mais elle portait desormais sur l'autre methode : recordFailure
+        // n'avait plus de transaction a elle, donc sa trace d'echec aurait ete annulee avec la
+        // transaction de publication — `attempts` n'augmentant jamais, la ligne aurait reboucle
+        // pour toujours sans atteindre le seuil, ce que le javadoc de la methode decrit mot pour
+        // mot. Aucun test ne pouvait le voir : les doubles de ce fichier appellent les methodes
+        // SANS proxy Spring, donc sans transaction du tout, et le code compile.
+        //
+        // Le controle part des METHODES PUBLIQUES de la classe, et non d'une liste de noms : une
+        // troisieme entree ajoutee demain est couverte sans qu'on y pense.
+        List<Method> publiques = Arrays.stream(OutboxQuarantine.class.getDeclaredMethods())
+                .filter(m -> Modifier.isPublic(m.getModifiers()))
+                .filter(m -> !m.isSynthetic())
+                .toList();
+
+        assertThat(publiques).extracting(Method::getName)
+                .containsExactlyInAnyOrder("recordFailure", "sequenceFellBehind");
+        assertThat(publiques).allSatisfy(m -> {
+            Transactional annotation = m.getAnnotation(Transactional.class);
+            assertThat(annotation)
+                    .as("%s ecrit apres l'echec de la transaction de publication : sans "
+                            + "REQUIRES_NEW, son ecriture serait annulee avec elle", m.getName())
+                    .isNotNull();
+            assertThat(annotation.propagation()).isEqualTo(Propagation.REQUIRES_NEW);
+        });
     }
 }

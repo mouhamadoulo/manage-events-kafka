@@ -59,21 +59,6 @@ public class OutboxQuarantine {
      * l'échec.
      */
     @Transactional(propagation = Propagation.REQUIRES_NEW)
-    /**
-     * Met de cote une ligne dont la sequence est retombee SOUS la marque de progres de son
-     * agregat.
-     *
-     * <p>WHY une entree a part plutot que {@link #recordFailure} : il n'y a pas d'echec, et donc
-     * pas d'exception a fabriquer. Il n'y a pas non plus de tentative a compter — le budget de
-     * tentatives mesure une duree de panne (P11-T7), et celle-ci n'en est pas une. La ligne est
-     * condamnee du premier coup, parce qu'aucune ecriture future ne peut la rendre publiable.
-     */
-    public void sequenceFellBehind(OutboxRecord row, long expectedSequence) {
-        repository.quarantine(row.id(), ("sequence %d retombee sous la marque de progres de %s "
-                + "(attendue : %d) — aucune ecriture future ne peut la rendre publiable")
-                .formatted(row.aggregateSequence(), row.aggregateId(), expectedSequence));
-    }
-
     public void recordFailure(OutboxRecord row, Throwable cause) {
         Throwable root = rootOf(cause);
 
@@ -126,7 +111,29 @@ public class OutboxQuarantine {
         log.warn("echec de publication de la ligne {} ({}/{}) : {}",
                 row.id(), attempts, maxAttempts(), message);
         repository.recordFailure(row.id(), message, null);
+    
     }
+
+    /**
+     * Met de cote une ligne dont la sequence est retombee SOUS la marque de progres de son
+     * agregat.
+     *
+     * <p>WHY une entree a part plutot que {@link #recordFailure} : il n'y a pas d'echec, et donc
+     * pas d'exception a fabriquer. Il n'y a pas non plus de tentative a compter — le budget de
+     * tentatives mesure une duree de panne (P11-T7), et celle-ci n'en est pas une. La ligne est
+     * condamnee du premier coup, parce qu'aucune ecriture future ne peut la rendre publiable.
+     *
+     * <p><b>WHY {@code REQUIRES_NEW}</b> : meme raisonnement que pour {@link #recordFailure} —
+     * la mise de cote doit survivre a la transaction de l'appelant, sinon elle serait annulee
+     * avec elle et le blocage redeviendrait invisible au tour suivant.
+     */
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void sequenceFellBehind(OutboxRecord row, long expectedSequence) {
+        repository.quarantine(row.id(), ("sequence %d retombee sous la marque de progres de %s "
+                + "(attendue : %d) — aucune ecriture future ne peut la rendre publiable")
+                .formatted(row.aggregateSequence(), row.aggregateId(), expectedSequence));
+    }
+
 
     /** La racine, pas l'enveloppe : une pile d'enveloppes ne dit rien à un opérateur. */
     private int maxAttempts() {
