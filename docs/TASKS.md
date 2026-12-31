@@ -32,10 +32,10 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 8 | Event sourcing & CQRS | 10 | 10 | **terminée** |
 | 9 | Kafka Streams | 10 | 10 | **terminée** |
 | 10 | Stratégie de test | 7 | 7 | **terminée** |
-| 11 | Observabilité & exploitation | 8 | 7 | **en cours** |
+| 11 | Observabilité & exploitation | 8 | 8 | **terminée** |
 | 12 | Prod-readiness & sécurité | 9 | 0 | à faire |
 | 13 | Synthèse & restitution | 5 | 0 | à faire |
-| | **Total** | **108** | **93** | |
+| | **Total** | **108** | **94** | |
 
 ---
 
@@ -3351,7 +3351,46 @@ Objectif : savoir ce qui se passe quand ça ne marche pas.
 
       *Vérif* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules,
       **4 min 19**, **630 tests unitaires** et **179 d'intégration**, 0 échec. Commit [8472de4].
-- [ ] **P11-T8** `docs/patterns/11-observabilite.md` : les 5 métriques à regarder en premier.
+- [x] **P11-T8** `docs/patterns/11-observabilite.md` : les 5 métriques à regarder en premier. *(2026-12-31)*
+
+      **Les cinq, et l'ordre n'est pas décoratif** : `up{job="eda-services"}`, l'âge de la plus
+      ancienne ligne d'outbox non publiée, le lag consumer filtré sur la première orthographe du
+      topic, les échecs de listener par exception, les erreurs producteur par `client_id`. Chacune
+      est accompagnée dans la fiche de **ce qu'elle est incapable de voir**, parce que c'est le
+      résultat que la phase a établi : `up` ne dit rien du travail d'un service, le lag ne voit
+      qu'un consumer **vivant** et aucune rafale plus courte que la collecte, et la série d'un
+      producteur jamais créé n'existe pas. L'âge de l'outbox est la seule à avoir trouvé quelque
+      chose toute seule — une ligne vieille de onze jours, que personne n'avait vue.
+
+      **Le verdict de l'expérience de panne est le cœur de la fiche.** Des cinq métriques, aucune
+      n'a vu la coupure du broker : `up` valait 1 pour les six, les séries de lag ont *augmenté*
+      en nombre, et la seule alerte à parler l'était déjà avant. Seul `/actuator/health` a basculé.
+      La fiche répond donc à son énoncé et le dément dans le même mouvement, avec une sixième
+      section pour l'indicateur de santé et le choix du **statut**, qui est une instruction et non
+      une description.
+
+      **Trois couches, trois angles morts** (métriques : une seule commande, et tout ce qui est
+      plus court que la collecte ; traces : échantillonnées, et sans valeur passée la rétention ;
+      journaux : aucune vue d'ensemble, et noyés dès que ça va mal — **4 931 WARN** sur la saga et
+      **27 949 lignes** pour `analytics-service` pendant la panne). Plus la distinction qui justifie
+      P11-T5 après P11-T4 : un `traceId` identifie une **exécution**, un `correlationId` une
+      **affaire**.
+
+      **Section « comment le casser »** : six expériences, toutes faites, dont la moitié ne montre
+      rien — et c'est l'information. Le tableau des pièges range ensemble les **trois garde-fous
+      défaillants** de la phase (satisfait par son propre commentaire, par la déclaration de sa
+      méthode d'assistance, par une ligne voisine du même fichier) : une seule faute sous trois
+      formes, pire que l'absence de contrôle, et seul le sabotage l'établit.
+
+      *Vérif* — les commandes citées par la fiche, exécutées :
+      `docker exec prometheus promtool test rules /etc/prometheus/rules/eda_test.yml` → **SUCCESS** ;
+      `./mvnw -pl common-kafka test -Dtest=ObservabilityWiringTest,TracingWiringTest,StructuredLoggingWiringTest,HealthIndicatorsTest,HealthWiringTest,AlertingRulesTest`
+      → **35 tests, 0 échec** (rapports d'âge 5 à 6 s, les autres classes du module à 46 393 s — le
+      piège du rapport périmé, visible parce que l'âge est affiché) ; `order-service` relancé seul,
+      `/actuator/health` rend **DEGRADED en HTTP 200** avec
+      `outbox {pending: 3, quarantined: 2, oldestPendingAgeSeconds: 1 010 739}` et `kafkaBroker UP`
+      en 3 ms, `/actuator/prometheus` rend les trois jauges `eda_outbox_*`. La fiche fait
+      **396 lignes**, en CRLF comme les dix autres.
 
 ---
 
