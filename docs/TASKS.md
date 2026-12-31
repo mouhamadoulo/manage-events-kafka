@@ -33,9 +33,9 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 9 | Kafka Streams | 10 | 10 | **terminée** |
 | 10 | Stratégie de test | 7 | 7 | **terminée** |
 | 11 | Observabilité & exploitation | 8 | 8 | **terminée** |
-| 12 | Prod-readiness & sécurité | 9 | 0 | à faire |
+| 12 | Prod-readiness & sécurité | 9 | 1 | **en cours** |
 | 13 | Synthèse & restitution | 5 | 0 | à faire |
-| | **Total** | **108** | **94** | |
+| | **Total** | **108** | **95** | |
 
 ---
 
@@ -3399,7 +3399,94 @@ Objectif : savoir ce qui se passe quand ça ne marche pas.
 
 Objectif : ce qui séparerait ce labo d'un vrai déploiement.
 
-- [ ] **P12-T1** Dimensionnement des partitions : raisonnement documenté, pas un chiffre arbitraire.
+- [x] **P12-T1** Dimensionnement des partitions : raisonnement documenté, pas un chiffre arbitraire. *(2026-12-31)*
+      [ADR-006](adr/ADR-006-dimensionnement-partitions.md).
+
+      **La réponse honnête est que 3 n'a jamais été un chiffre de débit, et le calcul le
+      montre.** Le plafond d'une partition est l'inverse du temps de traitement d'un record ;
+      mesure sur l'infra réelle, 60 commandes postées, deltas de
+      `spring_kafka_listener_seconds_{sum,count}` par listener :
+
+      ```
+      order         shop.payment.events.v1      12,02 ms/record ->  83 rec/s/partition
+      payment       shop.order.events.v1        15,03 ms/record ->  67 rec/s/partition
+      inventory     shop.order.events.v1         6,23 ms/record -> 160 rec/s/partition
+      inventory     shop.payment.events.v1      12,42 ms/record ->  81 rec/s/partition
+      shipping      shop.order.events.v1        12,89 ms/record ->  78 rec/s/partition
+      notification  shop.order.events.v1         6,78 ms/record -> 148 rec/s/partition
+      ```
+
+      Le plus lent plafonne à **67 rec/s par partition**, et le seul producteur métier du labo
+      (`POST /orders`) a été mesuré à **47,7 commandes/s**. Donc `ceil(47,7 / 67) = 1` : **une
+      partition suffirait**, et il faudrait viser 1 000 commandes/s pour que 15 partitions
+      deviennent la bonne réponse. Le chiffre 3 est donc un choix **pédagogique** — à une
+      partition il n'y a ni rebalancing à observer, ni ordre partiel à casser, ni distribution
+      de clés à mesurer, donc la moitié du programme des phases 1 à 9 n'aurait eu aucun support.
+      Le dire est la décision ; laisser croire à un dimensionnement de capacité serait faux.
+
+      **Ce que la tâche a révélé, et qui est le vrai résultat** : `spring.kafka.listener.concurrency`
+      n'est déclarée dans aucun `application.yml`, donc vaut **1** (le constructeur de
+      `ConcurrentMessageListenerContainer` pose `iconst_1` / `putfield concurrency:I`). Les trois
+      partitions d'un topic sont donc lues par un **thread unique**, et `order-service` suit à lui
+      seul **27 partitions** sur 9 topics, tous ses identifiants de listener finissant par `-0`.
+      Le parallélisme effectif d'un service est son nombre de `@KafkaListener`, jamais son nombre
+      de partitions. Le dépôt a expliqué le parallélisme par partitions pendant neuf phases sans
+      jamais l'activer, et rien ne le signalait : les services fonctionnent, les tests passent, et
+      un `--describe` du groupe montre bien trois partitions assignées — à un seul membre.
+      Corriger cela relève de P12-T3, qui hérite donc du sujet.
+
+      **Pourquoi ce chiffre ne bougera pas.** `--alter --partitions` n'accepte que d'augmenter, et
+      augmenter change le modulo : mesure sur 100 000 clés de la forme réelle, murmur2 de
+      kafka-clients 4.4.0, `3 -> 6` déplace **50 %** des clés, `3 -> 9` **67 %**, `3 -> 4` et
+      `3 -> 12` **75 %** (sur les 45 `orderId` réellement en base : 51 %, 62 %, 64 %, 64 %). D'où
+      la règle : passer de `N` à `k*N` laisse exactement `1/k` des clés en place, et tout autre
+      nombre fait aussi mal que le pire multiple — doubler est le palier le moins destructeur, et
+      c'est encore **la moitié** des agrégats dont l'ordre est rompu.
+
+      **Deux plafonds durs, mesurés.** La cardinalité : 8 `sku` distincts en base, donc au-delà
+      de 8 partitions les suivantes resteraient vides pour toujours sur `shop.inventory.events.v1`.
+      Et l'équilibre, qui n'est qu'asymptotique : 45 `orderId` tombent en `[10, 21, 14]`
+      (**+40 %** pour la plus chargée), 37 `customerId` en `[16, 9, 12]` (+30 %), là où 100 000
+      clés synthétiques donnent `[33293, 33350, 33357]` (+0 %).
+
+      **Ce qu'une partition coûte, relevé au broker** : 32 topics, **178 partitions**, dont 122
+      internes (`__consumer_offsets` 50, `__transaction_state` 50, `_schemas` 1, 4 changelogs et
+      3 topics de repartition à 3), donc **56 métier** pour 6 services, et **105 assignées** aux
+      9 groupes. Les étages de retry multiplient par trois : les quatre topics de la saga pèsent
+      à eux seuls 36 partitions. Et une transaction se paie **par partition touchée** (coût fixe
+      d'environ 2 ms, mesure P7-T5), donc multiplier les partitions multiplie le coût de chaque
+      transaction sans que le débit suive, tant que le parallélisme ne suit pas.
+
+      **Garde-fou** : `TopicPartitionCoherenceTest`, 5 tests. Le nombre de partitions est déclaré
+      à **trois** endroits qu'aucune compilation ne confronte — les deux scripts d'amorçage et le
+      tableau de `CLAUDE.md` §2 — et ils ont déjà divergé (`shop.fraud.events.v1` absent du
+      script PowerShell pendant quatre tâches). Le test dérive la table des trois fichiers, en
+      déroulant la boucle des topics dérivés, et fige les chiffres de l'ADR : les changer casse le
+      test, donc oblige à rouvrir l'ADR. Commentaires retirés avant analyse (un script écrit
+      littéralement « 3 partitions, comme les topics metier » dans un commentaire), plancher de
+      20 topics, et une liste d'exceptions dont un test vérifie qu'elle ne peut contenir que des
+      `shop.lab.*`.
+
+      *Le plancher a servi dès la première exécution* : le motif PowerShell ne reconnaissait que
+      les apostrophes alors que les topics dérivés y sont en guillemets doubles (il faut y
+      interpoler `$base`). Les deux tables étaient tronquées à 9 topics sur 21 **de la même
+      façon**, donc égales, donc vertes — sans les étages de retry. Sans le plancher, le
+      garde-fou naissait aveugle.
+
+      *Vérif par sabotage* : 6 sabotages, **6 échecs**, rapports tous d'âge 0 s, et le contrôle
+      final revenu vert (les restaurations ont tenu). Partitions divergentes entre les deux
+      scripts, topic présent d'un seul côté, documentation annonçant un autre chiffre, ligne de
+      tableau ne désignant plus rien, DLT à 3 partitions (qui fait échouer **3** tests), et
+      exception élargie à un topic métier. Script rejouable :
+      `scratchpad/p12t1/sabotage.py`.
+
+      *Une mesure corrigée en cours de route* : la première passe annonçait **0,5 commande/s** et
+      2,0 s par `POST`, la seconde **47,7 commandes/s** et 20 ms — même service, même corps, la
+      première ouvrant une connexion par requête. Un facteur **95** sur le chiffre qui sert à
+      dimensionner, et il était déjà entré dans le calcul.
+
+      *Vérif* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules,
+      **4 min 31**, **635 tests unitaires** et **179 d'intégration**, 0 échec, rapports tous frais.
 - [ ] **P12-T2** Compaction : log compacté pour l'event store et les KTable, rétention pour le reste.
 - [ ] **P12-T3** Rebalancing : stratégie cooperative-sticky, `max.poll.interval.ms` vs durée de traitement.
       *Vérif* : expérience de rebalancing sous charge.
