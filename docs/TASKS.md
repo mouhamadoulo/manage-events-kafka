@@ -3575,6 +3575,7 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
 
       *Vérif* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules,
       **5 min 17**, **642 tests unitaires** et **179 d'intégration**, 0 échec, rapports tous frais.
+      Commit [ab40d5d].
 - [ ] **P12-T3** Rebalancing : stratégie cooperative-sticky, `max.poll.interval.ms` vs durée de traitement.
       *Vérif* : expérience de rebalancing sous charge.
 - [ ] **P12-T4** SASL/SCRAM + TLS dans un profil compose dédié.
