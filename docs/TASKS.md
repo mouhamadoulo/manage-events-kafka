@@ -3908,7 +3908,33 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       symetrie des deux scripts). **6 sabotages -> 6 attrapes**, chacun par son seul test, rapports
       FRAIS — dont le defaut realiste : un seul noeud qui garderait `min.insync.replicas=1`.
       Build complet vert, 11 modules, 5 min 18, **869 tests**.
-- [ ] **P12-T7** `docs/patterns/12-prod-readiness.md`.
+- [x] **P12-T7** `docs/patterns/12-prod-readiness.md` : six reglages, et dans chacun deux moities
+      qui doivent s'accorder. *(2027-01-01)*
+
+      La fiche est batie sur la these que la phase a degagee : **chaque reglage de production est
+      une paire dont les deux moities doivent s'accorder, le defaut de Kafka est toujours la moitie
+      qui dit « disponible » plutot que celle qui dit « sur », et lorsque les deux se contredisent
+      rien ne le signale.** Six sections, une par paire, dans l'ordre ou la phase les a rencontrees :
+      `partitions` / `concurrency` (P12-T1), `compact` / la **cle** du record (P12-T2),
+      strategie d'assignation / `heartbeat.interval.ms` (P12-T3), authentification / bind (P12-T4),
+      `authorizer.class.name` / `allow.everyone.if.no.acl.found` (P12-T5), et le triplet
+      `replication.factor` / `min.insync.replicas` / `acks` (P12-T6).
+
+      Chaque section porte le **chiffre mesure**, parce que dans ce domaine un raisonnement sans
+      mesure se retourne une fois sur deux — et la phase en a retourne trois. Puis les sections
+      habituelles : ce que seule une panne montre, comment le casser, comment verifier (commandes
+      reelles, plus les six garde-fous derives des fichiers), les pieges payes, et ce que la phase
+      ne couvre pas. Elle se termine sur l'avertissement de methode que la phase a le plus cher
+      paye : trois affirmations de ce depot ecrites « mesure a l'appui » se sont revelees fausses,
+      le chiffre existant a chaque fois mais se rapportant a autre chose.
+
+      *Verif* : 439 lignes, 12 sections, 4 tableaux, les trois liens internes
+      ([01](patterns/01-partitions-cles-groupes.md), [03](patterns/03-garanties-producer.md),
+      [11](patterns/11-observabilite.md)) pointent sur des fichiers existants. Trois corrections
+      apres relecture, toutes sur des faits verifiables plutot que sur la prose : le fichier de
+      proprietes de l'administrateur est `/tmp/acl-admin.properties` et non `/tmp/admin.properties`,
+      `kafka-acls.sh --list | wc -l` ne compte pas des liaisons mais des lignes, et
+      `TopicPartitionCoherenceTest` compare **trois** declarations paralleles et non deux.
 - [ ] **P12-T8** Authentifier `POST /orders` : `customerId` lu dans le jeton et non dans le
       corps, prix lu dans un catalogue côté serveur et non fourni par le client.
       *Vérif* : un POST qui annonce un autre `customerId` ou un prix arbitraire est rejeté.
