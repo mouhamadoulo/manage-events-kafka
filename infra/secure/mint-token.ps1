@@ -36,7 +36,7 @@ param(
     [string] $Subject = 'customer-7',
     [string[]] $Roles = @('customer'),
     [int] $Minutes = 60,
-    [string] $Secret = $(if ($env:EDA_JWT_SECRET) { $env:EDA_JWT_SECRET } else { 'labo-eda-jwt-secret-a-remplacer-32o+' })
+    [string] $Secret = $(if ($env:EDA_SECURITY_JWT_SECRET) { $env:EDA_SECURITY_JWT_SECRET } else { 'labo-eda-jwt-secret-a-remplacer-32o+' })
 )
 
 $ErrorActionPreference = 'Stop'

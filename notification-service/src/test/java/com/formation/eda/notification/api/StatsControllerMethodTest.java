@@ -43,13 +43,13 @@ class StatsControllerMethodTest {
     @Test
     @DisplayName("/stats/reset repond en POST")
     void resetAnswersToPost() throws Exception {
-        mockMvc.perform(post("/stats/reset").with(jwt())).andExpect(status().isOk());
+        mockMvc.perform(post("/stats/reset").with(operator())).andExpect(status().isOk());
     }
 
     @Test
     @DisplayName("/stats/reset REFUSE le GET : un GET qui mute se declenche par une balise img")
     void resetRefusesGet() throws Exception {
-        mockMvc.perform(get("/stats/reset").with(jwt())).andExpect(status().isMethodNotAllowed());
+        mockMvc.perform(get("/stats/reset").with(operator())).andExpect(status().isMethodNotAllowed());
     }
 
     @Test
@@ -57,6 +57,21 @@ class StatsControllerMethodTest {
     void statsStaysOnGet() throws Exception {
         // Le pendant du test precedent : la regle est « ce qui mute est en POST », pas « tout passe
         // en POST ». Sans ce test, passer /stats en POST pour « faire pareil » serait invisible.
-        mockMvc.perform(get("/stats").with(jwt())).andExpect(status().isOk());
+        mockMvc.perform(get("/stats").with(operator())).andExpect(status().isOk());
+    }
+
+    /**
+     * Un jeton d'OPERATEUR.
+     *
+     * <p>Depuis la revue du commit cf7be44, {@code /stats/**} est dans {@code OPERATOR_ROUTES} :
+     * les compteurs agregent le trafic de toute la saga et servent de preuve, donc ils ne sont pas
+     * une donnee de client. Ce test-ci porte sur les VERBES acceptes, pas sur l'autorisation —
+     * d'ou un jeton qui passe la regle, pour que 405 reste 405 et ne devienne pas un 403 qui
+     * aurait l'air de prouver la meme chose.
+     */
+    private static org.springframework.test.web.servlet.request.RequestPostProcessor operator() {
+        return jwt().authorities(
+                new org.springframework.security.core.authority.SimpleGrantedAuthority(
+                        "ROLE_admin"));
     }
 }

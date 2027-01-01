@@ -62,6 +62,26 @@ public class ApiSecurityConfiguration {
      */
     static final String LAB_SECRET = "labo-eda-jwt-secret-a-remplacer-32o+";
 
+    /** La propriete qui remplace le secret de laboratoire. */
+    static final String SECRET_PROPERTY = "eda.security.jwt.secret";
+
+    /**
+     * La variable d'environnement qui alimente {@link #SECRET_PROPERTY}, <b>derivee</b> de lui.
+     *
+     * <p>WHY la deriver plutot que l'ecrire : la liaison relachee de Spring mappe
+     * {@code EDA_SECURITY_JWT_SECRET} sur {@code eda.security.jwt.secret}, majuscules et points
+     * vers soulignes. La premiere redaction annoncait {@code EDA_JWT_SECRET} — qui se lie a
+     * {@code eda.jwt.secret}, une clef que <b>personne ne lit</b>. L'effet n'etait pas « la
+     * variable est ignoree » mais bien pire : {@code mint-token.ps1} la lisait, lui, donc un
+     * operateur qui la posait signait avec le nouveau secret pendant que le service verifiait
+     * toujours avec l'ancien — <b>tous les jetons en 401</b>, et le service continuant d'annoncer
+     * que le secret de laboratoire est en place. Deux declarations paralleles d'un meme nom, le
+     * defaut que ce depot paye depuis les scripts de topics. Derivee, la divergence est
+     * impossible.
+     */
+    static final String SECRET_ENV_VAR = SECRET_PROPERTY.toUpperCase(java.util.Locale.ROOT)
+            .replace('.', '_');
+
     /** Le role que {@code /admin/**} exige. Prefixe {@code ROLE_} ajoute par Spring Security. */
     static final String ADMIN_ROLE = "admin";
 
@@ -77,6 +97,23 @@ public class ApiSecurityConfiguration {
             "/actuator/health", "/actuator/health/**", "/actuator/prometheus"
     };
 
+    /**
+     * Les routes reservees au role {@code admin}.
+     *
+     * <p>{@code /admin/**} va de soi. Les deux autres moins, et c'est pour cela qu'elles etaient
+     * restees derriere un simple {@code authenticated()} : {@code /lab/**} ecrit des evenements
+     * <b>arbitraires</b> dans les topics metier — c'est l'instrument de mesure du depot, donc ce
+     * qui peut falsifier ses preuves — et {@code /stats/reset} efface des compteurs que l'on lit
+     * ensuite comme des faits. Ni l'une ni l'autre n'est une action de client.
+     *
+     * <p>L'objection est juste et ne change rien : le secret etant dans le depot, quiconque peut
+     * se frapper un jeton client peut s'en frapper un admin. Mais c'est exactement le raisonnement
+     * qu'on a refuse cote broker en P12-T5 — laisser {@code allow.everyone.if.no.acl.found} a
+     * {@code true} parce que « de toute facon c'est un labo ». Le role exprime QUI devrait pouvoir
+     * appeler ; la force du secret est une question separee.
+     */
+    static final String[] OPERATOR_ROUTES = {"/admin/**", "/lab/**", "/stats/**"};
+
     @Bean
     SecurityFilterChain apiSecurityFilterChain(HttpSecurity http,
                                                JwtAuthenticationConverter converter)
@@ -88,7 +125,7 @@ public class ApiSecurityConfiguration {
                         // l'evaluation, et la premiere qui correspond gagne. Poser
                         // anyRequest().authenticated() en premier rendrait la regle admin
                         // inatteignable — sans erreur, et tout aurait l'air protege.
-                        .requestMatchers("/admin/**").hasRole(ADMIN_ROLE)
+                        .requestMatchers(OPERATOR_ROUTES).hasRole(ADMIN_ROLE)
                         // Refus par defaut. C'est ce qui fait qu'un endpoint ajoute demain est
                         // couvert sans qu'on y pense : l'inverse, une liste d'endpoints proteges,
                         // laisse passer tout ce qu'on oublie d'y mettre — exactement le defaut
@@ -131,15 +168,16 @@ public class ApiSecurityConfiguration {
      * service refuse de demarrer plutot que de l'ouvrir en silence.
      */
     @Bean
-    JwtDecoder jwtDecoder(@Value("${eda.security.jwt.secret:" + LAB_SECRET + "}") String secret,
+    JwtDecoder jwtDecoder(@Value("${" + SECRET_PROPERTY + ":" + LAB_SECRET + "}") String secret,
                           Environment environment) {
         if (LAB_SECRET.equals(secret)) {
             String address = environment.getProperty("server.address", "");
             if (!isLoopback(address)) {
                 throw new IllegalStateException(
                         "le secret JWT de laboratoire est encore en place alors que le service "
-                                + "ecoute sur « " + address + " » : poser EDA_JWT_SECRET, ou "
-                                + "revenir a server.address=127.0.0.1 (CLAUDE.md §1)");
+                                + "ecoute sur « " + address + " » : poser "
+                                + SECRET_ENV_VAR + ", ou revenir a server.address=127.0.0.1 "
+                                + "(CLAUDE.md §1)");
             }
             log.warn("secret JWT de LABORATOIRE en place : n'importe qui ayant lu le depot peut "
                     + "signer un jeton admin. Acceptable uniquement lie au loopback.");

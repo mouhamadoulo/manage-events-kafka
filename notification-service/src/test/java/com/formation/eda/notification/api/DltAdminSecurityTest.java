@@ -69,4 +69,28 @@ class DltAdminSecurityTest {
         mockMvc.perform(get("/admin/dlt"))
                 .andExpect(status().isUnauthorized());
     }
+
+    @Test
+    @DisplayName("POST /stats/reset : un jeton de client ne suffit pas")
+    void resettingTheCountersNeedsTheAdminRole() throws Exception {
+        // Ajoute apres la revue de securite du commit cf7be44, qui a eu raison : cette route
+        // n'etait que `authenticated()`. Elle efface des compteurs que ce depot lit ensuite comme
+        // des FAITS (§6.6 : une tache n'est faite qu'apres avoir colle la sortie de sa
+        // verification), donc l'ouvrir a tout porteur de jeton, c'est ouvrir l'instrument de
+        // mesure. Le 403 ne tient a rien d'ecrit ici : il vient d'OPERATOR_ROUTES, trois modules
+        // plus loin — d'ou ce test au point d'usage, comme celui de /admin/dlt.
+        mockMvc.perform(post("/stats/reset")
+                        .with(jwt().jwt(builder -> builder.subject("customer-7"))))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    @DisplayName("GET /stats : la lecture des compteurs aussi")
+    void readingTheCountersNeedsTheAdminRoleToo() throws Exception {
+        // WHY la lecture et pas seulement l'ecriture : les compteurs agregent le trafic metier de
+        // toute la saga. Ce n'est pas une donnee de client.
+        mockMvc.perform(get("/stats")
+                        .with(jwt().jwt(builder -> builder.subject("customer-7"))))
+                .andExpect(status().isForbidden());
+    }
 }

@@ -4075,6 +4075,25 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       que Maven rendait `CODE=0`, `tail` ayant bute sur un octet non-UTF-8 du journal — lire le code
       de sortie de Maven, pas celui du dernier maillon du tube (meme famille que `docker ps | head`).
 
+      *Trois constats de la revue de securite du commit `cf7be44`, dont deux etaient reels.*
+      (1) **Le nom de la variable d'environnement etait faux** : le service lie
+      `eda.security.jwt.secret`, donc `EDA_SECURITY_JWT_SECRET`, alors que le message d'erreur et
+      `mint-token.ps1` annoncaient `EDA_JWT_SECRET` — qui se lie a `eda.jwt.secret`, que personne
+      ne lit. Le script la lisait, lui : un operateur qui l'aurait posee aurait signe avec le
+      nouveau secret pendant que le service verifiait avec l'ancien, soit **tous les jetons en
+      401** et le service annoncant toujours le secret de laboratoire. Corrige en **derivant** le
+      nom de la propriete, avec un test qui lit le script. (2) **`/lab/**` et `/stats/**` n'etaient
+      que `authenticated()`** : le premier ecrit des evenements **arbitraires** dans les topics
+      metier — donc peut falsifier les preuves de ce depot — et `/stats/reset` efface des compteurs
+      lus ensuite comme des faits. Passes sous le role `admin` (`OPERATOR_ROUTES`), avec un test
+      par route au point d'usage. L'objection « le secret est dans le depot, donc un jeton admin
+      est a la portee de tous » est juste et ne change rien : c'est le raisonnement refuse cote
+      broker en P12-T5 a propos d'`allow.everyone.if.no.acl.found`. (3) **La cle de laboratoire en
+      dur** est le compromis assume de la tache, enonce au meme endroit qu'elle. La suggestion
+      forte de la revue — ne pas **deduire** la surete de `server.address` mais exiger un profil
+      explicite — est juste sur le fond et reportee a **P12-T9** : elle change le contrat de
+      demarrage des six services. Build apres correction : **907 tests, 0 echec**.
+
       *Ce que cette tache ne couvre pas.* Les quatre autres services (`payment`, `inventory`,
       `shipping`, `analytics`) n'ont **aucune** chaine de filtres : c'est P12-T9. Le CSRF est
       desactive ici — un jeton `Authorization` n'est jamais joint automatiquement par un navigateur
