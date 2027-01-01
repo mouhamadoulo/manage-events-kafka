@@ -3865,8 +3865,49 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       lignes sous sa cause, et le test etait passe vert **quatre fois** avant d'etre declare fait.
       Corrige en faisant naitre la ligne condamnee en une seule instruction ; **6 essais sur 6**
       verts ensuite. Consigne en §5.
-- [ ] **P12-T6** Multi-broker (3 nœuds KRaft), `replication.factor=3`, `min.insync.replicas=2`.
+- [x] **P12-T6** Multi-broker (3 nœuds KRaft), `replication.factor=3`, `min.insync.replicas=2`. *(2027-01-01)*
       *Vérif* : tuer un broker, le cluster reste disponible.
+
+      Profil Compose `cluster` : `kafka-1`, `kafka-2`, `kafka-3`, noeuds 11/12/13 en mode combined
+      (broker + controleur), ports `127.0.0.1:9101-9103`, volumes et identifiant de cluster
+      propres. Il vit **a cote** du broker par defaut, qui garde ses donnees et ses 22 topics.
+      Les reglages partages viennent d'une **ancre YAML unique** : trois blocs recopies auraient
+      diverge, et la divergence serait invisible ici, `min.insync.replicas` etant applique par le
+      **leader** de la partition — un seul noeud reste a 1 ne casse rien tant qu'il ne mene aucune
+      partition, puis rend la garantie fausse au premier deplacement de leadership.
+      Les deux scripts de topics acceptent desormais `KAFKA_REPLICATION_FACTOR` et `KAFKA_MIN_ISR`,
+      **les deux**, defauts inchanges (1, et aucun minimum) : le piege des declarations paralleles
+      a deja coute `shop.fraud.events.v1` en P9-T5.
+
+      *Ce que la mesure a donne.* Cluster complet : RF 3, `min.insync.replicas=2`, ISR complet,
+      leaders repartis sur 11/12/13. **Un noeud arrete**, les trois partitions tombent a 2 ISR,
+      plus aucune n'est menee par le disparu, et 300 messages de plus partent en `acks=all` **sans
+      une erreur** — 600 au total, 600 relus. Et la vraie verification, le service reel :
+      `order-service` pointe sur les trois noeuds avec un broker mort repond **202 en 436 ms**,
+      la ligne d'outbox 307 est publiee (`attempts=0`, aucune quarantaine), l'evenement est dans le
+      topic **du cluster** (partition 1) et l'ancien broker mono-noeud n'a rien recu.
+
+      *Reelection : 5,9 s apres un arret propre, 18,4 s apres un `kill`* — facteur 3, et c'est
+      l'ecart entre un deploiement roulant et un plantage. D'ou la regle : un noeud a la fois, en
+      attendant le retour de l'ISR.
+
+      *La surprise, et elle vaut la tache a elle seule.* `acks=1` ne contourne pas
+      `min.insync.replicas` : il change un **refus** en **invisibilite**. Sur un topic a
+      `min.insync.replicas=3` avec ISR tombe a 2, `acks=all` rend `NOT_ENOUGH_REPLICAS` tout de
+      suite, tandis qu'`acks=1` rend `producer_send_success` aux offsets 4 et 5 — pendant que
+      `kafka-get-offsets` annonce le topic **vide** et qu'un consumer en lit **zero**. Le high
+      watermark n'avance pas sous le minimum d'ISR. Le noeud revient, ISR a 3 en 6,3 s, HW a 6,
+      les six records apparaissent : rien n'etait perdu, tout etait en attente. Deux instruments
+      se contredisaient, et le plus courant — `kafka-console-producer` — ne disait **rien du tout**
+      (code 0, aucune ligne). Consigne en CLAUDE.md §5, avec le corollaire de methode : on ne peut
+      **pas** observer `min.insync.replicas=2` mordre sur trois noeuds combines, perdre deux noeuds
+      emportant le quorum au meme instant.
+
+      *Garde-fou* : `ClusterProfileWiringTest`, 5 tests derives des **fichiers** (reglages partages
+      en un exemplaire, ecart RF / min ISR, les trois votants, tout port sur `127.0.0.1`,
+      symetrie des deux scripts). **6 sabotages -> 6 attrapes**, chacun par son seul test, rapports
+      FRAIS — dont le defaut realiste : un seul noeud qui garderait `min.insync.replicas=1`.
+      Build complet vert, 11 modules, 5 min 18, **869 tests**.
 - [ ] **P12-T7** `docs/patterns/12-prod-readiness.md`.
 - [ ] **P12-T8** Authentifier `POST /orders` : `customerId` lu dans le jeton et non dans le
       corps, prix lu dans un catalogue côté serveur et non fourni par le client.

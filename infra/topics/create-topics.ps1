@@ -17,6 +17,16 @@ $Kt = '/opt/kafka/bin/kafka-topics.sh'
 #   $env:KAFKA_COMMAND_CONFIG = '/tmp/app.properties'
 $Auth = if ($env:KAFKA_COMMAND_CONFIG) { @('--command-config', $env:KAFKA_COMMAND_CONFIG) } else { @() }
 
+# Le profil `cluster` de P12-T6 a trois noeuds : les memes topics s'y creent en replication 3
+# avec min.insync.replicas=2. Les valeurs par defaut restent celles du broker unique, donc
+# lancer ce script sans rien poser ne change pas de comportement.
+#   $env:KAFKA_CONTAINER = 'kafka-1'
+#   $env:KAFKA_BOOTSTRAP = 'localhost:19092'
+#   $env:KAFKA_REPLICATION_FACTOR = '3'
+#   $env:KAFKA_MIN_ISR = '2'
+$Replication = if ($env:KAFKA_REPLICATION_FACTOR) { $env:KAFKA_REPLICATION_FACTOR } else { '1' }
+$MinIsr = if ($env:KAFKA_MIN_ISR) { $env:KAFKA_MIN_ISR } else { '' }
+
 $OneDay = 86400000
 $SevenDays = 604800000
 $ThirtyDays = 2592000000
@@ -30,6 +40,12 @@ function New-KafkaTopic {
     )
 
     $cfg = @('--config', "cleanup.policy=$Policy")
+    # WHY pose sur le TOPIC et pas seulement sur le broker : le defaut du broker ne s'applique
+    # qu'a la creation, et un topic cree avant le reglage le garde. L'ecrire ici rend la
+    # garantie lisible dans --describe, donc verifiable.
+    if ($MinIsr) {
+        $cfg += @('--config', "min.insync.replicas=$MinIsr")
+    }
     if ($Policy -eq 'delete' -and $RetentionMs -gt 0) {
         $cfg += @('--config', "retention.ms=$RetentionMs")
     }
@@ -44,7 +60,7 @@ function New-KafkaTopic {
               '--create', '--if-not-exists',
               '--topic', $Name,
               '--partitions', $Partitions,
-              '--replication-factor', '1') + $cfg
+              '--replication-factor', $Replication) + $cfg
     & docker @args | Out-Null
 }
 
