@@ -4156,7 +4156,8 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       Le signalement portait sur `/lab/eos` seul ; l'inventaire ci-dessus montre qu'il concerne toute
       la surface et **pré-existe** à la phase 7.
 
-      **Livre le 2027-01-01, et la reponse n'est pas celle que l'enonce prevoyait.**
+      **Livre le 2027-01-01 par [`72a694b`](../../../commit/72a694b), et la reponse n'est pas
+      celle que l'enonce prevoyait.**
 
       *Le CSRF n'a rien a proteger ici, et ce n'est pas une dispense.* Une attaque CSRF repose sur
       une credential **ambiante**, que le navigateur joint tout seul. Verifie plutot qu'affirme :
