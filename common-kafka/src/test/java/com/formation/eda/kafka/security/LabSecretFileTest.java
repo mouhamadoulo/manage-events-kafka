@@ -185,6 +185,47 @@ class LabSecretFileTest {
         assertThat(Files.readString(fichier, StandardCharsets.UTF_8)).isEqualTo(secret);
     }
 
+    @Test
+    @DisplayName("un ancetre qui porte un .git mais PAS ce projet est ignore")
+    void aForeignGitAncestorIsNotMistakenForTheRepository(@TempDir Path faux) throws IOException {
+        // Revue de securite du 2027-01-01. Le cas n'est pas theorique : beaucoup versionnent leur
+        // repertoire personnel pour leurs fichiers de configuration, et une remontee qui se
+        // contente d'un .git y tomberait des qu'on lance depuis un dossier hors du depot. Le
+        // secret irait alors dans un AUTRE fichier, deux services signeraient avec deux cles, et
+        // le symptome serait un 401 sur un jeton frappe a l'instant, sans que rien ne nomme le
+        // chemin — la panne la plus couteuse a diagnostiquer de toute cette tache.
+        Files.createDirectories(faux.resolve(".git"));
+        Files.writeString(faux.resolve("pom.xml"),
+                "<project><artifactId>tout-autre-chose</artifactId></project>",
+                StandardCharsets.UTF_8);
+        Path dessous = Files.createDirectories(faux.resolve("un").resolve("sous").resolve("dossier"));
+
+        assertThat(LabSecretFile.resolveRoot(dessous)).isNull();
+    }
+
+    @Test
+    @DisplayName("la racine de CE projet est reconnue, .git et marqueur reunis")
+    void theRealRepositoryRootIsFound(@TempDir Path faux) throws IOException {
+        // Le pendant du precedent : sans lui, une resolution qui ne trouverait JAMAIS rien
+        // passerait — et le secret irait en silence dans le profil de l'utilisateur, donc ailleurs
+        // que la ou mint-token.ps1 le cherche.
+        Files.createDirectories(faux.resolve(".git"));
+        Files.writeString(faux.resolve("pom.xml"),
+                "<project>" + LabSecretFile.MARQUEUR + "</project>", StandardCharsets.UTF_8);
+        Path dessous = Files.createDirectories(faux.resolve("common-kafka"));
+
+        assertThat(LabSecretFile.resolveRoot(dessous)).isEqualTo(faux);
+    }
+
+    @Test
+    @DisplayName("le marqueur designe bien le pom racine de ce depot")
+    void theMarkerMatchesTheRealRootPom() throws IOException {
+        // Sinon les deux tests ci-dessus seraient vrais d'un marqueur imaginaire, et la resolution
+        // reelle se rabattrait sur le profil de l'utilisateur sans que rien ne le dise.
+        assertThat(Files.readString(repositoryRoot().resolve("pom.xml"), StandardCharsets.UTF_8))
+                .contains(LabSecretFile.MARQUEUR);
+    }
+
     private static String valeur(Future<String> f) {
         try {
             return f.get();

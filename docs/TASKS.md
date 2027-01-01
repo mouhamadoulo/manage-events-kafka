@@ -4258,6 +4258,22 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       commentaires avant d'asserter — le remede de P11-T3, qui vaut pour un garde-fou de presence,
       serait ici un angle mort. On concatene l'aiguille, et la sonde reste stricte.
 
+      **Seconde revue de securite, sur le commit du secret par poste : deux constats, deux
+      traites.** (1) *La remontee jusqu'a un `.git` ne trouve pas « le depot », elle trouve UN
+      depot.* Un repertoire personnel versionne est un ancetre porteur de `.git`, et une resolution
+      lancee hors du projet s'y serait arretee en designant un chemin plausible, ailleurs — deux
+      services partis de deux repertoires auraient alors signe avec deux cles, pour un **401 sur un
+      jeton frappe a l'instant**, sans que rien ne nomme le chemin. `resolveRoot` exige desormais
+      un marqueur propre au projet en plus du `.git` (le `pom.xml` racine et son `artifactId`), et
+      trois tests le tiennent : un faux ancetre porteur d'un `.git` et d'un autre `pom.xml` est
+      ignore, la vraie racine est reconnue, et le marqueur correspond bien au pom de ce depot —
+      sans ce troisieme, les deux premiers seraient vrais d'un marqueur imaginaire. Deux sabotages,
+      deux attrapes. (2) *L'echec de restriction des droits etait journalise en DEBUG*, donc
+      invisible : il passe en WARN, en nommant ce qui reste protege et ce qui ne l'est pas. Une ACL
+      Windows proprietaire-seul a ete ecartee sciemment — une ACL a moitie juste se lit comme une
+      bonne et pourrait rendre le fichier illisible par les services eux-memes ; ce point-la n'est
+      donc pas garde par un test, et c'est dit plutot que sous-entendu.
+
       *Effet de bord assume* : les contextes `@SpringBootTest` construisent le vrai bean, donc un
       `./mvnw test` cree le fichier dans le depot. Il est ignore par git, et c'est ce qu'un poste de
       developpement a de toute facon — le laboratoire est d'ailleurs utilisable juste apres un

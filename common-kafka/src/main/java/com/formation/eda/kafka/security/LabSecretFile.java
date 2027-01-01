@@ -44,6 +44,9 @@ public final class LabSecretFile {
 
     static final String NOM = "jwt-secret";
 
+    /** Ce qui distingue la racine de CE projet d'un ancetre qui porterait un {@code .git}. */
+    static final String MARQUEUR = "<artifactId>manage-events-kafka</artifactId>";
+
     private final Path fichier;
 
     public LabSecretFile(Path fichier) {
@@ -61,15 +64,47 @@ public final class LabSecretFile {
      * un jar deploye — on se rabat sur le profil de l'utilisateur, ce qui reste un secret par poste.
      */
     public static LabSecretFile atDefaultLocation() {
-        Path racine = Paths.get("").toAbsolutePath();
-        while (racine != null && !Files.isDirectory(racine.resolve(".git"))) {
-            racine = racine.getParent();
-        }
+        Path racine = resolveRoot(Paths.get("").toAbsolutePath());
         if (racine != null) {
             return new LabSecretFile(racine.resolve("infra").resolve("secure").resolve(NOM));
         }
         return new LabSecretFile(Paths.get(System.getProperty("user.home"))
                 .resolve(".manage-events-kafka").resolve(NOM));
+    }
+
+    /**
+     * La racine de CE depot au-dessus de {@code depart}, ou {@code null}.
+     *
+     * <p><b>WHY un marqueur propre au projet et non le seul {@code .git}</b> (revue de securite du
+     * 2027-01-01) : un {@code .git} peut exister chez un ANCETRE quelconque — le cas le plus
+     * courant etant un repertoire personnel lui-meme versionne, ce que beaucoup font pour leurs
+     * fichiers de configuration. Lance depuis un dossier hors du depot, la remontee tomberait alors
+     * sur cet ancetre et irait lire ou ecrire un AUTRE fichier de secret ; deux services partis de
+     * deux endroits differents signeraient avec deux cles, et le symptome serait un 401 sur un
+     * jeton frappe a l'instant, sans que rien ne nomme le chemin. Le marqueur retenu est le
+     * {@code pom.xml} racine de ce projet, que l'ancetre fortuit n'a aucune raison de porter.
+     */
+    static Path resolveRoot(Path depart) {
+        Path racine = depart;
+        while (racine != null) {
+            if (Files.isDirectory(racine.resolve(".git")) && isProjectRoot(racine)) {
+                return racine;
+            }
+            racine = racine.getParent();
+        }
+        return null;
+    }
+
+    private static boolean isProjectRoot(Path candidat) {
+        Path pom = candidat.resolve("pom.xml");
+        if (!Files.isRegularFile(pom)) {
+            return false;
+        }
+        try {
+            return Files.readString(pom, StandardCharsets.UTF_8).contains(MARQUEUR);
+        } catch (IOException illisible) {
+            return false;
+        }
     }
 
     public Path path() {
@@ -147,13 +182,29 @@ public final class LabSecretFile {
         return contenu;
     }
 
-    /** Sans effet sur Windows, ou le fichier herite des droits du profil de l'utilisateur. */
+    /**
+     * Restreint le fichier a son proprietaire, et le DIT quand elle n'y arrive pas.
+     *
+     * <p>Sans POSIX — donc sur Windows, ou ce depot vit — le fichier herite des droits de son
+     * dossier. Dans un profil utilisateur c'est deja restreint ; sur un partage reseau ou a la
+     * racine d'un disque, pas forcement, et rien ne l'indiquait : le message etait en DEBUG, que
+     * personne ne lit (revue de securite du 2027-01-01). Il est en WARN, une fois au demarrage.
+     *
+     * <p><b>Pourquoi pas une ACL Windows</b> : {@code AclFileAttributeView} permettrait de poser
+     * des droits proprietaire seul, mais une ACL a moitie juste — mauvais principal, heritage mal
+     * coupe — se lit exactement comme une bonne, et pourrait rendre le fichier illisible pour les
+     * services eux-memes. Un avertissement exact vaut mieux qu'une protection approximative que
+     * personne ne verifie ; la question est posee, pas tranchee a tort.
+     */
     private static void restreindre(Path p) {
         try {
             Files.setPosixFilePermissions(p, Set.of(PosixFilePermission.OWNER_READ,
                     PosixFilePermission.OWNER_WRITE));
         } catch (IOException | UnsupportedOperationException sansPosix) {
-            log.debug("droits POSIX non applicables sur {}", p);
+            log.warn("droits proprietaire-seul NON applicables sur {} ({}) : le secret herite des "
+                    + "droits de son dossier. Sur un profil utilisateur c'est restreint, sur un "
+                    + "partage reseau non — verifier si ce poste n'est pas pour vous seul.",
+                    p, sansPosix.getClass().getSimpleName());
         }
     }
 }
