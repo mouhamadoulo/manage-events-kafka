@@ -3835,8 +3835,36 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       bouge — `decided_at` du paiement est reste au 30/12 : le `on conflict (order_id) do nothing`
       a refuse l'autorisation tardive, exactement comme la memoire d'annulation le promet.
       *Limite assumee* : aucune authentification, comme `/admin/dlt/replay`. Ce endpoint republie
-      des evenements metier sur simple appel, et sa seule protection est le bind loopback de §1.
-      **P12-T8** porte ce sujet.
+      des evenements metier sur simple appel. **P12-T8** porte ce sujet.
+
+      **Durcissement, le 2027-01-01**, apres revue : la route est desormais **absente par defaut**.
+      Trois corrections. (1) `@ConditionalOnProperty("eda.outbox.admin.enabled")`, `matchIfMissing`
+      laisse a `false` : suivre le precedent de `/admin/dlt` — garde par **rien** — aurait ajoute
+      une seconde surface ouverte en comptant sur le bind loopback comme unique protection, or ce
+      bind **n'isole deja pas des conteneurs** sur Docker Desktop (mesure en P11-T2). Le service
+      de reprise, lui, reste toujours present : c'est la route HTTP qui est optionnelle, pas la
+      capacite. (2) `limit` est borne des **deux** cotes (plafond 100) : le parametre vient de la
+      requete, la methode charge chaque ligne en memoire puis les serialise, et un service bloque
+      en porte des milliers. (3) `lastError` est **garde tel quel**, et l'exposition est consignee
+      dans le javadoc de la vue : ce champ peut porter des fragments de donnee metier (une erreur
+      Postgres cite la valeur fautive), mais il est la raison d'etre de la vue, et une troncature
+      partielle serait l'assainisseur incomplet que §5 decrit comme pire qu'absent. La protection
+      est le drapeau, puis l'authentification de P12-T8.
+      *Verif* : 2 sabotages -> 2 attrapes, rapports FRAIS, dont `matchIfMissing = true` qui fait
+      tomber **les deux** niveaux a la fois (le test de l'annotation dans `common-kafka` et
+      l'absence du bean dans un vrai contexte Spring). Sur le service reel, sans le drapeau :
+      **404** sur les deux routes, `/actuator/health/liveness` toujours **200**. Avec :
+      **200**, et `?limit=101` -> **400 « limit doit etre entre 1 et 100 »**, `?limit=100` -> 200.
+      Build complet vert, 11 modules, 5 min 40, **864 tests**.
+
+      **Et la revue a decouvert un defaut qui n'etait pas le sien** : le test d'integration ecrit
+      la veille etait **instable**, 2 echecs sur 10 executions, sur `requeued()` faux. Cause : cette
+      classe fait tourner le `@Scheduled` de l'outbox pour de vrai (elle pose `poll-interval=200ms`
+      sans annuler `initial-delay`, seule des quatre tests a contexte du service), et un tour
+      publiait la ligne entre son ecriture et sa mise en quarantaine. Le symptome tombait trois
+      lignes sous sa cause, et le test etait passe vert **quatre fois** avant d'etre declare fait.
+      Corrige en faisant naitre la ligne condamnee en une seule instruction ; **6 essais sur 6**
+      verts ensuite. Consigne en §5.
 - [ ] **P12-T6** Multi-broker (3 nœuds KRaft), `replication.factor=3`, `min.insync.replicas=2`.
       *Vérif* : tuer un broker, le cluster reste disponible.
 - [ ] **P12-T7** `docs/patterns/12-prod-readiness.md`.

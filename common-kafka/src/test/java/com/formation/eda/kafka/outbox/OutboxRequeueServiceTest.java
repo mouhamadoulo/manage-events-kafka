@@ -10,6 +10,8 @@ import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
 
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -156,6 +158,36 @@ class OutboxRequeueServiceTest {
     }
 
     @Test
+    @DisplayName("limit est borne des DEUX cotes")
+    void theLimitIsBoundedOnBothSides() {
+        // Le plancher protege d'un appel absurde, le plafond d'un appel HOSTILE : limit vient
+        // d'un parametre de requete, et la methode charge chaque ligne en memoire puis les
+        // serialise. Sur un service bloque, la table en porte des milliers.
+        assertThatThrownBy(() -> service.quarantined(0))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> service.quarantined(OutboxRequeueService.MAX_ROWS_PER_CALL + 1))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(String.valueOf(OutboxRequeueService.MAX_ROWS_PER_CALL));
+        assertThat(service.quarantined(OutboxRequeueService.MAX_ROWS_PER_CALL)).isEmpty();
+    }
+
+    @Test
+    @DisplayName("la route HTTP est optionnelle, et ABSENTE par defaut")
+    void theHttpRouteIsOffByDefault() throws Exception {
+        // Derive du FAIT — l'annotation portee par la methode @Bean — et non d'une declaration
+        // parallele. Ces deux routes republient des evenements metier sans authentification :
+        // le defaut doit etre de ne pas les avoir. matchIfMissing a false est la moitie qui
+        // compte, et c'est celle qu'une refactorisation « simplifions » emporterait.
+        ConditionalOnProperty garde = OutboxConfiguration.class
+                .getDeclaredMethod("outboxAdminController", OutboxRequeueService.class)
+                .getAnnotation(ConditionalOnProperty.class);
+
+        assertThat(garde).as("la route doit rester conditionnelle").isNotNull();
+        assertThat(garde.value()).containsExactly("eda.outbox.admin.enabled");
+        assertThat(garde.matchIfMissing()).as("une cle absente vaut desactive").isFalse();
+    }
+
+    @Test
     @DisplayName("la vue d'une ligne ne porte PAS le payload")
     void theRowViewCarriesNoPayload() {
         // Cette vue part dans une reponse HTTP, et le payload d'un evenement metier porte un
@@ -178,6 +210,17 @@ class OutboxRequeueServiceTest {
         private final List<OutboxRowState> rows = new ArrayList<>();
         private final java.util.Map<String, Long> progress = new java.util.HashMap<>();
         private final List<Long> requeued = new ArrayList<>();
+
+        @Override
+        public List<OutboxRowState> quarantinedRows(int limit) {
+            // Le double rend CE que la vue promet : les lignes condamnees, bornees. Sans cet
+            // override, la methode par defaut de l'interface leve, et le test du plafond
+            // echouait sur la preparation plutot que sur ce qu'il mesure.
+            return rows.stream()
+                    .filter(ligne -> ligne.quarantinedAt() != null)
+                    .limit(limit)
+                    .toList();
+        }
 
         @Override
         public long nextSequenceFor(String aggregateId) {

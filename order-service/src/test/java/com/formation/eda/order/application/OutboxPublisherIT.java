@@ -108,6 +108,9 @@ class OutboxPublisherIT {
     private com.formation.eda.kafka.outbox.OutboxRepository outboxRepository;
 
     @Autowired
+    private org.springframework.context.ApplicationContext context;
+
+    @Autowired
     private EmbeddedKafkaBroker broker;
 
     @BeforeEach
@@ -253,18 +256,34 @@ class OutboxPublisherIT {
     }
 
     @Test
+    @DisplayName("le contexte n'expose PAS la route d'administration sans le drapeau")
+    void theAdminRouteIsAbsentFromARealContext() {
+        // Le test de l'annotation vit dans common-kafka ; celui-ci verifie l'EFFET dans un vrai
+        // contexte Spring, ou la cle n'est pas posee. Les deux sont necessaires : une annotation
+        // juste sur un bean qu'une autre configuration redeclarerait ne protegerait rien.
+        assertThat(context.getBeanNamesForType(
+                com.formation.eda.kafka.outbox.OutboxAdminController.class))
+                .as("aucune route /admin/outbox tant que eda.outbox.admin.enabled n'est pas pose")
+                .isEmpty();
+        assertThat(requeueService)
+                .as("le service, lui, reste toujours disponible")
+                .isNotNull();
+    }
+
+    @Test
     @DisplayName("une ligne condamnee se reprend, et une ligne publiee ne se rouvre jamais")
     void aQuarantinedRowCanBeRequeuedAndAPublishedOneCannot() {
         // Le SQL de la reprise, contre une vraie base : ce qui ne se voit pas dans un double est
         // que l'update porte les MEMES conditions que les controles du service. Sans elles, une
         // ligne publiee entre la lecture et l'ecriture serait rouverte, et son evenement partirait
         // deux fois.
-        writeRaw("order-requeue", 1);
-        Long id = jdbc().sql("select id from outbox where aggregate_id = 'order-requeue'")
-                .query(Long.class).single();
-        jdbc().sql("update outbox set quarantined_at = clock_timestamp(), attempts = 10, "
-                        + "last_error = 'panne simulee' where id = ?")
-                .param(id).update();
+        // La ligne nait CONDAMNEE, en une seule instruction. L'ecrire en attente puis la
+        // condamner laisse une fenetre, et cette classe pose poll-interval=200ms SANS annuler
+        // initial-delay — contrairement aux trois autres tests a contexte du service : le tour
+        // de l'outbox tourne donc pour de vrai pendant le test et publiait la ligne dans cette
+        // fenetre, une fois sur quatre. La reprise etait alors refusee « deja publiee », et
+        // l'echec tombait sur `requeued()` trois lignes plus bas, loin de sa cause.
+        long id = writeQuarantined("order-requeue", 1, "panne simulee");
 
         assertThat(requeueService.quarantined(10)).extracting(OutboxRowState::id).contains(id);
 
@@ -317,6 +336,26 @@ class OutboxPublisherIT {
     }
 
     /** Écrit une ligne avec une séquence imposée, pour fabriquer trous et longues suites. */
+    /** Une ligne condamnee des sa naissance : aucune fenetre ou le tour de l'outbox puisse agir. */
+    private long writeQuarantined(String aggregateId, long sequence, String cause) {
+        OrderPlaced event = orderPlaced(aggregateId, sequence);
+        return jdbc().sql("""
+                insert into outbox (aggregate_id, aggregate_sequence, event_type, event_id,
+                                    correlation_id, partition_key, topic, payload,
+                                    attempts, last_error, quarantined_at)
+                values (?, ?, 'OrderPlaced', ?, ?, ?, ?, ?::jsonb, 10, ?, clock_timestamp())
+                returning id
+                """)
+                .param(aggregateId).param(sequence)
+                .param(event.envelope().eventId())
+                .param(event.envelope().correlationId())
+                .param(aggregateId)
+                .param(Topics.ORDER_EVENTS)
+                .param(payloadOf(event))
+                .param(cause)
+                .query(Long.class).single();
+    }
+
     private void writeRaw(String aggregateId, long sequence) {
         OrderPlaced event = orderPlaced(aggregateId, sequence);
         jdbc().sql("""

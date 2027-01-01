@@ -81,9 +81,22 @@ public class OutboxRequeueService {
     }
 
     /** Les lignes en quarantaine, les plus anciennement condamnées d'abord. */
+    /**
+     * Le plafond de {@link #quarantined(int)}.
+     *
+     * <p>WHY un plafond et pas seulement un plancher : {@code limit} vient d'un parametre de
+     * requete, et la methode charge chaque ligne en memoire puis les serialise en JSON. Sans
+     * borne haute, un seul appel a {@code ?limit=1000000} suffit a faire lire tout ce que la
+     * table porte — et sur un service bloque, elle en porte des milliers (1 855 mesurees sur
+     * inventory le 2026-12-31). Le chiffre n'a pas besoin d'etre grand : cette vue sert a
+     * trier, et un operateur qui voit cent lignes condamnees a deja sa reponse.
+     */
+    public static final int MAX_ROWS_PER_CALL = 100;
+
     public List<OutboxRowState> quarantined(int limit) {
-        if (limit < 1) {
-            throw new IllegalArgumentException("limit doit etre >= 1, recu : " + limit);
+        if (limit < 1 || limit > MAX_ROWS_PER_CALL) {
+            throw new IllegalArgumentException(
+                    "limit doit etre entre 1 et " + MAX_ROWS_PER_CALL + ", recu : " + limit);
         }
         return repository.quarantinedRows(limit);
     }
