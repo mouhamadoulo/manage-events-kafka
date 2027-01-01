@@ -2,6 +2,7 @@ package com.formation.eda.kafka.security;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.env.Environment;
 import org.springframework.mock.env.MockEnvironment;
@@ -27,6 +28,19 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @DisplayName("configuration de securite de l'API")
 class ApiSecurityConfigurationTest {
 
+    /**
+     * WHY un dossier temporaire : le secret de laboratoire est desormais tire dans un FICHIER, et
+     * un test qui laisserait le decodeur viser l'emplacement par defaut ecrirait dans le depot —
+     * donc un test a effet de bord, dont le resultat dependrait de ce qu'un lancement precedent a
+     * laisse. Le fichier est injecte, jamais resolu ici.
+     */
+    @TempDir
+    private Path dossierSecret;
+
+    private LabSecretFile labSecret() {
+        return new LabSecretFile(dossierSecret.resolve("jwt-secret"));
+    }
+
     @Test
     @DisplayName("la liste des routes ouvertes ne contient que des sondes")
     void theOpenRouteListOnlyHoldsProbes() {
@@ -37,15 +51,6 @@ class ApiSecurityConfigurationTest {
                 .allSatisfy(route -> assertThat(route).startsWith("/actuator/"))
                 .containsExactly("/actuator/health", "/actuator/health/**",
                         "/actuator/prometheus");
-    }
-
-    @Test
-    @DisplayName("le secret de laboratoire tient la longueur minimale de HS256")
-    void theLabSecretIsLongEnoughForHs256() {
-        // 256 bits, sinon Nimbus refuse de construire le decodeur — et l'echec arriverait au
-        // DEMARRAGE du service, pas ici.
-        assertThat(ApiSecurityConfiguration.LAB_SECRET.getBytes(
-                java.nio.charset.StandardCharsets.UTF_8).length).isGreaterThanOrEqualTo(32);
     }
 
     @Test
@@ -118,7 +123,7 @@ class ApiSecurityConfigurationTest {
         // infere une intention d'un reglage voisin est ce que ce depot demonte ailleurs.
         MockEnvironment env = new MockEnvironment().withProperty("server.address", "127.0.0.1");
 
-        assertThatThrownBy(() -> new ApiSecurityConfiguration().jwtDecoder("", false, env))
+        assertThatThrownBy(() -> new ApiSecurityConfiguration().jwtDecoder("", false, env, labSecret()))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining(ApiSecurityConfiguration.SECRET_ENV_VAR)
                 .hasMessageContaining(ApiSecurityConfiguration.ALLOW_LAB_SECRET_PROPERTY);
@@ -132,7 +137,7 @@ class ApiSecurityConfigurationTest {
         // pas — exactement comme SASL s'ajoute au bind loopback du broker securise (CLAUDE.md §1).
         MockEnvironment expose = new MockEnvironment().withProperty("server.address", "0.0.0.0");
 
-        assertThatThrownBy(() -> new ApiSecurityConfiguration().jwtDecoder("", true, expose))
+        assertThatThrownBy(() -> new ApiSecurityConfiguration().jwtDecoder("", true, expose, labSecret()))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("0.0.0.0");
     }
@@ -145,7 +150,7 @@ class ApiSecurityConfigurationTest {
         MockEnvironment expose = new MockEnvironment().withProperty("server.address", "0.0.0.0");
 
         assertThat(new ApiSecurityConfiguration()
-                .jwtDecoder("un-secret-bien-a-nous-de-32-octets-au-moins", false, expose))
+                .jwtDecoder("un-secret-bien-a-nous-de-32-octets-au-moins", false, expose, labSecret()))
                 .isNotNull();
     }
 
@@ -185,7 +190,8 @@ class ApiSecurityConfigurationTest {
         // `allowLab` en argument et resteraient verts si le defaut passait a true. Mesure : ce
         // sabotage exact est passe au travers de la premiere campagne de P12-T9.
         Parameter[] parametres = ApiSecurityConfiguration.class
-                .getDeclaredMethod("jwtDecoder", String.class, boolean.class, Environment.class)
+                .getDeclaredMethod("jwtDecoder", String.class, boolean.class,
+                        Environment.class, LabSecretFile.class)
                 .getParameters();
 
         assertThat(parametres[0].getAnnotation(Value.class).value())
@@ -211,7 +217,7 @@ class ApiSecurityConfigurationTest {
 
         // Meme avec l'opt-in : il dit « j'accepte la cle de laboratoire », pas « remplace la
         // mienne par elle si elle se perd ».
-        assertThatThrownBy(() -> new ApiSecurityConfiguration().jwtDecoder("", true, declare))
+        assertThatThrownBy(() -> new ApiSecurityConfiguration().jwtDecoder("", true, declare, labSecret()))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("DECLARE mais vide");
     }
@@ -223,6 +229,6 @@ class ApiSecurityConfigurationTest {
         // plus aucun `./mvnw spring-boot:run` de CLAUDE.md §3 ne demarrerait.
         MockEnvironment absent = new MockEnvironment().withProperty("server.address", "127.0.0.1");
 
-        assertThat(new ApiSecurityConfiguration().jwtDecoder("", true, absent)).isNotNull();
+        assertThat(new ApiSecurityConfiguration().jwtDecoder("", true, absent, labSecret())).isNotNull();
     }
 }

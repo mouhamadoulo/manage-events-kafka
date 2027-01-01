@@ -4210,11 +4210,59 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       ferait echouer tous les lancements de §3 d'un coup. Eprouve par deux sabotages, **2 sur 2**
       — la garde neutralisee fait tomber 1 test, la garde inversee en fait tomber 4.
 
-      *Reste ouvert, et c'est une decision de conception, pas un defaut de cette tache* : supprimer
-      la cle en dur plutot que l'encadrer, par un secret tire au hasard **par poste**, ecrit dans
-      un fichier ignore par git et relu par `mint-token.ps1`. Plus rien de publie dans le depot ne
-      serait alors une cle de signature valide, et le laboratoire demarrerait toujours sans
-      variable d'environnement. Cela touche le script, `SagaEndToEndIT` et les commandes de §3.
+      **La cle en dur a ete supprimee le 2027-01-01, et non seulement encadree.** Le secret de
+      laboratoire est desormais tire au hasard **par poste** (`LabSecretFile`) : 32 octets de
+      `SecureRandom`, encodes en base64url, ecrits dans `infra/secure/jwt-secret` — 43 octets, sans
+      saut de ligne final — a cote des certificats du profil securise, ignores par git pour la meme
+      raison. `mint-token.ps1` lit ce meme fichier. Plus rien de publie dans ce depot ne permet donc
+      de signer un jeton `admin`, et le laboratoire demarre toujours sans une seule variable
+      d'environnement, ce que chaque commande de §3 suppose.
+
+      *Le cout de la cle en dur se lisait a ses copies.* En la retirant, elle est apparue en **cinq**
+      exemplaires — la configuration, `OrderApiSecurityTest`, `SagaEndToEndIT`, `mint-token.ps1` et
+      un javadoc — et le javadoc de `SagaEndToEndIT` **disait** recopier faute de pouvoir importer :
+      la constante etait de portee paquet, et l'ouvrir aurait donne a tout le depot un acces direct
+      a la cle. La sortie n'est ni la recopie ni l'ouverture : publier le **NOM** de la propriete
+      (`SECRET_PROPERTY`, qui n'est pas un secret) et faire voyager la valeur par la configuration.
+      `saga-e2e` tire maintenant son propre secret et le passe en argument a ses six processus, ce
+      qui eprouve en prime le chemin du secret configure plutot que celui du repli.
+
+      *Ce que le fichier doit garantir, et qui ne va pas de soi.* Les six services demarrent souvent
+      ensemble : deux qui generent chacun leur cle au meme endroit laisseraient un jeton frappe pour
+      l'un rejete par l'autre, en 401, sans que rien ne nomme la cause. D'ou un deplacement atomique
+      **sans** `REPLACE_EXISTING`, qui donne au perdant la seule conduite juste — relire la cle du
+      gagnant. C'est la forme du `on conflict do nothing` suivi d'une relecture, dont P7-T6 a mesure
+      qu'elle est fiable par construction. Huit lecteurs concurrents obtiennent une seule cle. Un
+      fichier present mais **vide** est refuse au lieu d'etre remplace, pour la meme raison que la
+      propriete declaree a vide. Et les blancs de bordure sont nettoyes des deux cotes (`.strip()`
+      en Java, `.Trim()` en PowerShell) : c'est ce qui accorde les deux lecteurs, et l'ecriture ne
+      pose deliberement aucun saut de ligne.
+
+      *Verifie sur le service reel*, `order-service` relance, **5 cas sur 5** : un jeton frappe
+      depuis le fichier passe (404 sur une commande inexistante), l'**ancienne cle publiee du depot**
+      rend desormais **401**, un appel sans jeton 401, `/actuator/health` 200, et le jeton du fichier
+      sur `/admin/**` 403 faute du role. La rotation a ete eprouvee elle aussi : fichier supprime,
+      service redemarre, cle differente, generation journalisee une fois, jeton d'avant **401** et
+      jeton d'apres accepte — le javadoc promet une rotation faite a la main, et c'en est une.
+
+      **9 sabotages, 8 attrapes, et le neuvieme est une limite a connaitre.** Sont attrapes : le
+      deplacement qui ecrase au lieu d'echouer (la course), le fichier vide remplace en silence, la
+      longueur minimale non verifiee a la lecture, les blancs non nettoyes, un saut de ligne final
+      ecrit, une cle tiree sous le plancher de HS256, l'emplacement par defaut sorti du dossier
+      ignore, et la cle publiee reintroduite en **litteral nu**. Le neuvieme — la meme cle
+      reintroduite **concatenee** — passe au vert, et aucune sonde textuelle ne peut faire autrement.
+      C'est assume parce que les deux formes n'ont pas le meme auteur : un retour accidentel s'ecrit
+      en litteral, et ce test l'a prouve en se declenchant **deux fois** sur des javadoc pendant son
+      propre developpement ; un retour concatene est une dissimulation deliberee. Au passage, ces
+      deux declenchements ont montre qu'un garde-fou d'**absence** ne doit surtout pas retirer les
+      commentaires avant d'asserter — le remede de P11-T3, qui vaut pour un garde-fou de presence,
+      serait ici un angle mort. On concatene l'aiguille, et la sonde reste stricte.
+
+      *Effet de bord assume* : les contextes `@SpringBootTest` construisent le vrai bean, donc un
+      `./mvnw test` cree le fichier dans le depot. Il est ignore par git, et c'est ce qu'un poste de
+      developpement a de toute facon — le laboratoire est d'ailleurs utilisable juste apres un
+      build. Les tests unitaires de `LabSecretFile`, eux, visent un `@TempDir` : un test qui ecrirait
+      a l'emplacement par defaut dependrait de ce qu'un lancement precedent a laisse.
 
       *Le garde-fou est un contrat partage, pas six copies.* L'enonce demandait qu'« un en-tete
       ajoute a moitie » se voie ; six copies d'un test sont exactement la forme ou une protection

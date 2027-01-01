@@ -56,3 +56,9 @@ infra/data/
 # Certificats du profil securise (P12-T4) : regenerables par infra/secure/generate-certs.{sh,ps1}.
 # Jamais commites, meme en labo — une cle privee dans un depot est une habitude, pas un incident.
 infra/secure/certs/
+
+# Secret de signature JWT du laboratoire (P12-T9, 2027-01-01) : tire au hasard PAR POSTE au premier
+# demarrage d'un service, et relu par infra/secure/mint-token.ps1. Il a remplace une constante du
+# code source, que quiconque avait lu le depot pouvait utiliser pour signer un jeton admin.
+# Le supprimer invalide les jetons deja frappes ; le suivant sera tire au demarrage d'apres.
+infra/secure/jwt-secret

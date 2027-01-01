@@ -52,15 +52,15 @@ class SagaEndToEndIT {
     private static final String EMPTY_SKU = "SKU-E2E-VIDE";
 
     /**
-     * Le secret de laboratoire d'{@code ApiSecurityConfiguration}.
+     * La cle avec laquelle ces tests signent, et que les six services verifient.
      *
-     * <p>Recopie et non importe, et la raison n'est pas la dependance — ce module depend bien de
-     * {@code common-kafka} — mais la <b>visibilite</b> : {@code ApiSecurityConfiguration.LAB_SECRET}
-     * est de portee paquet, et l'ouvrir pour un test donnerait a n'importe quel code du depot un
-     * acces direct a la cle de signature. La recopie est un risque de divergence assume et borne :
-     * un secret qui changerait ferait echouer ces deux tests en 401, franchement.
+     * <p>Une seule declaration, dans {@link SagaStack} : elle est tiree au demarrage du test et
+     * passee aux six processus en argument. La version precedente <b>recopiait</b> le secret de
+     * laboratoire, faute de pouvoir l'importer (portee paquet), et assumait ce risque de
+     * divergence ; depuis que ce secret est tire au hasard par poste, la recopie n'est plus
+     * seulement risquee, elle est impossible — ce qui est tout l'interet.
      */
-    private static final String LAB_SECRET = "labo-eda-jwt-secret-a-remplacer-32o+";
+    private static final String JWT_SECRET = SagaStack.JWT_SECRET;
 
     private static JdbcClient orders;
     private static JdbcClient payments;
@@ -215,7 +215,7 @@ class SagaEndToEndIT {
                 + "\"exp\":%d}").formatted(subject, now, now + 3600));
         try {
             Mac mac = Mac.getInstance("HmacSHA256");
-            mac.init(new SecretKeySpec(LAB_SECRET.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            mac.init(new SecretKeySpec(JWT_SECRET.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
             byte[] signature = mac.doFinal((header + "." + payload)
                     .getBytes(StandardCharsets.UTF_8));
             return header + "." + payload + "."

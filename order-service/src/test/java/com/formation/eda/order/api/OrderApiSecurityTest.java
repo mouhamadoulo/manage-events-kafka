@@ -53,13 +53,22 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "spring.flyway.enabled=false",
         "spring.kafka.listener.auto-startup=false",
         "eda.saga.initial-delay=1h",
-        "eda.outbox.initial-delay=1h"})
+        "eda.outbox.initial-delay=1h",
+        // WHY un secret pose ici plutot que celui du laboratoire : depuis le 2027-01-01 le secret
+        // de laboratoire est tire au hasard par poste dans un fichier, donc un test ne peut plus
+        // le recopier — et c'est le but. Le poser explicitement eprouve en prime le chemin le plus
+        // proche de la production, celui du secret configure, au lieu du chemin de repli.
+        "eda.security.jwt.secret=" + OrderApiSecurityTest.SECRET})
 @AutoConfigureMockMvc
 @DisplayName("POST /orders, authentifie")
 class OrderApiSecurityTest {
 
-    /** Le meme secret que le defaut de laboratoire : le test signe avec la cle du service. */
-    private static final String SECRET = "labo-eda-jwt-secret-a-remplacer-32o+";
+    /**
+     * La cle avec laquelle ce test signe, et que le contexte verifie : les deux viennent de cette
+     * constante, donc elles ne peuvent pas diverger. Assez longue pour HS256 (32 octets minimum,
+     * sinon Nimbus refuse de construire le decodeur, au DEMARRAGE et non ici).
+     */
+    static final String SECRET = "secret-de-test-order-api-security-32o+";
 
     private static final String VALID_BODY = """
             {"lines":[{"sku":"SKU-1","quantity":2}],"currency":"EUR"}

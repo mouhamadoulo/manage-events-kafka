@@ -57,13 +57,14 @@ public class ApiSecurityConfiguration {
     private static final Logger log = LoggerFactory.getLogger(ApiSecurityConfiguration.class);
 
     /**
-     * Secret de laboratoire. Assez long pour HS256 (256 bits minimum, sinon Nimbus refuse de
-     * construire le decodeur) et volontairement reconnaissable.
+     * La propriete qui remplace le secret de laboratoire.
+     *
+     * <p>Publique, et ce n'en est pas une par negligence : un NOM de propriete n'est pas un secret,
+     * et c'est la portee paquet qui avait fait recopier le secret lui-meme dans {@code saga-e2e}
+     * (« la vraie raison est la visibilite »). Une chaine qu'on ne peut pas importer se retrouve
+     * ecrite deux fois, et deux declarations paralleles finissent par diverger.
      */
-    static final String LAB_SECRET = "labo-eda-jwt-secret-a-remplacer-32o+";
-
-    /** La propriete qui remplace le secret de laboratoire. */
-    static final String SECRET_PROPERTY = "eda.security.jwt.secret";
+    public static final String SECRET_PROPERTY = "eda.security.jwt.secret";
 
     /**
      * L'opt-in EXPLICITE au secret de laboratoire (P12-T9).
@@ -187,19 +188,27 @@ public class ApiSecurityConfiguration {
     /**
      * Decodeur HS256.
      *
-     * <p>Le garde-fou n'est pas decoratif : le secret par defaut est dans le depot, donc
-     * quiconque le lit peut signer un jeton {@code roles: [admin]}. Tant que le service n'ecoute
-     * que sur le loopback, c'est la meme surface que celle qu'on avait deja. Des que
-     * {@code server.address} s'en ecarte, ce secret devient une porte ouverte annoncee, et le
-     * service refuse de demarrer plutot que de l'ouvrir en silence.
+     * <p>Le garde-fou n'est pas decoratif, meme depuis que le secret de laboratoire est
+     * {@linkplain LabSecretFile tire au hasard par poste} plutot qu'ecrit dans le code : il vit en
+     * clair sur le disque, les six services le partagent et rien ne le renouvelle. Tant que le
+     * service n'ecoute que sur le loopback, c'est la meme surface que celle qu'on avait deja. Des
+     * que {@code server.address} s'en ecarte, le service refuse de demarrer plutot que d'exposer
+     * une authentification que personne n'a vraiment configuree.
      */
+    @Bean
+    LabSecretFile labSecretFile() {
+        return LabSecretFile.atDefaultLocation();
+    }
+
     @Bean
     JwtDecoder jwtDecoder(@Value("${" + SECRET_PROPERTY + ":}") String configured,
                           @Value("${" + ALLOW_LAB_SECRET_PROPERTY + ":false}") boolean allowLab,
-                          Environment environment) {
+                          Environment environment,
+                          LabSecretFile labSecret) {
         // Pas de valeur par defaut dans le @Value : une cle utilisable qui arrive toute seule est
         // une cle que personne n'a choisie. Absente, soit l'opt-in est declare, soit on s'arrete.
         String secret = configured;
+        boolean duLaboratoire = false;
 
         // WHY distinguer « absente » de « declaree et vide » : le @Value rend la meme chaine vide
         // dans les deux cas, mais les deux situations n'ont rien a voir. Une propriete ABSENTE
@@ -214,8 +223,8 @@ public class ApiSecurityConfiguration {
             throw new IllegalStateException(
                     SECRET_PROPERTY + " est DECLARE mais vide. Ce n'est pas « pas de secret » : "
                             + "c'est un secret qui s'est perdu en route. Le service refuse de "
-                            + "retomber sur la cle de laboratoire publiee dans le depot, qui "
-                            + "rendrait tout jeton admin forgeable — verifier la valeur de "
+                            + "retomber sur le secret de laboratoire du poste, qui ferait "
+                            + "accepter d'autres jetons que les siens — verifier la valeur de "
                             + SECRET_ENV_VAR + ", ou retirer la cle pour assumer le laboratoire.");
         }
 
@@ -226,10 +235,13 @@ public class ApiSecurityConfiguration {
                                 + "explicitement " + ALLOW_LAB_SECRET_PROPERTY + ": true pour "
                                 + "accepter la cle de laboratoire publiee dans le depot");
             }
-            secret = LAB_SECRET;
+            // Tire au hasard par poste depuis le 2027-01-01, et non plus une constante du code
+            // source : plus rien de publie dans ce depot n'est une cle de signature valide.
+            secret = labSecret.readOrCreate();
+            duLaboratoire = true;
         }
 
-        if (LAB_SECRET.equals(secret)) {
+        if (duLaboratoire) {
             String address = environment.getProperty("server.address", "");
             if (!isLoopback(address)) {
                 throw new IllegalStateException(
@@ -240,8 +252,9 @@ public class ApiSecurityConfiguration {
                                 + " ne couvre QUE le loopback : il dit qu'on accepte une cle "
                                 + "publique, pas qu'on accepte de l'exposer.");
             }
-            log.warn("secret JWT de LABORATOIRE en place : n'importe qui ayant lu le depot peut "
-                    + "signer un jeton admin. Acceptable uniquement lie au loopback.");
+            log.warn("secret JWT de LABORATOIRE en place, tire au hasard dans {} : il n'est pas "
+                    + "publie, mais il est en clair sur le disque, partage par les six services et "
+                    + "jamais renouvele. Acceptable uniquement lie au loopback.", labSecret.path());
         }
 
         SecretKeySpec key = new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8),
