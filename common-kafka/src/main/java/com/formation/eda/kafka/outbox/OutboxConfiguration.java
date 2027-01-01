@@ -5,6 +5,7 @@ import com.formation.eda.kafka.observability.TracePropagation;
 import com.formation.eda.events.EventTypeRegistry;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.Bean;
@@ -87,6 +88,43 @@ public class OutboxConfiguration {
     @Bean
     OutboxQuarantine outboxQuarantine(OutboxRepository outboxRepository, OutboxProperties properties) {
         return new OutboxQuarantine(outboxRepository, properties);
+    }
+
+    /**
+     * La reprise d'une ligne condamnee, et son endpoint.
+     *
+     * <p>WHY les deux ici plutot que dans chaque service : les quatre services a outbox ont
+     * exactement le meme besoin, et recopier un controleur quatre fois est la facon connue de
+     * n'en corriger que trois. Le bean n'existe donc que la ou {@code OutboxConfiguration} est
+     * importee — order, payment, inventory, shipping —, et pas chez les deux services qui n'ont
+     * pas d'outbox a eux.
+     */
+    @Bean
+    OutboxRequeueService outboxRequeueService(OutboxRepository outboxRepository) {
+        return new OutboxRequeueService(outboxRepository);
+    }
+
+    /**
+     * L'endpoint n'existe QUE si on le demande, et le defaut est de ne pas l'avoir.
+     *
+     * <p>WHY ce drapeau : ces deux routes republient des evenements metier sans la moindre
+     * authentification, et {@code /admin/dlt} — le precedent du depot — n'est garde par rien du
+     * tout. Suivre ce precedent reviendrait a ajouter une seconde surface ouverte en comptant sur
+     * le bind loopback de CLAUDE.md §1 comme unique protection. Or ce bind n'isole deja pas des
+     * CONTENEURS sur Docker Desktop (mesure en P11-T2 : un conteneur voisin joint un service lie
+     * a {@code 127.0.0.1}), donc « non publie » ne veut pas dire « injoignable ».
+     *
+     * <p>Le service, lui, reste toujours disponible : c'est la route HTTP qui est optionnelle,
+     * pas la capacite de reprendre une ligne. {@code matchIfMissing} est laisse a son defaut
+     * ({@code false}) — une cle absente vaut desactive.
+     *
+     * <p>Pour l'activer : {@code eda.outbox.admin.enabled: true}. L'authentification reste a
+     * faire, pour cette route comme pour {@code /admin/dlt} : c'est le sujet de P12-T8.
+     */
+    @Bean
+    @ConditionalOnProperty("eda.outbox.admin.enabled")
+    OutboxAdminController outboxAdminController(OutboxRequeueService outboxRequeueService) {
+        return new OutboxAdminController(outboxRequeueService);
     }
 
     @Bean

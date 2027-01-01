@@ -99,6 +99,33 @@
           NoClassDefFoundError pour tout service qui importerait KafkaHealthConfiguration sans
           actuator — exactement l'argument de micrometer-core ci-dessus.
         -->
+        <!-- optional : seuls les services qui importent OutboxConfiguration ont besoin du web,
+             et une dependance optionnelle n'est pas transitive — analytics-service, qui ne
+             l'importe pas, ne la recoit donc pas d'ici. Elle sert au seul OutboxAdminController,
+             dont le bean n'est declare que par cette configuration. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <!-- optional, et pour la meme raison que le web ci-dessus : seuls les services qui
+             importent ApiSecurityConfiguration en ont besoin. Une dependance optionnelle n'est
+             pas transitive, donc les services encore non authentifies (P12-T9) ne la recoivent
+             pas d'ici et continuent de demarrer sans chaine de filtres.
+
+             WHY ce nom d'artefact : sous Boot 4 les starters de securite ont ete renommes, et
+             les auto-configurations ont change de paquet —
+             org.springframework.boot.security.autoconfigure.* et
+             org.springframework.boot.security.oauth2.server.resource.autoconfigure.*, et non
+             org.springframework.boot.autoconfigure.security.* que donnent tous les exemples
+             Boot 2/3. Verifie par `jar tf` sur le depot local. Le nom Boot 3
+             (spring-boot-starter-oauth2-resource-server) est encore gere par le BOM 4.2.0, donc
+             les deux resolvent : c'est le PAQUET qui change, pas la resolution Maven. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-security-oauth2-resource-server</artifactId>
+            <optional>true</optional>
+        </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-actuator</artifactId>
@@ -199,6 +226,21 @@
         <dependency>
             <groupId>org.flywaydb</groupId>
             <artifactId>flyway-database-postgresql</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!--
+          Le contrat de surface HTTP (P12-T9) vit dans ces sources de test et est publie par le
+          test-jar : il lui faut donc MockMvc et les post-processeurs de securite ici. Sous Boot 4,
+          MockMvc n'est PAS dans spring-boot-starter-test (CLAUDE.md §5).
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-webmvc-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-security-test</artifactId>
             <scope>test</scope>
         </dependency>
     </dependencies>

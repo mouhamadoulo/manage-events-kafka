@@ -137,4 +137,38 @@ public interface OutboxRepository {
     default long quarantinedCount() {
         throw new UnsupportedOperationException("implemente par JdbcOutboxRepository");
     }
+
+    /**
+     * L'etat d'une ligne, payload exclu : de quoi DECIDER, pas de quoi publier.
+     *
+     * <p>Rend {@code empty} si la ligne n'existe pas. Ne filtre ni sur la quarantaine ni sur la
+     * publication — c'est l'appelant qui doit pouvoir distinguer « introuvable » de « pas en
+     * quarantaine », et une requete qui filtrerait deja confondrait les deux.
+     */
+    default Optional<OutboxRowState> rowState(long id) {
+        throw new UnsupportedOperationException("implemente par JdbcOutboxRepository");
+    }
+
+    /** Les lignes en quarantaine, les plus anciennement condamnees d'abord. */
+    default List<OutboxRowState> quarantinedRows(int limit) {
+        throw new UnsupportedOperationException("implemente par JdbcOutboxRepository");
+    }
+
+    /**
+     * Remet une ligne condamnee en attente : leve {@code quarantined_at}, remet le compteur de
+     * tentatives a zero et efface {@code last_error}.
+     *
+     * <p>WHY remettre {@code attempts} a zero : le budget de tentatives mesure une <b>duree de
+     * panne</b> (P11-T7). Le laisser a son plafond ferait re-condamner la ligne au premier
+     * echec, y compris transitoire — la reprise n'aurait alors servi qu'a un seul essai.
+     *
+     * <p>WHY effacer {@code last_error} : la ligne redevient en attente, et une ligne en attente
+     * qui porte une erreur ne se lit pas. La cause n'est pas perdue pour autant, le service de
+     * reprise la journalisant et la rendant dans son rapport.
+     *
+     * @return {@code false} si la ligne n'etait plus condamnee ou avait ete publiee entre-temps.
+     */
+    default boolean requeue(long id) {
+        throw new UnsupportedOperationException("implemente par JdbcOutboxRepository");
+    }
 }

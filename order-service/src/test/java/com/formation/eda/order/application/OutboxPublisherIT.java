@@ -6,6 +6,8 @@ import com.formation.eda.events.order.OrderLine;
 import com.formation.eda.events.order.OrderPlaced;
 import com.formation.eda.kafka.json.SchemaCatalog;
 import com.formation.eda.kafka.outbox.OutboxPublisher;
+import com.formation.eda.kafka.outbox.OutboxRequeueService;
+import com.formation.eda.kafka.outbox.OutboxRowState;
 import com.formation.eda.kafka.outbox.OutboxWriter;
 import io.confluent.kafka.schemaregistry.client.SchemaRegistryClient;
 import io.confluent.kafka.schemaregistry.testutil.MockSchemaRegistry;
@@ -98,6 +100,15 @@ class OutboxPublisherIT {
 
     @Autowired
     private TransactionTemplate transactions;
+
+    @Autowired
+    private com.formation.eda.kafka.outbox.OutboxRequeueService requeueService;
+
+    @Autowired
+    private com.formation.eda.kafka.outbox.OutboxRepository outboxRepository;
+
+    @Autowired
+    private org.springframework.context.ApplicationContext context;
 
     @Autowired
     private EmbeddedKafkaBroker broker;
@@ -194,11 +205,157 @@ class OutboxPublisherIT {
         assertThat(endOffset()).isEqualTo(after);
     }
 
+    @Test
+    @DisplayName("la sequence ne redemarre pas sous la marque de progres")
+    void theSequenceNeverRestartsBelowTheProgressMark() {
+        // Le defaut trouve le 2026-12-31. La sequence venait de max(outbox.aggregate_sequence),
+        // et la marque de progres vit dans une AUTRE table : les deux n'ont pas la meme duree de
+        // vie. Des que la table outbox perd ses lignes publiees — purge de P5-T5, nettoyage de
+        // laboratoire, truncate d'un test — le compteur redemarre SOUS la marque, et l'agregat
+        // est bloque pour toujours. Le harnais de ce test est d'ailleurs ce qui l'a cache : son
+        // clean() vide les deux tables ensemble, donc aucune execution ne pouvait les desaccorder.
+        write(orderPlaced("order-purge", 1));
+        publisher.publishPending();
+        assertThat(progressOf("order-purge")).isEqualTo(1L);
+
+        jdbc().sql("delete from outbox where aggregate_id = 'order-purge'").update();
+        write(orderPlaced("order-purge", 1));
+
+        assertThat(sequencesPendingOf("order-purge"))
+                .as("la ligne neuve doit porter 2 : la 1 a deja ete publiee, et une sequence ne "
+                        + "se rejoue pas. A 1, l'agregat attend une 2 qui n'arrivera jamais")
+                .containsExactly(2L);
+
+        publisher.publishPending();
+        assertThat(sequencesPendingOf("order-purge"))
+                .as("et elle doit partir : c'est tout l'objet de la correction")
+                .isEmpty();
+    }
+
+    @Test
+    @DisplayName("un agregat bloque n'affame pas les autres")
+    void oneStalledAggregateDoesNotStarveTheOthers() {
+        // Le lot est trie par aggregate_id et BORNE (batch-size, 100 par defaut). Un agregat
+        // bloque qui porte plus de lignes que le lot le remplit donc entierement, a chaque tour,
+        // pour toujours : tous les autres agregats sont affames, y compris ceux dont la sequence
+        // est parfaitement contigue. C'est ce qui a fige 1 843 lignes alors que trois agregats sur
+        // cinq etaient sains.
+        for (long sequence = 2; sequence <= 102; sequence++) {
+            writeRaw("aaa-bloque", sequence);   // la 1 manque : l'agregat attend
+        }
+        writeRaw("zzz-pret", 1);
+
+        publisher.publishPending();
+
+        assertThat(sequencesPendingOf("zzz-pret"))
+                .as("l'agregat sain doit avoir ete publie, meme derriere 101 lignes bloquees")
+                .isEmpty();
+        assertThat(sequencesPendingOf("aaa-bloque"))
+                .as("et l'agregat bloque doit le rester : son ordre passe avant le debit")
+                .hasSize(101);
+    }
+
+    @Test
+    @DisplayName("le contexte n'expose PAS la route d'administration sans le drapeau")
+    void theAdminRouteIsAbsentFromARealContext() {
+        // Le test de l'annotation vit dans common-kafka ; celui-ci verifie l'EFFET dans un vrai
+        // contexte Spring, ou la cle n'est pas posee. Les deux sont necessaires : une annotation
+        // juste sur un bean qu'une autre configuration redeclarerait ne protegerait rien.
+        assertThat(context.getBeanNamesForType(
+                com.formation.eda.kafka.outbox.OutboxAdminController.class))
+                .as("aucune route /admin/outbox tant que eda.outbox.admin.enabled n'est pas pose")
+                .isEmpty();
+        assertThat(requeueService)
+                .as("le service, lui, reste toujours disponible")
+                .isNotNull();
+    }
+
+    @Test
+    @DisplayName("une ligne condamnee se reprend, et une ligne publiee ne se rouvre jamais")
+    void aQuarantinedRowCanBeRequeuedAndAPublishedOneCannot() {
+        // Le SQL de la reprise, contre une vraie base : ce qui ne se voit pas dans un double est
+        // que l'update porte les MEMES conditions que les controles du service. Sans elles, une
+        // ligne publiee entre la lecture et l'ecriture serait rouverte, et son evenement partirait
+        // deux fois.
+        // La ligne nait CONDAMNEE, en une seule instruction. L'ecrire en attente puis la
+        // condamner laisse une fenetre, et cette classe pose poll-interval=200ms SANS annuler
+        // initial-delay — contrairement aux trois autres tests a contexte du service : le tour
+        // de l'outbox tourne donc pour de vrai pendant le test et publiait la ligne dans cette
+        // fenetre, une fois sur quatre. La reprise etait alors refusee « deja publiee », et
+        // l'echec tombait sur `requeued()` trois lignes plus bas, loin de sa cause.
+        long id = writeQuarantined("order-requeue", 1, "panne simulee");
+
+        assertThat(requeueService.quarantined(10)).extracting(OutboxRowState::id).contains(id);
+
+        OutboxRequeueService.RequeueReport rapport = requeueService.requeue(id);
+
+        assertThat(rapport.requeued()).isTrue();
+        assertThat(rapport.previousError()).isEqualTo("panne simulee");
+        assertThat(jdbc().sql("select attempts from outbox where id = ?").param(id)
+                .query(Integer.class).single())
+                .as("le budget de tentatives mesure une duree de panne : il repart de zero")
+                .isZero();
+        assertThat(requeueService.quarantined(10)).extracting(OutboxRowState::id)
+                .doesNotContain(id);
+
+        // Et elle repart vraiment : la reprise n'a de sens que si le publisher la reprend.
+        publisher.publishPending();
+        assertThat(sequencesPendingOf("order-requeue")).isEmpty();
+
+        // Publiee, puis condamnee a la main : l'update doit refuser de la rouvrir.
+        jdbc().sql("update outbox set quarantined_at = clock_timestamp() where id = ?")
+                .param(id).update();
+        assertThat(requeueService.requeue(id).outcome())
+                .isEqualTo(OutboxRequeueService.Outcome.CONFLICT);
+        // Et le garde SQL pour lui-meme : le service refuse AVANT d'y arriver, donc sans cet
+        // appel direct, `and published_at is null` ne serait couvert par rien. C'est la seule
+        // protection qui reste si la ligne est publiee entre la lecture du service et son update.
+        assertThat(outboxRepository.requeue(id))
+                .as("l'update doit refuser une ligne publiee, meme appele directement")
+                .isFalse();
+        assertThat(jdbc().sql("select quarantined_at is not null from outbox where id = ?")
+                .param(id).query(Boolean.class).single())
+                .as("rien ne doit avoir bouge sur une ligne deja publiee")
+                .isTrue();
+    }
+
+    private Long progressOf(String aggregateId) {
+        return jdbc().sql("select last_published_sequence from outbox_progress "
+                        + "where aggregate_id = ?")
+                .param(aggregateId).query(Long.class).optional().orElse(null);
+    }
+
+    private List<Long> sequencesPendingOf(String aggregateId) {
+        return jdbc().sql("select aggregate_sequence from outbox where aggregate_id = ? "
+                        + "and published_at is null order by aggregate_sequence")
+                .param(aggregateId).query(Long.class).list();
+    }
+
     private void write(OrderPlaced event) {
         transactions.executeWithoutResult(status -> outbox.write(Topics.ORDER_EVENTS, event));
     }
 
     /** Écrit une ligne avec une séquence imposée, pour fabriquer trous et longues suites. */
+    /** Une ligne condamnee des sa naissance : aucune fenetre ou le tour de l'outbox puisse agir. */
+    private long writeQuarantined(String aggregateId, long sequence, String cause) {
+        OrderPlaced event = orderPlaced(aggregateId, sequence);
+        return jdbc().sql("""
+                insert into outbox (aggregate_id, aggregate_sequence, event_type, event_id,
+                                    correlation_id, partition_key, topic, payload,
+                                    attempts, last_error, quarantined_at)
+                values (?, ?, 'OrderPlaced', ?, ?, ?, ?, ?::jsonb, 10, ?, clock_timestamp())
+                returning id
+                """)
+                .param(aggregateId).param(sequence)
+                .param(event.envelope().eventId())
+                .param(event.envelope().correlationId())
+                .param(aggregateId)
+                .param(Topics.ORDER_EVENTS)
+                .param(payloadOf(event))
+                .param(cause)
+                .query(Long.class).single();
+    }
+
     private void writeRaw(String aggregateId, long sequence) {
         OrderPlaced event = orderPlaced(aggregateId, sequence);
         jdbc().sql("""

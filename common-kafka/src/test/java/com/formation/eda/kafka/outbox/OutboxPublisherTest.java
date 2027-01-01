@@ -178,6 +178,42 @@ class OutboxPublisherTest {
         assertThat(rows.publishedIds).containsExactly(42L, 7L);
     }
 
+    @Test
+    @DisplayName("un agregat dont la sequence est RETOMBEE sous son progres est mis en quarantaine")
+    void anAggregateWhoseSequenceFellBelowItsProgressIsQuarantined() {
+        // La situation exacte observee en production le 2026-12-31 : le progres dit 6, la plus
+        // petite ligne en attente porte 1. Aucune ecriture future ne peut combler cela — les
+        // sequences ne reculent pas, et l'index unique interdit de reecrire la 6. L'agregat est
+        // donc bloque POUR TOUJOURS, et il l'etait en log.debug, donc en silence.
+        repository.published("SKU-9", 6);
+        repository.pending(row(1, "SKU-9", 1), row(2, "SKU-9", 2));
+
+        publisher.publishPending();
+
+        assertThat(rows.publishedIds).isEmpty();
+        assertThat(repository.quarantined)
+                .as("un blocage definitif doit etre visible : la quarantaine est ce que "
+                        + "l'indicateur de sante et l'alerte EdaOutboxStuck regardent deja")
+                .containsExactly(1L);
+    }
+
+    @Test
+    @DisplayName("un agregat qui attend une sequence A VENIR reste en attente, sans quarantaine")
+    void anAggregateWaitingForAFutureSequenceStaysPending() {
+        // L'autre sens du trou, et il ne se traite pas pareil : la ligne 2 n'a peut-etre pas
+        // encore commite. Quarantiner ici condamnerait une situation parfaitement normale — c'est
+        // la distinction transitoire / definitif de P11-T7, appliquee a l'ordre des sequences.
+        repository.published("SKU-9", 1);
+        repository.pending(row(1, "SKU-9", 3));
+
+        publisher.publishPending();
+
+        assertThat(rows.publishedIds).isEmpty();
+        assertThat(repository.quarantined)
+                .as("une sequence a venir peut encore arriver : rien a condamner")
+                .isEmpty();
+    }
+
     private static OutboxRecord row(long id, String aggregateId, long sequence) {
         return new OutboxRecord(id, aggregateId, sequence, "OrderPlaced", UUID.randomUUID(),
                 "corr-1", aggregateId, "shop.order.events.v1", "{\"a\":1}", 0, null);

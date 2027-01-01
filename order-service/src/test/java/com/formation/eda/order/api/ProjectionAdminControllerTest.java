@@ -13,8 +13,11 @@ import org.springframework.test.web.servlet.MockMvc;
 import java.util.List;
 
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -53,7 +56,7 @@ class ProjectionAdminControllerTest {
         when(rebuildService.rebuildAll())
                 .thenReturn(new RebuildReport(3, 2, 1, List.of("order-b"), 3, 42));
 
-        mockMvc.perform(post("/admin/projections/order-summary/rebuild"))
+        mockMvc.perform(post("/admin/projections/order-summary/rebuild").with(adminToken()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.aggregates").value(3))
                 .andExpect(jsonPath("$.projected").value(2))
@@ -65,7 +68,7 @@ class ProjectionAdminControllerTest {
     @Test
     @DisplayName("le GET est REFUSE : un GET qui purge une table se declenche par une balise img")
     void getIsRefused() throws Exception {
-        mockMvc.perform(get("/admin/projections/order-summary/rebuild"))
+        mockMvc.perform(get("/admin/projections/order-summary/rebuild").with(adminToken()))
                 .andExpect(status().isMethodNotAllowed());
 
         // Et surtout : rien n'a ete reconstruit. Un 405 rendu APRES l'effet ne servirait a rien.
@@ -80,10 +83,31 @@ class ProjectionAdminControllerTest {
         when(rebuildService.rebuildAll())
                 .thenThrow(new IllegalStateException("reconstruction refusee, la projection n'a pas ete touchee"));
 
-        mockMvc.perform(post("/admin/projections/order-summary/rebuild"))
+        mockMvc.perform(post("/admin/projections/order-summary/rebuild").with(adminToken()))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.title").value("Reconstruction refusee"))
                 .andExpect(jsonPath("$.detail").value(
                         org.hamcrest.Matchers.containsString("n'a pas ete touchee")));
     }
+    @Test
+    @DisplayName("sans le role admin, la reconstruction est refusee en 403")
+    void withoutTheAdminRoleTheRebuildIsRefused() throws Exception {
+        // WHY ce test ICI et pas seulement dans OrderApiSecurityTest : la regle `/admin/**` vit
+        // dans common-kafka, loin de cette route. Un refactoring qui deplacerait cette route hors
+        // de `/admin` — vers `/projections`, par exemple — la ferait retomber sous le simple
+        // `authenticated()`, et n'importe quel client pourrait reconstruire la projection. Rien
+        // ne le signalerait : la route repondrait 200, ce qu'un test de reconstruction attend.
+        mockMvc.perform(post("/admin/projections/order-summary/rebuild")
+                        .with(jwt().jwt(token -> token.subject("client-ordinaire"))))
+                .andExpect(status().isForbidden());
+
+        verifyNoInteractions(rebuildService);
+    }
+
+    /** Un jeton d'operateur : sujet quelconque, et le role que `/admin/**` exige. */
+    private static org.springframework.test.web.servlet.request.RequestPostProcessor adminToken() {
+        return jwt().jwt(token -> token.subject("operateur-1"))
+                .authorities(new SimpleGrantedAuthority("ROLE_admin"));
+    }
+
 }

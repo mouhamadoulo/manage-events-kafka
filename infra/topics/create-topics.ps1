@@ -9,6 +9,24 @@ $Container = if ($env:KAFKA_CONTAINER) { $env:KAFKA_CONTAINER } else { 'kafka' }
 $Bootstrap = if ($env:KAFKA_BOOTSTRAP) { $env:KAFKA_BOOTSTRAP } else { 'localhost:19092' }
 $Kt = '/opt/kafka/bin/kafka-topics.sh'
 
+# Un broker authentifie exige un fichier de proprietes client (P12-T4) ; le broker en clair le
+# refuse. D'ou un tableau vide par defaut plutot qu'une chaine vide : « --command-config '' »
+# ferait echouer la commande sur un fichier introuvable.
+#   $env:KAFKA_CONTAINER = 'kafka-secure'
+#   $env:KAFKA_BOOTSTRAP = 'localhost:9094'
+#   $env:KAFKA_COMMAND_CONFIG = '/tmp/app.properties'
+$Auth = if ($env:KAFKA_COMMAND_CONFIG) { @('--command-config', $env:KAFKA_COMMAND_CONFIG) } else { @() }
+
+# Le profil `cluster` de P12-T6 a trois noeuds : les memes topics s'y creent en replication 3
+# avec min.insync.replicas=2. Les valeurs par defaut restent celles du broker unique, donc
+# lancer ce script sans rien poser ne change pas de comportement.
+#   $env:KAFKA_CONTAINER = 'kafka-1'
+#   $env:KAFKA_BOOTSTRAP = 'localhost:19092'
+#   $env:KAFKA_REPLICATION_FACTOR = '3'
+#   $env:KAFKA_MIN_ISR = '2'
+$Replication = if ($env:KAFKA_REPLICATION_FACTOR) { $env:KAFKA_REPLICATION_FACTOR } else { '1' }
+$MinIsr = if ($env:KAFKA_MIN_ISR) { $env:KAFKA_MIN_ISR } else { '' }
+
 $OneDay = 86400000
 $SevenDays = 604800000
 $ThirtyDays = 2592000000
@@ -22,6 +40,12 @@ function New-KafkaTopic {
     )
 
     $cfg = @('--config', "cleanup.policy=$Policy")
+    # WHY pose sur le TOPIC et pas seulement sur le broker : le defaut du broker ne s'applique
+    # qu'a la creation, et un topic cree avant le reglage le garde. L'ecrire ici rend la
+    # garantie lisible dans --describe, donc verifiable.
+    if ($MinIsr) {
+        $cfg += @('--config', "min.insync.replicas=$MinIsr")
+    }
     if ($Policy -eq 'delete' -and $RetentionMs -gt 0) {
         $cfg += @('--config', "retention.ms=$RetentionMs")
     }
@@ -32,11 +56,11 @@ function New-KafkaTopic {
 
     Write-Host "  -> $Name ($Partitions p, $Policy)"
     $args = @('exec', '-i', $Container, $Kt,
-              '--bootstrap-server', $Bootstrap,
+              '--bootstrap-server', $Bootstrap) + $Auth + @(
               '--create', '--if-not-exists',
               '--topic', $Name,
               '--partitions', $Partitions,
-              '--replication-factor', '1') + $cfg
+              '--replication-factor', $Replication) + $cfg
     & docker @args | Out-Null
 }
 
@@ -66,8 +90,14 @@ New-KafkaTopic 'shop.fraud.events.v1'     3 'delete' $ThirtyDays
 Write-Host 'Etat du stock, compacte (phase 9, P9-T10) :'
 New-KafkaTopic 'shop.inventory.state.v1'  3 'compact'
 
-Write-Host 'Event store (phase 8) :'
-# Compacte : la derniere valeur par cle est conservee indefiniment.
+Write-Host 'Snapshots d''agregat, compacte (phase 8) :'
+# Compacte : la derniere valeur par cle est conservee indefiniment. C'est la bonne politique
+# pour un SNAPSHOT (un etat par agregat) et la MAUVAISE pour un journal d'evenements. Mesure en
+# P12-T2, sur les 228 evenements reellement en base : clees par orderId et compactees, il en
+# reste 114, et les 114 survivants sont TOUS des OrderCancelled. Chaque OrderPlaced a disparu,
+# donc plus aucun agregat n'est reconstructible — la compaction garde la reponse et jette la
+# question. Le journal vit en base (order_events, cle primaire (aggregate_id, sequence)) ; ce
+# topic attend des snapshots d'agregat, et reste vide jusqu'a ce qu'on en publie.
 New-KafkaTopic 'shop.order.store.v1'      3 'compact'
 
 # Laboratoire des transactions (phase 7). 1 partition : l'experience P7-T4 observe le dernier
@@ -95,4 +125,4 @@ foreach ($base in @('shop.order.events.v1', 'shop.payment.events.v1', 'shop.inve
 
 Write-Host ''
 Write-Host 'Topics existants :'
-& docker exec -i $Container $Kt --bootstrap-server $Bootstrap --list | Sort-Object
+& docker (@('exec', '-i', $Container, $Kt, '--bootstrap-server', $Bootstrap) + $Auth + @('--list')) | Sort-Object

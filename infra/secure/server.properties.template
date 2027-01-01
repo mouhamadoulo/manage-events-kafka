@@ -1,0 +1,134 @@
+# Broker du profil securise (P12-T4) — SASL/SCRAM-SHA-512 + TLS. LABORATOIRE UNIQUEMENT.
+#
+# Gabarit : l'entrypoint remplace __ADMIN_PASSWORD__ et __SSL_PASSWORD__ par les variables
+# d'environnement du compose. Les mots de passe ne sont donc pas dans le depot — ils sont dans le
+# compose, avec un defaut de labo, comme toute valeur locale de ce projet (CLAUDE.md §4).
+#
+# Ce fichier remplace entierement la configuration que l'image apache/kafka derive des variables
+# KAFKA_*. Raison : l'image formate le stockage par kafka.docker.KafkaDockerWrapper, qui n'expose
+# AUCUN moyen de passer --add-scram — et sans credential amorce dans les metadonnees, un broker
+# dont l'inter-broker est en SASL ne peut s'authentifier aupres de personne, pas meme de lui-meme.
+# C'est le probleme de l'oeuf et de la poule de SCRAM en KRaft, et --add-scram au formatage est sa
+# seule reponse propre.
+
+# --- Identite du noeud ---------------------------------------------------------------------
+node.id=1
+process.roles=broker,controller
+controller.quorum.voters=1@localhost:9093
+
+# --- Listeners ------------------------------------------------------------------------------
+# CONTROLLER reste en PLAINTEXT, et c'est un choix, pas un oubli : en mono-noeud le quorum KRaft
+# ne sort jamais du conteneur (voters = localhost:9093), le port n'est publie nulle part, et
+# l'amorcer en SASL demanderait un second jeu de credentials pour un trafic qui ne traverse aucun
+# reseau. A revoir en P12-T6, ou trois noeuds se parleront vraiment.
+#
+# INTERNAL : schema-registry et kafka-ui, depuis le reseau Docker. Porte aussi l'inter-broker.
+# EXTERNAL : les services Spring, lances sur l'hote. Seul port publie, et seulement sur 127.0.0.1.
+# CONTROLLER sur localhost, et non 0.0.0.0 : c'est la regle de CLAUDE.md §1 appliquee a un
+# listener INTERNE, ce qui ne va pas de soi puisque son port n'est publie nulle part. Mais « non
+# publie » ne veut pas dire « injoignable » : tout conteneur du reseau Docker atteint
+# kafka-secure:9093, en clair, sur un listener qui sert des operations d'administration — et
+# P11-T2 a mesure que les conteneurs de ce poste atteignent tout. Le quorum (1@localhost:9093) et
+# le healthcheck (--bootstrap-controller localhost:9093) passaient deja par localhost : ce bind ne
+# retire donc rien, il ferme seulement ce qui n'avait aucune raison d'etre ouvert.
+listeners=CONTROLLER://localhost:9093,INTERNAL://0.0.0.0:19094,EXTERNAL://0.0.0.0:9094
+advertised.listeners=INTERNAL://kafka-secure:19094,EXTERNAL://localhost:9094
+listener.security.protocol.map=CONTROLLER:SSL,INTERNAL:SASL_SSL,EXTERNAL:SASL_SSL
+inter.broker.listener.name=INTERNAL
+controller.listener.names=CONTROLLER
+
+# --- SASL / SCRAM ----------------------------------------------------------------------------
+# SHA-512 et non SHA-256 : meme protocole, meme cout d'integration, et le choix se fait une fois.
+sasl.enabled.mechanisms=SCRAM-SHA-512
+sasl.mechanism.inter.broker.protocol=SCRAM-SHA-512
+
+# Le broker est CLIENT de lui-meme sur le listener inter-broker : il lui faut donc un identifiant
+# et un mot de passe, la ou un listener purement entrant n'en demande aucun. C'est la dissymetrie
+# qu'on oublie, et elle se manifeste par un broker qui demarre puis n'elit jamais de controleur.
+listener.name.internal.scram-sha-512.sasl.jaas.config=org.apache.kafka.common.security.scram.ScramLoginModule required username="admin" password="__ADMIN_PASSWORD__";
+# Listener entrant seulement : le broker valide contre les credentials des metadonnees, il n'a
+# aucune identite a presenter.
+listener.name.external.scram-sha-512.sasl.jaas.config=org.apache.kafka.common.security.scram.ScramLoginModule required;
+
+# --- TLS ---------------------------------------------------------------------------------------
+# Magasins PKCS12 produits par infra/secure/generate-certs.{sh,ps1}, montes en lecture seule.
+ssl.keystore.location=/etc/kafka/secrets/kafka.keystore.p12
+ssl.keystore.password=__SSL_PASSWORD__
+ssl.key.password=__SSL_PASSWORD__
+ssl.keystore.type=PKCS12
+ssl.truststore.location=/etc/kafka/secrets/kafka.truststore.p12
+ssl.truststore.password=__SSL_PASSWORD__
+ssl.truststore.type=PKCS12
+# Pas d'authentification par certificat client : l'identite vient de SCRAM. Mettre "required"
+# ajouterait une seconde identite, qui ne porterait pas le meme nom que la premiere — et c'est
+# le nom SCRAM que liront les ACLs de P12-T5.
+# Le defaut, pour les listeners CLIENTS : ils prouvent leur identite par SCRAM, pas par un
+# certificat. Demander les deux reviendrait a distribuer une paire de cles par service en plus
+# du mot de passe, sans rien autoriser de plus.
+ssl.client.auth=none
+
+# ... MAIS le listener du controleur, lui, exige un certificat (P12-T5). C'est ce qui lui donne
+# WHY: une IDENTITE. Il etait en PLAINTEXT, donc son principal etait `User:ANONYMOUS` — et des
+# qu'un authorizer existe, il faut decider ce qu'ANONYMOUS a le droit de faire. En faire un
+# super-utilisateur serait le plus court chemin pour annuler toute la tache : n'importe quel
+# processus du conteneur joignant ce port deviendrait administrateur du cluster. En mTLS, le
+# broker se presente avec le certificat qu'il a deja, et son principal devient le DN du
+# certificat, seul nom ajoute aux super.users.
+listener.name.controller.ssl.client.auth=required
+# Le broker verifie le nom d'hote de ses PAIRS sur le listener inter-broker. Defaut vide cote
+# broker, https cote client : laisser vide ici reviendrait a accepter n'importe quel certificat
+# signe par l'autorite, ce qui est exactement ce qu'un certificat de labo est le plus susceptible
+# de produire par accident.
+ssl.endpoint.identification.algorithm=https
+# Le defaut de Kafka est ssl.enabled.protocols=[TLSv1.2, TLSv1.3] : un client peut donc negocier
+# en 1.2, et rien ne le signale. Ici tous les clients sont en Java 25, donc rien ne demande 1.2 —
+# et le laisser accepte serait un choix par omission plutot qu'un choix. Mesure a l'appui :
+# avec cette ligne, les cinq tests d'acces (en clair, mauvais mot de passe, sans TLS, sans
+# magasin de confiance, et le cas nominal) rendent exactement le meme resultat qu'avec le defaut.
+ssl.enabled.protocols=TLSv1.3
+
+# --- Topics internes et divers -----------------------------------------------------------------
+# Mono-noeud => replication 1, comme le broker en clair. P12-T6 passera a 3.
+log.dirs=/var/lib/kafka/data
+offsets.topic.replication.factor=1
+transaction.state.log.replication.factor=1
+transaction.state.log.min.isr=1
+share.coordinator.state.topic.replication.factor=1
+share.coordinator.state.topic.min.isr=1
+group.initial.rebalance.delay.ms=0
+auto.create.topics.enable=false
+
+#
+# ---------------------------------------------------------------------------------------------
+# AUTORISATION (P12-T5)
+# ---------------------------------------------------------------------------------------------
+#
+# WHY: sans authorizer, SCRAM ne fait que repondre « qui es-tu » — et tout le monde peut tout.
+# Le StandardAuthorizer de KRaft garde ses ACLs dans le log de metadonnees, donc aucun stockage
+# externe et aucune dependance a ZooKeeper.
+authorizer.class.name=org.apache.kafka.metadata.authorizer.StandardAuthorizer
+
+# WHY: la valeur par DEFAUT est `true`, et elle est un piege a deux detentes. Un cluster dont
+# aucune ACL n'a encore ete posee se comporte alors exactement comme un cluster sans authorizer,
+# donc « j'ai active l'authorizer » et « mes clients sont cloisonnes » paraissent la meme chose ;
+# et la regle est evaluee PAR RESSOURCE, donc le jour ou une seule ACL est posee sur un topic,
+# ce topic devient le seul protege pendant que tous les autres restent ouverts. Autrement dit le
+# defaut ne s'eteint pas quand on commence a s'en servir : il reste, et il ne couvre plus que ce
+# qu'on a oublie.
+allow.everyone.if.no.acl.found=false
+
+# WHY: deux identites seulement. `admin`, qui pose les ACLs et sert d'echappatoire d'exploitation
+# — un cluster ou PERSONNE ne peut plus rien est un cluster perdu. Et le principal que le broker
+# se voit attribuer quand il se connecte a son propre controleur en mTLS : sans lui, le quorum ne
+# se forme pas, et le broker ne demarre pas du tout.
+#
+# WHY le DN ENTIER : un principal mTLS n'est pas le CN, c'est le sujet complet du certificat au
+# format RFC 2253. Ecrire `User:CN=localhost` compile, demarre, et le broker se refuse l'acces a
+# lui-meme : `ClusterAuthorizationException ... needs CLUSTER_ACTION permission`, en boucle, puis
+# le conteneur sort en code 1. Le message ne nomme pas le principal attendu ni celui qui a ete
+# calcule, donc rien n'indique que le nom est seulement INCOMPLET — on soupconne la poignee de
+# main TLS, qui a pourtant parfaitement reussi (`securityProtocol=SSL` dans la trace).
+# L'alternative serait `ssl.principal.mapping.rules`, qui reduirait le DN a son CN ; ecrire le DN
+# tel quel est plus verbeux mais montre ce que mTLS donne vraiment comme identite.
+# Le separateur est le point-virgule, justement parce qu'un DN contient des virgules.
+super.users=User:admin;User:CN=localhost,OU=labo,O=manage-events-kafka,C=FR

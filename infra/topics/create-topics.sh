@@ -15,10 +15,34 @@ CONTAINER="${KAFKA_CONTAINER:-kafka}"
 BOOTSTRAP="${KAFKA_BOOTSTRAP:-localhost:19092}"
 KT="/opt/kafka/bin/kafka-topics.sh"
 
+# Un broker authentifie exige un fichier de proprietes client (P12-T4) ; le broker en clair le
+# refuse. D'ou un tableau vide par defaut plutot qu'une chaine vide : « --command-config "" »
+# ferait echouer la commande sur un fichier introuvable.
+#   KAFKA_CONTAINER=kafka-secure KAFKA_BOOTSTRAP=localhost:9094 \
+#     KAFKA_COMMAND_CONFIG=/tmp/app.properties bash infra/topics/create-topics.sh
+# Le profil `cluster` de P12-T6 a trois noeuds : les memes topics s'y creent en replication 3
+# avec min.insync.replicas=2. Les valeurs par defaut restent celles du broker unique, donc
+# lancer ce script sans rien poser ne change pas de comportement.
+#   KAFKA_CONTAINER=kafka-1 KAFKA_BOOTSTRAP=localhost:19092 \
+#     KAFKA_REPLICATION_FACTOR=3 KAFKA_MIN_ISR=2 bash infra/topics/create-topics.sh
+REPLICATION="${KAFKA_REPLICATION_FACTOR:-1}"
+MIN_ISR="${KAFKA_MIN_ISR:-}"
+
+declare -a AUTH=()
+if [[ -n "${KAFKA_COMMAND_CONFIG:-}" ]]; then
+  AUTH=("--command-config" "${KAFKA_COMMAND_CONFIG}")
+fi
+
 # create_topic <nom> <partitions> <politique> [retention_ms]
 create_topic() {
   local name="$1" partitions="$2" policy="$3" retention="${4:-}"
   local -a cfg=("--config" "cleanup.policy=${policy}")
+  # WHY pose sur le TOPIC et pas seulement sur le broker : le defaut du broker ne s'applique
+  # qu'a la creation, et un topic cree avant le reglage le garde. L'ecrire ici rend la
+  # garantie lisible dans `--describe`, donc verifiable.
+  if [[ -n "${MIN_ISR}" ]]; then
+    cfg+=("--config" "min.insync.replicas=${MIN_ISR}")
+  fi
   if [[ -n "${retention}" && "${policy}" == "delete" ]]; then
     cfg+=("--config" "retention.ms=${retention}")
   fi
@@ -30,10 +54,11 @@ create_topic() {
   echo "  -> ${name} (${partitions}p, ${policy})"
   docker exec -i "${CONTAINER}" "${KT}" \
     --bootstrap-server "${BOOTSTRAP}" \
+    ${AUTH[@]+"${AUTH[@]}"} \
     --create --if-not-exists \
     --topic "${name}" \
     --partitions "${partitions}" \
-    --replication-factor 1 \
+    --replication-factor "${REPLICATION}" \
     "${cfg[@]}" > /dev/null
 }
 
@@ -62,8 +87,14 @@ create_topic "shop.fraud.events.v1"     3 delete "${THIRTY_DAYS}"
 echo "Etat du stock, compacte (phase 9, P9-T10) :"
 create_topic "shop.inventory.state.v1"  3 compact
 
-echo "Event store (phase 8) :"
-# Compacte : la derniere valeur par cle est conservee indefiniment.
+echo "Snapshots d'agregat, compacte (phase 8) :"
+# Compacte : la derniere valeur par cle est conservee indefiniment. C'est la bonne politique
+# pour un SNAPSHOT (un etat par agregat) et la MAUVAISE pour un journal d'evenements. Mesure en
+# P12-T2, sur les 228 evenements reellement en base : clees par orderId et compactees, il en
+# reste 114, et les 114 survivants sont TOUS des OrderCancelled. Chaque OrderPlaced a disparu,
+# donc plus aucun agregat n'est reconstructible — la compaction garde la reponse et jette la
+# question. Le journal vit en base (order_events, cle primaire (aggregate_id, sequence)) ; ce
+# topic attend des snapshots d'agregat, et reste vide jusqu'a ce qu'on en publie.
 create_topic "shop.order.store.v1"      3 compact
 
 # Laboratoire des transactions (phase 7). 1 partition : l'experience P7-T4 observe le dernier
@@ -91,4 +122,4 @@ done
 
 echo
 echo "Topics existants :"
-docker exec -i "${CONTAINER}" "${KT}" --bootstrap-server "${BOOTSTRAP}" --list | sort
+docker exec -i "${CONTAINER}" "${KT}" --bootstrap-server "${BOOTSTRAP}" ${AUTH[@]+"${AUTH[@]}"} --list | sort

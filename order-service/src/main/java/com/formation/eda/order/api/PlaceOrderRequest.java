@@ -1,20 +1,16 @@
 package com.formation.eda.order.api;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.formation.eda.events.order.OrderChannel;
-import com.formation.eda.events.order.OrderLine;
+import com.formation.eda.order.domain.RequestedLine;
 import jakarta.validation.Valid;
-import jakarta.validation.constraints.DecimalMax;
-import jakarta.validation.constraints.Digits;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotEmpty;
-import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Pattern;
-import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.Size;
 
-import java.math.BigDecimal;
 import java.util.List;
 
 /**
@@ -25,26 +21,37 @@ import java.util.List;
  * controleur acceptait directement un {@code OrderPlaced}, le moindre ajout de champ dans
  * l'API partirait dans le topic, et toute evolution du topic casserait l'API.
  *
- * <h2>Limites assumees de ce laboratoire</h2>
- * <p>Deux choses seraient inacceptables dans un vrai systeme et sont ici volontaires :
- * <ul>
- *   <li><b>le prix est fourni par le client.</b> Un vrai order-service lit le prix dans un
- *       catalogue cote serveur a partir du seul {@code sku} : accepter un prix du client,
- *       c'est accepter qu'il paie ce qu'il decide. Ici il n'y a ni catalogue ni paiement
- *       reel, et l'objectif de la phase 1 est le partitionnement, pas la tarification ;</li>
- *   <li><b>le {@code customerId} est fourni par le client</b> et l'endpoint n'est pas
- *       authentifie : n'importe qui pourrait commander au nom d'un autre. L'authentification
- *       arrive en phase 12 ; le {@code customerId} viendra alors du jeton, pas du corps.</li>
- * </ul>
- * <p>Ces deux points sont la raison pour laquelle le service n'ecoute que sur
- * {@code 127.0.0.1} (cf. CLAUDE.md §1) et ne doit pas etre expose.
+ * <h2>Ce que ce corps ne contient plus, depuis P12-T8</h2>
  *
- * <p>Les bornes ci-dessous, en revanche, ne sont pas negociables meme en labo : sans
- * {@code @Digits}, un {@code BigDecimal} a 10 000 chiffres de decimale est accepte, serialise
- * dans le topic et deserialise par chaque consumer — un deni de service a un seul POST.
+ * <p>Deux champs ont ete <b>retires</b>, et leur retrait est le contenu de la tache. Les garder
+ * en les comparant a une source serveur n'aurait pas suffi : tant que le champ existe, un client
+ * le renseigne, une bibliotheque le genere, et quelqu'un finit par le croire.
+ *
+ * <ul>
+ *   <li><b>{@code customerId}</b> etait fourni par le client sur un endpoint non authentifie :
+ *       n'importe qui pouvait commander au nom d'un autre. Il vient desormais du <b>sujet du
+ *       jeton</b>, etabli par une signature que le client ne peut pas forger. Un corps qui le
+ *       porte encore est refuse en 400 — cf. {@code ignoreUnknown = false} ci-dessous.</li>
+ *   <li><b>{@code unitPrice}</b> etait fourni par le client, borne seulement par
+ *       {@code @DecimalMax} et {@code @Digits} : un prix de 0,01 EUR sur un article a 600 EUR
+ *       etait donc valide pour la validation, pour la base, pour le schema JSON et pour tout
+ *       consumer en aval. Ce n'etait pas theorique : {@code SKU-1} figure dans
+ *       {@code order_line} entre <b>9,00</b> et <b>600,00</b>, le meme article. Le prix vient
+ *       desormais de la table {@code product}.</li>
+ * </ul>
+ *
+ * <p>La borne qui protegeait contre un {@code BigDecimal} a 10 000 chiffres de decimale n'a pas
+ * disparu, elle a change de place : c'est maintenant {@code numeric(9, 2)} dans la table du
+ * catalogue. Le client n'envoie plus de decimal du tout.
+ *
+ * <p>WHY {@code ignoreUnknown = false} : Jackson ignore les proprietes inconnues par defaut, donc
+ * un corps contenant encore {@code "customerId": "quelqu-un-d-autre"} serait accepte <b>en
+ * silence</b> et la commande partirait au nom de l'appelant. Le client croirait avoir commande
+ * pour un tiers, et rien dans la reponse ne le detromperait. Un champ retire doit devenir une
+ * erreur, pas un non-evenement.
  */
+@JsonIgnoreProperties(ignoreUnknown = false)
 public record PlaceOrderRequest(
-        @NotBlank @Size(max = 64) String customerId,
         @NotEmpty @Size(max = 100) @Valid List<Line> lines,
         @Size(min = 3, max = 3) String currency,
 
@@ -63,7 +70,7 @@ public record PlaceOrderRequest(
         OrderChannel channel) {
 
     /**
-     * Une ligne de commande.
+     * Une ligne de commande : un article et une quantite. <b>Pas de prix.</b>
      *
      * <p><b>Le motif du {@code sku} a ete ajoute en P9-T4</b>, apres une revue de securite. Le
      * champ n'etait contraint que par {@code @NotBlank @Size(max = 64)} : un saut de ligne
@@ -81,24 +88,24 @@ public record PlaceOrderRequest(
      * {@code json.fail.invalid.schema} vaut {@code true} des deux cotes, donc un seul record
      * historique hors motif echouerait a la deserialisation et partirait en DLT en se faisant
      * passer pour une panne. Et restreindre un champ est une evolution de contrat a negocier,
-     * pas un correctif. Le nettoyage cote consommateur ({@code LogSafe} d'analytics-service)
-     * couvre ce que cette porte ne voit pas : les evenements deja ecrits, et
-     * {@code LabProducerController} qui ecrit directement dans les topics.
+     * pas un correctif. Le nettoyage cote consommateur ({@code LogSafe}) couvre ce que cette
+     * porte ne voit pas : les evenements deja ecrits, et {@code LabProducerController} qui ecrit
+     * directement dans les topics.
      */
+    @JsonIgnoreProperties(ignoreUnknown = false)
     public record Line(
             @NotBlank @Size(max = 64)
             @Pattern(regexp = "[A-Za-z0-9._-]+",
                     message = "ne peut contenir que des lettres, chiffres, point, tiret bas et "
                             + "tiret")
             String sku,
-            @Min(1) @Max(1_000) int quantity,
-            @NotNull @Positive @DecimalMax("1000000.00") @Digits(integer = 7, fraction = 2)
-            BigDecimal unitPrice) {
+            @Min(1) @Max(1_000) int quantity) {
     }
 
-    public List<OrderLine> toOrderLines() {
+    /** Ce que le client demande : des articles et des quantites. Le prix est decide ailleurs. */
+    public List<RequestedLine> toRequestedLines() {
         return lines.stream()
-                .map(line -> new OrderLine(line.sku(), line.quantity(), line.unitPrice()))
+                .map(line -> new RequestedLine(line.sku(), line.quantity()))
                 .toList();
     }
 

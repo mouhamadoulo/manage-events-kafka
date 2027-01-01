@@ -51,6 +51,21 @@ spring:
       observation-enabled: true
     listener:
       observation-enabled: true
+      # P12-T3. Defaut NULL cote Boot, donc 1 cote conteneur : le constructeur de
+      # ConcurrentMessageListenerContainer pose concurrency = 1 (iconst_1 / putfield
+      # concurrency:I, verifie au bytecode). Mesure en P12-T1 : order-service suivait 27
+      # partitions avec TOUS ses identifiants de conteneur en « -0 », donc un seul thread
+      # chacun — le parallelisme effectif etait le nombre de @KafkaListener, jamais le nombre
+      # de partitions.
+      #
+      # 3 = le nombre de partitions de chaque topic metier (cf. CLAUDE.md §2). C'est le
+      # MAXIMUM UTILE : un quatrieme thread resterait vide pour toujours, les partitions
+      # etant le plafond du parallelisme d'un groupe.
+      #
+      # ATTENTION, cette cle ne suffit PAS : Boot ne l'applique qu'a SA fabrique de
+      # conteneurs, et les deux fabriques de ce depot sont construites a la main dans
+      # ConsumerReliabilityConfiguration. C'est applyConcurrency() qui la leur transmet.
+      concurrency: ${LISTENER_CONCURRENCY:3}
     # Listener EXTERNAL du broker : annonce localhost:9092 (cf. infra/docker-compose.yml).
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
     properties:
@@ -109,8 +124,54 @@ spring:
         # pas encore le nouveau schema ignore les champs ajoutes — c'est ce qui rend l'evolution
         # BACKWARD supportable (cf. P2-T5).
         json.fail.unknown.properties: false
+        # --- Rebalancing (P12-T3) ------------------------------------------------------
+        # Le defaut de Kafka est la LISTE [RangeAssignor, CooperativeStickyAssignor], et il
+        # elit le PREMIER commun a tous les membres : donc RangeAssignor, donc un rebalancing
+        # EAGER. La liste par defaut ressemble a « le cooperatif est disponible » et ne
+        # l'active pas. Verifie au broker : ASSIGNMENT-STRATEGY = range avant ce reglage.
+        #
+        # Mesure sur 9 partitions et 2 instances de notification-service, a la milliseconde :
+        #   range               : 317 ms, 9 partitions revoquees sur 9, dont 5 reprises par
+        #                         leur proprietaire — revoquees pour rien.
+        #   cooperative-sticky  : 3 063 ms, 3 revoquees sur 9, 0 reprise pour rien.
+        # Le cooperatif est donc 9,7 fois plus LONG : il fait deux tours. Ce qu'il optimise
+        # n'est pas la duree, c'est la SURFACE d'arret — les 6 partitions qui ne changent pas
+        # de proprietaire ne cessent jamais de consommer.
+        partition.assignment.strategy: org.apache.kafka.clients.consumer.CooperativeStickyAssignor
+        # Et ce reglage a DEUX cles : le second tour du cooperatif attend le prochain
+        # battement de coeur. Mesure, meme code, meme banc :
+        #   heartbeat 3000 (defaut) -> trou de 3 047 ms par partition deplacee, cout cumule
+        #                              9 169 partition x ms, soit 3,4 fois PIRE que l'eager.
+        #   heartbeat  500          -> trou de   556 ms, cout cumule 1 672, soit 1,6 fois
+        #                              MIEUX que l'eager.
+        # Poser la strategie sans toucher a celle-ci fait donc l'inverse de ce qu'on cherche.
+        heartbeat.interval.ms: ${HEARTBEAT_INTERVAL_MS:500}
+        # Explicite, et egal au defaut. max.poll.interval.ms n'est pas un delai de confort :
+        # c'est le BUDGET DE TRAITEMENT D'UN LOT ENTIER, donc il se lit avec max.poll.records.
+        #   500 records x 6,23 ms (mesure P12-T1, avec deduplication) = 3,1 s
+        #   500 records x 15,03 ms (pire cas mesure)                  = 7,5 s
+        # contre 300 s : marge de 40. Le debit ne le menace donc jamais. Ce qui le menace est
+        # l'ATTENTE — et ce depot en a une non bornee : « on conflict do nothing » ATTEND la
+        # fin d'une insertion concurrente non commitee (mesure P7-T6 : blocage de plus de
+        # 420 s, sans un mot). UN seul record suffit alors a depasser le budget, et le prix
+        # est le re-traitement du lot entier par un autre membre.
+        max.poll.interval.ms: ${MAX_POLL_INTERVAL_MS:300000}
+        max.poll.records: ${MAX_POLL_RECORDS:500}
 
 eda:
+  # P12-T9 : l'opt-in EXPLICITE a la cle JWT de laboratoire, celle qui est publiee dans ce depot.
+  #
+  # Cette ligne est la condition que personne ne peut poser par accident. Sans elle, le service
+  # REFUSE de demarrer tant qu'aucun secret n'est configure (EDA_SECURITY_JWT_SECRET) — ce qui est
+  # exactement le comportement voulu hors d'un labo. Le bind loopback reste exige en plus : cet
+  # opt-in dit qu'on accepte une cle publique, pas qu'on accepte de l'exposer.
+  #
+  # Avant P12-T9, la cle arrivait comme valeur par DEFAUT d'une propriete absente, et la seule
+  # garde etait une deduction a partir de server.address. Un controle qui deduit une intention
+  # d'un reglage voisin est precisement ce que ce depot demonte ailleurs.
+  security:
+    jwt:
+      allow-lab-secret: true
   payment:
     # Plafond d'autorisation, inclus. Au-dela : PaymentDeclined / LIMIT_EXCEEDED. Reglable par
     # variable d'env pour promener la saga sur son chemin d'echec sans recompiler.

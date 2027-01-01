@@ -18,6 +18,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -29,6 +30,10 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * <p>Le contrat que ces tests tiennent n'est pas « le endpoint rend du JSON » : c'est qu'il ne
  * consulte <b>que</b> la projection, et qu'il dit la verite quand celle-ci n'a pas encore rattrape
  * l'ecriture.
+ * <p>Depuis P12-T8 ces appels portent un jeton : le service refuse par defaut, donc un
+ * {@code perform} nu rend 401 et n'atteint jamais le controleur. Le jeton est pose par le
+ * post-processeur {@code jwt()}, qui court-circuite le decodeur — ce qui est exactement ce qu'on
+ * veut ici, ces tests portant sur le controleur et non sur l'authentification.
  */
 // WHY le contexte COMPLET et non @WebMvcTest : la tranche web ne configure pas Kafka, et les
 // configurations de common-kafka importees par ce service exigent un ProducerFactory — le contexte
@@ -67,10 +72,52 @@ class OrderQueryControllerTest {
 
     @Test
     @DisplayName("une commande projetee est rendue en 200")
+    /**
+     * Le jeton du PROPRIETAIRE de la commande stubee.
+     *
+     * <p>WHY nommer ce jeton plutot que prendre {@code jwt()} nu : depuis que la lecture filtre sur
+     * l'appartenance (P12-T8), le sujet du jeton doit coincider avec le {@code customerId} du
+     * resume, sans quoi tous les cas « 200 » de cette classe deviendraient des 404 — et ils le
+     * deviendraient en ayant l'air de tester l'absence de projection.
+     */
+    private static org.springframework.test.web.servlet.request.RequestPostProcessor owner() {
+        return jwt().jwt(builder -> builder.subject("customer-7"));
+    }
+
+    @Test
+    @DisplayName("la commande d'un AUTRE client rend 404, jamais 403")
+    void anotherCustomersOrderIsIndistinguishableFromAnAbsentOne() throws Exception {
+        when(summaries.find("order-1")).thenReturn(Optional.of(summary(OrderStatus.PENDING_PAYMENT)));
+
+        // WHY asserter le 404 ET l'absence du customerId dans le corps : le statut est la fuite
+        // principale, mais un ProblemDetail qui nommerait le proprietaire la rouvrirait par la
+        // porte de derriere. Et 403 serait l'aveu exact que l'IDOR cherche : « cette commande
+        // existe, elle n'est pas a vous ».
+        String corps = mockMvc.perform(get("/orders/order-1")
+                        .with(jwt().jwt(builder -> builder.subject("customer-999"))))
+                .andExpect(status().isNotFound())
+                .andReturn().getResponse().getContentAsString();
+
+        org.assertj.core.api.Assertions.assertThat(corps).doesNotContain("customer-7");
+    }
+
+    @Test
+    @DisplayName("un jeton sans sujet exploitable rend 403, pas 500")
+    void aTokenWithoutAUsableSubjectIsRefused() throws Exception {
+        // Ce controleur a besoin de SON PROPRE @ExceptionHandler : l'annotation est locale au
+        // controleur, donc celui d'OrderController ne couvre pas cette route. Sans lui, 500.
+        mockMvc.perform(get("/orders/order-1")
+                        .with(jwt().jwt(builder -> builder.subject("a b"))))
+                .andExpect(status().isForbidden());
+
+        verify(summaries, never()).find(any());
+    }
+
+    @Test
     void aProjectedOrderIsReturned() throws Exception {
         when(summaries.find("order-1")).thenReturn(Optional.of(summary(OrderStatus.COMPLETED)));
 
-        mockMvc.perform(get("/orders/order-1"))
+        mockMvc.perform(get("/orders/order-1").with(owner()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.orderId").value("order-1"))
                 .andExpect(jsonPath("$.customerId").value("customer-7"))
@@ -91,7 +138,7 @@ class OrderQueryControllerTest {
         when(summaries.find("order-1"))
                 .thenReturn(Optional.of(summary(OrderStatus.PENDING_PAYMENT)));
 
-        mockMvc.perform(get("/orders/order-1"))
+        mockMvc.perform(get("/orders/order-1").with(owner()))
                 .andExpect(status().isOk())
                 .andExpect(content().string(org.hamcrest.Matchers.containsString("\"totalAmount\":120.00")));
     }
@@ -106,7 +153,7 @@ class OrderQueryControllerTest {
         // store recouplerait les deux cotes que cette phase separe.
         when(summaries.find("order-inconnue")).thenReturn(Optional.empty());
 
-        mockMvc.perform(get("/orders/order-inconnue"))
+        mockMvc.perform(get("/orders/order-inconnue").with(owner()))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.title").value("Commande absente de la projection"))
                 .andExpect(jsonPath("$.detail").value(
@@ -118,7 +165,7 @@ class OrderQueryControllerTest {
     void aCancelledOrderCarriesItsReason() throws Exception {
         when(summaries.find("order-1")).thenReturn(Optional.of(summary(OrderStatus.CANCELLED)));
 
-        mockMvc.perform(get("/orders/order-1"))
+        mockMvc.perform(get("/orders/order-1").with(owner()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("CANCELLED"))
                 .andExpect(jsonPath("$.cancellationReason").value("PAYMENT_DECLINED"))
@@ -134,7 +181,7 @@ class OrderQueryControllerTest {
         // P8-T7 existent pour eviter.
         when(summaries.find(any())).thenReturn(Optional.empty());
 
-        mockMvc.perform(get("/orders/order-inconnue")).andExpect(status().isNotFound());
+        mockMvc.perform(get("/orders/order-inconnue").with(owner())).andExpect(status().isNotFound());
 
         verify(summaries, never()).save(any());
         verify(summaries, never()).clear();

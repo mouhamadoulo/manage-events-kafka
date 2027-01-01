@@ -7,6 +7,7 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.kafka.autoconfigure.KafkaProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -519,12 +520,14 @@ public class ConsumerReliabilityConfiguration {
             ConsumerFactory<?, ?> consumerFactory,
             @Qualifier("retryErrorHandler") DefaultErrorHandler retryErrorHandler,
             IdempotentRecordInterceptor idempotentRecordInterceptor,
-            ObjectProvider<KafkaTransactionManager<?, ?>> kafkaTransactionManager) {
+            ObjectProvider<KafkaTransactionManager<?, ?>> kafkaTransactionManager,
+            KafkaProperties kafkaProperties) {
 
         ConcurrentKafkaListenerContainerFactory<String, Object> factory =
                 new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(typed(consumerFactory));
         factory.setCommonErrorHandler(retryErrorHandler);
+        applyConcurrency(factory, kafkaProperties);
         factory.setRecordInterceptor(
                 chain(correlationIdRecordInterceptor, idempotentRecordInterceptor));
         observeContainer(factory, observationRegistries);
@@ -564,6 +567,44 @@ public class ConsumerReliabilityConfiguration {
      * la couture avec une autre ressource reste un « best effort 1PC », et c'est pourquoi l'outbox
      * ne disparait pas pour autant.
      */
+    /**
+     * Transmet {@code spring.kafka.listener.concurrency} a une fabrique construite a la main.
+     *
+     * <p>Sans cet appel la cle est <b>inerte</b> pour tous les listeners de ce depot. Boot la
+     * lit bien — {@code ConcurrentKafkaListenerContainerFactoryConfigurer} enchaine
+     * {@code KafkaProperties$Listener::getConcurrency} sur
+     * {@code ConcurrentKafkaListenerContainerFactory::setConcurrency}, par references de methode
+     * (visibles seulement avec {@code javap -v}, le constant pool : {@code javap -c} seul ne
+     * montre pas un appel passe par {@code PropertyMapper}) — mais ce configurer n'est applique
+     * qu'a <b>sa</b> fabrique, {@code kafkaListenerContainerFactory}. Les deux fabriques
+     * ci-dessous sont construites par {@code new}, donc hors de sa portee, et le champ
+     * {@code concurrency} de la fabrique est un {@code Integer} teste par {@code ifnull} : rester
+     * a {@code null} ne produit aucune erreur, seulement un conteneur a un thread.
+     *
+     * <p>C'est la troisieme fois que ce depot paie le meme decoupage : les metriques de producteur
+     * en P11-T1, l'extraction du contexte de trace en P11-T4, le parallelisme ici. Chaque fois le
+     * reglage existe, Boot le lit, et il ne touche pas ce service.
+     *
+     * <p>On <b>leve</b> plutot que de retomber sur un defaut : un service qui oublie la cle aurait
+     * exactement le comportement d'avant cette tache — un thread par {@code @KafkaListener}, quel
+     * que soit le nombre de partitions — et rien ne le signalerait. Mesure P12-T1 :
+     * {@code order-service} suivait 27 partitions avec tous ses identifiants de conteneur en
+     * « -0 ».
+     */
+    private static void applyConcurrency(
+            ConcurrentKafkaListenerContainerFactory<String, Object> factory,
+            KafkaProperties kafkaProperties) {
+
+        Integer concurrency = kafkaProperties.getListener().getConcurrency();
+        if (concurrency == null) {
+            throw new IllegalStateException(
+                    "spring.kafka.listener.concurrency n'est pas pose : les conteneurs de ce "
+                            + "service tourneraient a un seul thread par @KafkaListener, quel que "
+                            + "soit le nombre de partitions, et rien ne le signalerait.");
+        }
+        factory.setConcurrency(concurrency);
+    }
+
     private static void applyProducerTransaction(
             ConcurrentKafkaListenerContainerFactory<String, Object> factory,
             ObjectProvider<KafkaTransactionManager<?, ?>> kafkaTransactionManager) {
@@ -605,12 +646,14 @@ public class ConsumerReliabilityConfiguration {
             ConsumerFactory<?, ?> consumerFactory,
             DefaultErrorHandler mainErrorHandler,
             IdempotentRecordInterceptor idempotentRecordInterceptor,
-            ObjectProvider<KafkaTransactionManager<?, ?>> kafkaTransactionManager) {
+            ObjectProvider<KafkaTransactionManager<?, ?>> kafkaTransactionManager,
+            KafkaProperties kafkaProperties) {
 
         ConcurrentKafkaListenerContainerFactory<String, Object> factory =
                 new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(typed(consumerFactory));
         factory.setCommonErrorHandler(mainErrorHandler);
+        applyConcurrency(factory, kafkaProperties);
         factory.setRecordInterceptor(
                 chain(correlationIdRecordInterceptor, idempotentRecordInterceptor));
         observeContainer(factory, observationRegistries);

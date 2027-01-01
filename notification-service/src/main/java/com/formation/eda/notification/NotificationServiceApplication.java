@@ -2,6 +2,7 @@ package com.formation.eda.notification;
 
 import com.formation.eda.kafka.health.KafkaHealthConfiguration;
 import com.formation.eda.kafka.reliability.ConsumerReliabilityConfiguration;
+import com.formation.eda.kafka.security.ApiSecurityConfiguration;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.context.annotation.Import;
@@ -17,7 +18,8 @@ import org.springframework.context.annotation.Import;
  * {@code cloud-stream} de ce service doit pouvoir rester nu pour servir de temoin.
  */
 @SpringBootApplication
-@Import({ConsumerReliabilityConfiguration.class, KafkaHealthConfiguration.class})
+@Import({ConsumerReliabilityConfiguration.class, KafkaHealthConfiguration.class,
+        ApiSecurityConfiguration.class})
 public class NotificationServiceApplication {
 
     public static void main(String[] args) {

@@ -1,12 +1,15 @@
 package com.formation.eda.e2e;
 
 import com.formation.eda.kafka.containers.IntegrationStack;
+import com.formation.eda.kafka.security.ApiSecurityConfiguration;
 import com.formation.eda.kafka.json.SchemaCatalog;
 import io.confluent.kafka.schemaregistry.client.CachedSchemaRegistryClient;
 import io.confluent.kafka.schemaregistry.client.SchemaRegistryClient;
 import io.confluent.kafka.schemaregistry.json.JsonSchemaProvider;
 import java.io.IOException;
 import java.net.ServerSocket;
+import java.security.SecureRandom;
+import java.util.Base64;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -128,6 +131,22 @@ final class SagaStack {
         return JdbcClient.create(dataSource);
     }
 
+    /**
+     * Le secret de signature des six services pour la duree de ce test, tire une fois.
+     *
+     * <p>{@code SagaEndToEndIT} signe ses jetons avec cette meme constante : une seule declaration,
+     * donc rien ne peut diverger entre ce que les services verifient et ce que le test frappe. La
+     * version precedente recopiait le secret de laboratoire, et c'est precisement ce que la cle
+     * tiree par poste rend impossible.
+     */
+    static final String JWT_SECRET = nouveauSecret();
+
+    private static String nouveauSecret() {
+        byte[] octets = new byte[32];
+        new SecureRandom().nextBytes(octets);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(octets);
+    }
+
     /** Lance un service et rend le port sur lequel il repond. */
     private static int launch(String module, String database) {
         int port = freePort();
@@ -145,6 +164,12 @@ final class SagaStack {
                 "--server.port=" + port,
                 // Toujours la boucle locale (CLAUDE.md §1).
                 "--server.address=127.0.0.1",
+                // WHY passer le secret plutot que laisser le repli du laboratoire : ces six
+                // processus sont de vrais jars, et le repli leur ferait lire le fichier
+                // infra/secure/jwt-secret du POSTE — donc un test qui depend de l'etat de la
+                // machine, et qui ECRIRAIT ce fichier s'il n'existe pas. Un secret tire pour la
+                // duree du test eprouve en prime le chemin du secret configure.
+                "--" + ApiSecurityConfiguration.SECRET_PROPERTY + "=" + JWT_SECRET,
                 // L'outbox doit publier vite : la latence moyenne vaut la moitie de cet
                 // intervalle, et c'est elle qui domine la duree de ce test.
                 "--eda.outbox.poll-interval=200ms",

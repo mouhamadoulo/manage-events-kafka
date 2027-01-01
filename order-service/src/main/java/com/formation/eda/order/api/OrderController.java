@@ -6,6 +6,8 @@ import com.formation.eda.order.application.PlaceOrderService;
 import com.formation.eda.order.application.PlaceOrderService.PlacedOrder;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.http.ProblemDetail;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -34,13 +36,38 @@ public class OrderController {
      */
     @PostMapping
     @ResponseStatus(HttpStatus.ACCEPTED)
-    public PlaceOrderResponse placeOrder(@Valid @RequestBody PlaceOrderRequest request) {
+    public PlaceOrderResponse placeOrder(@Valid @RequestBody PlaceOrderRequest request,
+                                         @AuthenticationPrincipal Jwt caller) {
         PlacedOrder placed = placeOrderService.placeOrder(
-                request.customerId(),
-                request.toOrderLines(),
+                CallerIdentity.customerIdOf(caller),
+                request.toRequestedLines(),
                 request.currencyOrDefault(),
                 request.channelOrUnknown());
         return PlaceOrderResponse.from(placed);
+    }
+
+    /**
+     * L'identite du client, etablie par le jeton (P12-T8).
+     *
+     * <p>WHY valider la forme du sujet alors que le jeton est signe par nous : une signature
+     * prouve l'origine, pas la forme. Ce sujet devient le {@code customerId} de la commande,
+     * donc la cle de partition de {@code shop.fraud.events.v1}, une colonne de trois tables et
+     * une valeur journalisee par cinq services. Un jeton mal emis — un sujet vide, ou portant un
+     * saut de ligne — ne doit pas se propager jusque-la ; et il vaut mieux l'apprendre ici, sur
+     * un 403, que dans un journal de production.
+     *
+     * <p>{@code caller == null} n'arrive que si cette route devenait {@code permitAll} : la
+     * chaine de filtres refuse un appel sans jeton en 401 avant d'atteindre ce controleur. Le
+     * test est la pour que le jour ou quelqu'un ouvre la route, l'echec soit franc et non une
+     * commande au nom de {@code null}.
+     */
+    @ExceptionHandler(CallerIdentity.MalformedTokenException.class)
+    @ResponseStatus(HttpStatus.FORBIDDEN)
+    public ProblemDetail onMalformedToken(CallerIdentity.MalformedTokenException exception) {
+        ProblemDetail problem = ProblemDetail.forStatus(HttpStatus.FORBIDDEN);
+        problem.setTitle("Jeton inexploitable");
+        problem.setDetail(exception.getMessage());
+        return problem;
     }
 
     /*

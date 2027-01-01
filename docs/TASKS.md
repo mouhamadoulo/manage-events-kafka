@@ -33,9 +33,9 @@ Convention d'ID : `P<phase>-T<tâche>`. Les tâches se réfèrent par leur ID da
 | 9 | Kafka Streams | 10 | 10 | **terminée** |
 | 10 | Stratégie de test | 7 | 7 | **terminée** |
 | 11 | Observabilité & exploitation | 8 | 8 | **terminée** |
-| 12 | Prod-readiness & sécurité | 9 | 0 | à faire |
+| 12 | Prod-readiness & sécurité | 9 | 5 | **en cours** |
 | 13 | Synthèse & restitution | 5 | 0 | à faire |
-| | **Total** | **108** | **94** | |
+| | **Total** | **108** | **99** | |
 
 ---
 
@@ -3399,20 +3399,547 @@ Objectif : savoir ce qui se passe quand ça ne marche pas.
 
 Objectif : ce qui séparerait ce labo d'un vrai déploiement.
 
-- [ ] **P12-T1** Dimensionnement des partitions : raisonnement documenté, pas un chiffre arbitraire.
-- [ ] **P12-T2** Compaction : log compacté pour l'event store et les KTable, rétention pour le reste.
-- [ ] **P12-T3** Rebalancing : stratégie cooperative-sticky, `max.poll.interval.ms` vs durée de traitement.
-      *Vérif* : expérience de rebalancing sous charge.
-- [ ] **P12-T4** SASL/SCRAM + TLS dans un profil compose dédié.
-- [ ] **P12-T5** ACLs par service : chaque service n'écrit que sur ses topics.
-- [ ] **P12-T6** Multi-broker (3 nœuds KRaft), `replication.factor=3`, `min.insync.replicas=2`.
+- [x] **P12-T1** Dimensionnement des partitions : raisonnement documenté, pas un chiffre arbitraire. *(2026-12-31)*
+      [ADR-006](adr/ADR-006-dimensionnement-partitions.md).
+
+      **La réponse honnête est que 3 n'a jamais été un chiffre de débit, et le calcul le
+      montre.** Le plafond d'une partition est l'inverse du temps de traitement d'un record ;
+      mesure sur l'infra réelle, 60 commandes postées, deltas de
+      `spring_kafka_listener_seconds_{sum,count}` par listener :
+
+      ```
+      order         shop.payment.events.v1      12,02 ms/record ->  83 rec/s/partition
+      payment       shop.order.events.v1        15,03 ms/record ->  67 rec/s/partition
+      inventory     shop.order.events.v1         6,23 ms/record -> 160 rec/s/partition
+      inventory     shop.payment.events.v1      12,42 ms/record ->  81 rec/s/partition
+      shipping      shop.order.events.v1        12,89 ms/record ->  78 rec/s/partition
+      notification  shop.order.events.v1         6,78 ms/record -> 148 rec/s/partition
+      ```
+
+      Le plus lent plafonne à **67 rec/s par partition**, et le seul producteur métier du labo
+      (`POST /orders`) a été mesuré à **47,7 commandes/s**. Donc `ceil(47,7 / 67) = 1` : **une
+      partition suffirait**, et il faudrait viser 1 000 commandes/s pour que 15 partitions
+      deviennent la bonne réponse. Le chiffre 3 est donc un choix **pédagogique** — à une
+      partition il n'y a ni rebalancing à observer, ni ordre partiel à casser, ni distribution
+      de clés à mesurer, donc la moitié du programme des phases 1 à 9 n'aurait eu aucun support.
+      Le dire est la décision ; laisser croire à un dimensionnement de capacité serait faux.
+
+      **Ce que la tâche a révélé, et qui est le vrai résultat** : `spring.kafka.listener.concurrency`
+      n'est déclarée dans aucun `application.yml`, donc vaut **1** (le constructeur de
+      `ConcurrentMessageListenerContainer` pose `iconst_1` / `putfield concurrency:I`). Les trois
+      partitions d'un topic sont donc lues par un **thread unique**, et `order-service` suit à lui
+      seul **27 partitions** sur 9 topics, tous ses identifiants de listener finissant par `-0`.
+      Le parallélisme effectif d'un service est son nombre de `@KafkaListener`, jamais son nombre
+      de partitions. Le dépôt a expliqué le parallélisme par partitions pendant neuf phases sans
+      jamais l'activer, et rien ne le signalait : les services fonctionnent, les tests passent, et
+      un `--describe` du groupe montre bien trois partitions assignées — à un seul membre.
+      Corriger cela relève de P12-T3, qui hérite donc du sujet.
+
+      **Pourquoi ce chiffre ne bougera pas.** `--alter --partitions` n'accepte que d'augmenter, et
+      augmenter change le modulo : mesure sur 100 000 clés de la forme réelle, murmur2 de
+      kafka-clients 4.4.0, `3 -> 6` déplace **50 %** des clés, `3 -> 9` **67 %**, `3 -> 4` et
+      `3 -> 12` **75 %** (sur les 45 `orderId` réellement en base : 51 %, 62 %, 64 %, 64 %). D'où
+      la règle : passer de `N` à `k*N` laisse exactement `1/k` des clés en place, et tout autre
+      nombre fait aussi mal que le pire multiple — doubler est le palier le moins destructeur, et
+      c'est encore **la moitié** des agrégats dont l'ordre est rompu.
+
+      **Deux plafonds durs, mesurés.** La cardinalité : 8 `sku` distincts en base, donc au-delà
+      de 8 partitions les suivantes resteraient vides pour toujours sur `shop.inventory.events.v1`.
+      Et l'équilibre, qui n'est qu'asymptotique : 45 `orderId` tombent en `[10, 21, 14]`
+      (**+40 %** pour la plus chargée), 37 `customerId` en `[16, 9, 12]` (+30 %), là où 100 000
+      clés synthétiques donnent `[33293, 33350, 33357]` (+0 %).
+
+      **Ce qu'une partition coûte, relevé au broker** : 32 topics, **178 partitions**, dont 122
+      internes (`__consumer_offsets` 50, `__transaction_state` 50, `_schemas` 1, 4 changelogs et
+      3 topics de repartition à 3), donc **56 métier** pour 6 services, et **105 assignées** aux
+      9 groupes. Les étages de retry multiplient par trois : les quatre topics de la saga pèsent
+      à eux seuls 36 partitions. Et une transaction se paie **par partition touchée** (coût fixe
+      d'environ 2 ms, mesure P7-T5), donc multiplier les partitions multiplie le coût de chaque
+      transaction sans que le débit suive, tant que le parallélisme ne suit pas.
+
+      **Garde-fou** : `TopicPartitionCoherenceTest`, 5 tests. Le nombre de partitions est déclaré
+      à **trois** endroits qu'aucune compilation ne confronte — les deux scripts d'amorçage et le
+      tableau de `CLAUDE.md` §2 — et ils ont déjà divergé (`shop.fraud.events.v1` absent du
+      script PowerShell pendant quatre tâches). Le test dérive la table des trois fichiers, en
+      déroulant la boucle des topics dérivés, et fige les chiffres de l'ADR : les changer casse le
+      test, donc oblige à rouvrir l'ADR. Commentaires retirés avant analyse (un script écrit
+      littéralement « 3 partitions, comme les topics metier » dans un commentaire), plancher de
+      20 topics, et une liste d'exceptions dont un test vérifie qu'elle ne peut contenir que des
+      `shop.lab.*`.
+
+      *Le plancher a servi dès la première exécution* : le motif PowerShell ne reconnaissait que
+      les apostrophes alors que les topics dérivés y sont en guillemets doubles (il faut y
+      interpoler `$base`). Les deux tables étaient tronquées à 9 topics sur 21 **de la même
+      façon**, donc égales, donc vertes — sans les étages de retry. Sans le plancher, le
+      garde-fou naissait aveugle.
+
+      *Vérif par sabotage* : 6 sabotages, **6 échecs**, rapports tous d'âge 0 s, et le contrôle
+      final revenu vert (les restaurations ont tenu). Partitions divergentes entre les deux
+      scripts, topic présent d'un seul côté, documentation annonçant un autre chiffre, ligne de
+      tableau ne désignant plus rien, DLT à 3 partitions (qui fait échouer **3** tests), et
+      exception élargie à un topic métier. Script rejouable :
+      `scratchpad/p12t1/sabotage.py`.
+
+      *Une mesure corrigée en cours de route* : la première passe annonçait **0,5 commande/s** et
+      2,0 s par `POST`, la seconde **47,7 commandes/s** et 20 ms — même service, même corps, la
+      première ouvrant une connexion par requête. Un facteur **95** sur le chiffre qui sert à
+      dimensionner, et il était déjà entré dans le calcul.
+
+      *Vérif* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules,
+      **4 min 31**, **635 tests unitaires** et **179 d'intégration**, 0 échec, rapports tous frais.
+      Commit [b58a20e].
+- [x] **P12-T2** Compaction : log compacté pour l'event store et les KTable, rétention pour le reste. *(2026-12-31)*
+      [ADR-007](adr/ADR-007-compaction-et-retention.md).
+
+      **L'énoncé contient une erreur de conception, et la mesure la chiffre : un event store ne
+      se compacte pas.** La compaction ne garde que la **dernière** valeur par clé ; un journal
+      existe pour garder les autres. Les 228 événements réellement en base, rejoués dans un topic
+      compacté de mêmes réglages que `shop.order.store.v1`, avec les deux formes de clé :
+
+      ```
+      cle = aggregate_id            228 -> 114 records   14 817 o -> 7 680 o
+                                    les 114 survivants sont TOUS des OrderCancelled
+      cle = aggregate_id:sequence   228 -> 228 records   14 817 o -> 14 817 o
+                                    114 OrderPlaced + 114 OrderCancelled
+      ```
+
+      Zéro `OrderPlaced` survit au premier cas. L'événement perdu est celui qui porte les lignes,
+      le client et le montant : plus **aucun** agrégat n'est reconstructible. La perte n'est pas de
+      « la moitié au hasard » — c'est exactement ce dont l'état courant se déduit. La compaction
+      garde la réponse et jette la question. Dans le second cas le nettoyeur est passé aussi
+      (`cleaner-offset-checkpoint` à 228 pour les deux) et n'a pas retiré un octet : une clé
+      composite rend la compaction sans objet, ce qui revient à ne pas compacter.
+
+      **Ce qui a permis à l'erreur de tenir quatre phases est que le topic est vide.** Le tableau
+      de `CLAUDE.md` §2, les deux scripts d'amorçage et leur commentaire annonçaient tous trois
+      « event store » en face d'un `compact` — deux affirmations incompatibles côte à côte depuis
+      la phase 0 — et `shop.order.store.v1` n'a **ni producteur ni consumer** : `Topics.ORDER_STORE`
+      n'est référencé nulle part, les trois partitions sont à l'offset 0, et la fiche 08 ne le
+      mentionne pas une fois. Le journal vit en base (`order_events`, clé primaire
+      `(aggregate_id, sequence)`, 228 événements pour 114 agrégats). C'est la forme la plus durable
+      d'une erreur de conception : celle qu'aucune exécution ne contredit.
+
+      **La moitié « KTable » de la compaction n'existait pas non plus.** Les deux topics métier
+      compactés reçoivent `segment.ms=60000` et `min.cleanable.dirty.ratio=0.1` de leur script de
+      création ; les changelogs, non — Streams les crée lui-même, par l'AdminClient, et ils
+      héritaient des défauts du broker (segment à 7 jours, ratio 0,5). Résultat mesuré : les deux
+      changelogs de KTable n'avaient qu'**un seul segment**, l'actif, sur quatre partitions sur six,
+      donc étaient incompactables par construction, et
+      `analytics-service-stock-state-stock-state-by-sku-changelog` n'apparaissait **même pas** dans
+      `cleaner-offset-checkpoint` : le nettoyeur ne l'avait jamais regardé. Rien ne le réclamait —
+      un changelog qui ne se compacte pas se lit très bien, il grossit seulement, et le rejeu qui le
+      relit s'allonge.
+
+      *Et la configuration seule ne corrige rien* : après avoir posé `topic.segment.ms` et
+      `topic.min.cleanable.dirty.ratio` puis **redémarré le service en entier**, les sept topics
+      internes n'avaient toujours rien reçu. Ces clés ne valent qu'à la **création**. D'où
+      `infra/topics/align-internal-topics.{sh,ps1}`, qui aligne l'existant et ne contient **aucun
+      nom de topic** — les noms dérivent des `application.id`, donc les écrire en dur ferait une
+      déclaration parallèle de plus. Les deux scripts rendent `Changelogs alignes : 4 (ignores : 0)`.
+
+      **Un segment actif n'est jamais compacté, et `segment.ms` ne s'y substitue pas.** Relevé sur
+      `shop.inventory.state.v1-0`, pourtant réglée depuis P9-T10 :
+
+      ```
+      API (--time -2 / --time -1)  debut 0, fin 55            -> on lit « 55 records »
+      disque                       2 segments
+        ...0000.log  1 807 o  FERME  ->  3 records (offsets 1, 6, 31)
+        ...0032.log 14 861 o  ACTIF  -> 23 records, UNE SEULE cle (SKU-2)
+      ```
+
+      Le segment fermé est parfaitement compacté : 32 records entrés, 3 sortis, un par clé. L'actif
+      garde ses 23 versions, et les gardera pour toujours — un segment ne roule qu'à l'arrivée d'un
+      record après expiration, et plus rien n'est écrit sur ce topic. Sur un laboratoire,
+      « l'écriture s'arrête » est la règle. On ne peut pas contourner par la taille :
+      `segment.bytes` a un **plancher de 1 048 576 octets** en Kafka 4.4. Et le relevé ment dans
+      l'autre sens — **`--time -2` ne recule pas** sur un topic compacté, la compaction réécrivant
+      les segments sans toucher au `log-start-offset` : 55 annoncés, 26 réels. Un topic compacté se
+      mesure au `kafka-dump-log.sh`, jamais aux offsets. La rétention `delete`, elle, tient sa
+      promesse et est le seul des trois mécanismes dont la mesure n'a rien révélé :
+      `shop.order.events.v1` commence à l'offset 6 665.
+
+      **Garde-fou** : `TopicCleanupPolicyCoherenceTest`, 6 tests, plus un test de câblage dans
+      `StreamWiringTest`. La politique est déclarée aux mêmes trois endroits que les partitions, et
+      elle y a été fausse plus longtemps. Le test refuse aussi qu'« event store », « journal » ou
+      « historique » revienne dans la cellule d'un topic compacté : vérifier le mot-clé `compact`
+      ne suffit pas, c'est l'**étiquette** qui mentait. La lecture des trois fichiers a été extraite
+      dans `BootstrapScripts`, partagée avec le test de P12-T1 — leur faire recopier chacun ses
+      motifs aurait reconstruit le défaut qu'ils surveillent.
+
+      *Vérif par sabotage* : 7 sabotages, **7 échecs**, rapports tous d'âge 0 s, témoin et contrôle
+      final verts. Politique divergente entre les deux scripts, tableau annonçant l'autre politique,
+      `segment.ms` retiré de la branche compact, rétention par durée sur un topic compacté (qui
+      casse **2** tests), valeurs divergentes entre les deux scripts d'alignement, « event store »
+      remis dans la cellule, et `topic.segment.ms` ramené au défaut du broker. Script rejouable :
+      `scratchpad/p12t2/sabotage.py`.
+
+      *Vérif* : `./mvnw clean verify -Pintegration -fae` → **BUILD SUCCESS**, 10 modules,
+      **5 min 17**, **642 tests unitaires** et **179 d'intégration**, 0 échec, rapports tous frais.
+      Commit [ab40d5d].
+- [x] **P12-T3** Rebalancing : stratégie cooperative-sticky, `max.poll.interval.ms` vs durée de traitement. — 2026-12-31
+      *Vérif* : expérience de rebalancing sous charge, sur l'infra réelle, deux instances de
+      `notification-service` (9 partitions : 3 topics × 3).
+
+      **Le défaut de Kafka contient le coopératif et élit l'eager.** `partition.assignment.strategy`
+      vaut `[RangeAssignor, CooperativeStickyAssignor]` et le groupe prend le premier commun à tous
+      ses membres. Mesuré au broker avant tout réglage : `ASSIGNMENT-STRATEGY = range`. Une valeur
+      explicite qui recopie la liste ne changerait donc rien — le garde-fou l'interdit nommément.
+
+      **Le coopératif est plus LONG, et il faut DEUX clés.** Trou = intervalle où personne ne
+      possède une partition, reconstruit par partition depuis les deux journaux :
+
+      | Stratégie | Durée | Révoquées | Pour rien | Trou/partition | Coût cumulé |
+      |---|---|---|---|---|---|
+      | `range` (défaut) | 317 ms | 9 / 9 | **5** | 295–317 ms | **2 734** |
+      | `cooperative-sticky`, heartbeat 3000 | **3 063 ms** | 3 / 9 | 0 | 3 047–3 063 ms | **9 169** |
+      | `cooperative-sticky`, heartbeat 500 | 559 ms | 3 / 9 | 0 | 556–559 ms | **1 672** |
+
+      Donc 9,7 fois plus long, et 3,4 fois plus cher **laissé au heartbeat par défaut** — le second
+      tour attend un battement de cœur. Ce qu'il optimise est la surface d'arrêt, pas la durée.
+
+      **Face à une panne, la stratégie ne compte pour rien** : instance tuée de force, partitions
+      réassignées **46,97 s** plus tard (17:06:42.517 → 17:07:29.483), soit `session.timeout.ms`,
+      indépendamment de la stratégie.
+
+      **Le changement n'est réversible que dans un sens** : `[Range, Cooperative]` rejoignant un
+      groupe `[Cooperative]` passe (18 membres, stratégie intacte) ; `[Range]` seul donne une
+      intersection vide, `InconsistentGroupProtocolException` **en boucle** — **3,9 Go de journal en
+      2 minutes**, 3 345 occurrences dans les 3 premiers Mo — pendant que l'instance en place reste
+      `Stable` sans rien sentir.
+
+      **`concurrency` était inerte, troisième fois le même découpage de Boot.** Son configurer n'est
+      appliqué qu'à sa fabrique ; les deux de ce dépôt sont construites par `new`, et le champ est un
+      `Integer` testé par `ifnull`. Après câblage : 3 → **9 membres**, **une partition par thread**
+      (threads `#0-0`, `#0-1`, `#0-2` au journal, contre tous en `-0` en P12-T1), 5 000 records
+      répartis 1 666 / 1 731 / 1 603, **622 rec/s** contre ~160. Piège d'outillage trouvé au
+      passage : `javap -c` ne montre pas un appel passé par référence de méthode, il faut `javap -v`.
+
+      **`max.poll.interval.ms` est un budget d'attente, pas de débit** : 500 × 1,61 ms = 0,8 s contre
+      300 s, marge ×370. Ce qui le menace est `on conflict do nothing`, qui attend une insertion
+      concurrente non commitée (P7-T6 : plus de 420 s). Et une rafale ne le réveille pas — 5 000
+      records consommés en moins de 15 s, lag 0 à chaque sondage.
+
+      **Défaut corrigé : `/lab/producer/burst` ne posait aucun header de contrat.** 5 000 lignes
+      « pas de header eventId : traitement SANS deduplication » côté consumer, et **0,13 ms** par
+      record contre **1,61 ms** après correction — facteur 46 sur exactement la grandeur que
+      `max.poll.interval.ms` doit couvrir. L'instrument de mesure du dimensionnement mentait sur le
+      dimensionnement.
+
+      **Kafka Streams ne se règle par aucune de ces clés** : `StreamsConfig` écrase
+      `partition.assignment.strategy` (bytecode), et le parallélisme vient de `num.stream.threads`,
+      par fonction.
+
+      Garde-fou : `RebalanceWiringTest`, 7 tests — le défaut de Kafka figé, le câblage de la
+      concurrency apparié **par bean construit**, les cinq clés par service dérivées de l'import de
+      la fiabilité, l'absence de `RangeAssignor` dans la valeur, le plafond du heartbeat, les
+      headers de la rafale, et le service Streams qui règle sa propre clé **sans** poser l'assignor.
+      **7 sabotages → 7 échecs**, un test en échec chacun, rapports d'âge 0 s, témoin et contrôle
+      final verts. [ADR-008](adr/ADR-008-rebalancing-et-budget-de-poll.md).
+      Commit [762dcc6].
+- [x] **P12-T4** SASL/SCRAM + TLS dans un profil compose dédié. *(2026-12-31)*
+      Un profil Compose `secure` monte un second broker, `kafka-secure`, sur `127.0.0.1:9094`.
+      Le broker en clair reste le défaut : §3 continue de marcher sans option, et les deux
+      coexistent, ce qui permet de comparer un client authentifié et un client qui ne l'est pas
+      sans rien redémarrer. Trois listeners : `CONTROLLER` en PLAINTEXT (quorum mono-nœud, jamais
+      publié), `INTERNAL` et `EXTERNAL` en `SASL_SSL`, mécanisme `SCRAM-SHA-512`.
+      *Amorçage* : les credentials sont écrits dans le log de métadonnées **au formatage**, par
+      `kafka-storage format --add-scram`. L'image `apache/kafka:4.4.0` n'expose cette option par
+      aucune variable (son formatage passe par `KafkaDockerWrapper setup`), d'où un point d'entrée
+      à nous — `infra/secure/entrypoint.sh` — qui substitue les mots de passe dans un gabarit,
+      formate au premier démarrage seulement, puis lance le serveur. Vérifié dans les métadonnées :
+      `UserScramCredentialRecord(name='admin', mechanism=2, salt=…, storedKey=…, serverKey=…,
+      iterations=4096)`. Le mot de passe lui-même n'est jamais stocké.
+      *Certificats* : `infra/secure/generate-certs.{sh,ps1}`, `keytool` seul (pas d'openssl) —
+      autorité auto-signée, certificat serveur signé par elle, SAN `localhost`, `kafka-secure`,
+      `127.0.0.1`, magasin de confiance ne contenant que cette autorité. `infra/secure/certs/`
+      est dans `.gitignore` : 3 magasins sur le disque, **0 vu par git**
+      (`git check-ignore -v` → `.gitignore:58`).
+      *Profil client* : **un seul** `application-secure.yml`, dans `common-kafka`, que les six
+      services ont au classpath — vérifié présent dans le jar et chargé à l'exécution. Six copies
+      auraient divergé comme les deux scripts de topics en P12-T2, et le service oublié serait
+      celui qui parlerait en clair à un broker qui exige SASL. Le binder Kafka Streams a sa propre
+      branche dans ce même fichier : il ne lit pas `spring.kafka.*`.
+      *Vérif — cinq accès au listener* : sur les cinq façons de se présenter, **une seule réussit**
+      (SASL_SSL + `eda-app`), et **une seule des quatre autres nomme sa cause** —
+      `SaslAuthenticationException: Authentication failed during authentication due to invalid
+      credentials with SASL mechanism SCRAM-SHA-512`, pour le mauvais mot de passe. Les deux
+      erreurs de protocole rendent `TimeoutException: The AdminClient thread has exited`, soit le
+      symptôme d'un broker absent ; l'absence de magasin de confiance rend
+      `SSLHandshakeException: (certificate_unknown) PKIX path building failed`. L'identité et le
+      transport sont indépendants, et se tromper de protocole est **muet**.
+      *Vérif — bout en bout* : `order-service` en `lab,secure` → `POST /orders` **202 en 197 ms**,
+      puis l'`OrderPlaced` relu **au broker sécurisé** avec un credential SCRAM. Configuration
+      effective au journal : `bootstrap.servers = [localhost:9094]`,
+      `security.protocol = SASL_SSL`, `sasl.mechanism = SCRAM-SHA-512`, magasin de confiance posé
+      sur les **27** `ConsumerConfig` (9 topics × concurrency 3) et sur l'`AdminClient` de
+      l'indicateur de santé. La fabrique de l'outbox, construite par `new`, sort en
+      `order-service-outbox-1 SASL_SSL SCRAM-SHA-512` : **les propriétés voyagent** dans
+      `getConfigurationProperties()`, contrairement aux objets (métriques P11-T1, observation
+      P11-T4).
+      *Vérif — scripts de topics* : `infra/topics/create-topics.{sh,ps1}` acceptent désormais
+      `KAFKA_COMMAND_CONFIG`, donc **une seule** déclaration de topics amorce les deux brokers.
+      Les 22 topics créés sur le broker authentifié par le script existant.
+      *Garde-fou* : `SecureProfileWiringTest`, **9 tests** dérivés des fichiers —
+      **10 sabotages → 10 échecs**, un test en échec chacun (deux pour celui qui touche les deux
+      branches), rapports d'âge 0 s marqués FRAIS, témoin et contrôle final verts. Les assertions
+      sur le `.properties` passent par la **clé exacte en début de ligne**, pas par une
+      sous-chaîne : `contains("ssl.enabled.protocols=TLSv1.3")` serait satisfait par un commentaire
+      qui cite le réglage — défaut déjà payé trois fois (P11-T3, P11-T4, P11-T6).
+      *Durcissements* : `ssl.endpoint.identification.algorithm=https` (vide par défaut côté
+      broker, donc n'importe quel certificat signé par l'autorité passerait sur l'inter-broker) et
+      `ssl.enabled.protocols=TLSv1.3` (défaut `[TLSv1.2, TLSv1.3]`). Le bind loopback **reste** :
+      l'authentification s'y ajoute, elle ne le remplace pas.
+      *Vérif — le seul listener en clair est fermé* : le `CONTROLLER` était lié à `0.0.0.0:9093`,
+      et « son port n'est publié nulle part » ne suffisait pas. Mesure depuis un conteneur voisin :
+      `nc -z kafka-secure 9093` **réussit** avec `0.0.0.0`, **refuse** avec `localhost`, pendant que
+      `19094` (SASL_SSL) reste joignable, que le conteneur reste `healthy` et que les 22 topics se
+      listent toujours. Garde-fou ajouté : tout listener déclaré `PLAINTEXT` dans la carte des
+      protocoles doit être lié au loopback — sabotage → 1 échec sur 10 tests, rapport FRAIS.
+      *Limite assumée* : `eda-app` est un compte unique pour les six services. Il authentifie mais
+      ne distingue personne, donc aucune ACL ne peut encore dire « payment-service n'écrit pas dans
+      `shop.inventory.events.v1` » — c'est l'objet de P12-T5.
+      Commits [0ec568c] et [64b9ef7].
+      [ADR-009](adr/ADR-009-authentification-et-chiffrement.md).
+- [x] **P12-T5** ACLs par service : chaque service n'écrit que sur ses topics. *(2026-12-31)*
+      `StandardAuthorizer` de KRaft — les ACLs vivent dans le log de métadonnées, aucun stockage
+      externe. Huit identités SCRAM amorcées au formatage (`admin`, `eda-app`, et une par service),
+      le profil Spring dérivant l'utilisateur de `spring.application.name` : un fichier unique,
+      six identités. 84 liaisons d'ACL posées par `infra/secure/create-acls.{sh,ps1}`.
+
+      *Vérif — la même identité, quatre topics, trois réponses* (shipping-service, mesure au
+      broker) : son propre topic **ACCEPTÉ**, le topic principal de order **REFUSÉ** (il ne fait
+      que le consommer), la DLT de order **ACCEPTÉE** (il doit pouvoir y envoyer ses échecs), le
+      topic de analytics **REFUSÉ**. Et `order-service` : `shop.order.events.v1` accepté,
+      `shop.inventory.events.v1` refusé. `notification-service`, qui porte `/admin/dlt/replay` :
+      sa propre DLT lisible, `shop.payment.events.v1.dlt` **refusée** — l'endpoint prend son topic
+      en paramètre et n'en validait que la *forme*, c'est le broker qui le ramène à son périmètre.
+      Enfin `eda-app`, authentifié et sans aucune ACL : **refusé partout**, démonstration la plus
+      courte de la différence entre authentification et autorisation.
+
+      *Vérif — la saga tourne sous ACLs* : six services démarrés en profil `lab,secure`, **zéro**
+      `AuthorizationException`. Saga de compensation complète observée de bout en bout (paiement
+      autorisé → stock indisponible → `OrderCancelled` → remboursement confirmé), donc quatre
+      services écrivant chacun son topic. `analytics-service` : moteur Streams `RUNNING`, **7**
+      topics internes créés sous ACL préfixée par `application.id`, **7** alertes de fraude
+      publiées. *Reste non vérifié de bout en bout* : l'écriture de `shipping-service` par un
+      `StockReserved` réel, l'outbox d'`inventory-service` portant 1 843 lignes bloquées depuis
+      le 30/12 (condition d'environnement antérieure à cette tâche) — son droit d'écriture est en
+      revanche mesuré directement ci-dessus.
+
+      *Vérif — le listener du contrôleur a une identité* : en PLAINTEXT il authentifiait comme
+      `User:ANONYMOUS`, et en faire un super-utilisateur aurait annulé la tâche. Passé en mTLS, son
+      principal devient le **sujet complet** du certificat. Écrire `User:CN=localhost` fait refuser
+      au broker l'accès à lui-même (`ClusterAuthorizationException ... needs CLUSTER_ACTION`, en
+      boucle, puis sortie en code 1), sans que le message ne nomme ni le principal attendu ni celui
+      qui a été calculé.
+
+      *Garde-fou* : `SecureAclsWiringTest`, 8 tests, la matrice étant **dérivée des sources Java et
+      des `application.yml`** et comparée au script dans les deux sens — une ACL en trop élargit en
+      silence, une ACL manquante ne se voit qu'au premier usage du droit. **10 sabotages → 10
+      attrapés**, rapports FRAIS, témoin et contrôle final verts. Le onzième n'existe pas : le
+      sabotage du script PowerShell est d'abord passé au **vert**, l'en-tête du fichier citant
+      `shop.fraud.events.v1` pour raconter une divergence passée — le garde-fou gardait sa propre
+      documentation, quatrième occurrence de ce défaut après P11-T3, P11-T4 et P11-T6.
+      *Limite assumée* : un seul mot de passe pour les six comptes — ce qui s'apprend ici est le
+      cloisonnement par identité, pas la gestion de six secrets.
+      [ADR-010](adr/ADR-010-acls-par-service.md). Commit [e88412b].
+
+      **Correctif trouve en verifiant cette tache — l'outbox d'`inventory-service` etait figee.**
+      La verification de bout en bout n'a pas pu observer l'ecriture reelle de `shipping-service` :
+      **1 855 lignes** attendaient dans l'outbox d'`inventory-service` depuis le 30/12, `attempts`
+      a **0**, donc jamais tentees — ni erreur, ni quarantaine, ni metrique, et le blocage
+      journalise en **DEBUG**. Diagnostic : un `jstack` montre le thread `outbox-1` endormi dans la
+      file de l'ordonnanceur avec 4,3 s de CPU sur 1 866 s, ce qui innocente d'un coup le tour
+      bloque, le `@Scheduled` mort et le verrou, et ramene a la donnee. Cause : `aggregate_sequence`
+      venait de `max(outbox.aggregate_sequence)` alors que la marque de progres vit dans
+      **`outbox_progress`** — deux tables, deux durees de vie, et c'est la plus courte qui decide.
+      Toute perte de lignes publiees (purge de P5-T5, nettoyage de laboratoire, `truncate` d'un
+      test) fait redemarrer le compteur SOUS la marque, et l'index unique interdit d'ecrire la
+      ligne attendue : l'agregat est bloque pour toujours. Mesure : progres a 6 pour SKU-9, plus
+      petite ligne en attente a 1. L'amplificateur etait purement SQL — le lot est trie par
+      `aggregate_id` et borne, donc un agregat bloque de 500 lignes remplissait seul les 100 places
+      et **affamait les trois agregats sains sur cinq**. Et aucun test ne pouvait l'attraper : le
+      `@BeforeEach` d'`OutboxPublisherIT` vide les deux tables **ensemble**, confondant par
+      construction les deux durees de vie.
+      *Remede en quatre pieces* : la sequence prend le `greatest` des deux sources ; le lot passe en
+      tourniquet (`row_number` par agregat, tri par `(rang, aggregate_id)`) ; une sequence retombee
+      sous la marque est desormais mise en **quarantaine avec un ERROR** — le blocage est deja
+      definitif, la quarantaine le rend seulement visible par ce que l'indicateur de sante et
+      l'alerte `EdaOutboxStuck` regardent deja — et la migration partagee `V5` repare les bases
+      abimees, en levant d'abord la quarantaine que ce meme garde-fou pose **69 ms** apres le
+      demarrage du contexte, sans quoi l'ordre des operations deciderait du resultat.
+      *Verif* : **4 tests** ecrits avant le correctif, dont un echouait ; **2 sabotages -> 2
+      attrapes**, chacun par son seul test, rapports FRAIS. Sur l'infra reelle, **1 855 lignes en
+      attente -> 0** apres redemarrage, 10 601 publiees, zero agregat sous sa marque, zero ERROR.
+      Build complet : **BUILD SUCCESS**, 11 modules, 5 min 54, **850 tests**, 0 echec — le garde-fou
+      de chaque service fige la liste EXACTE de ses migrations, donc la `V5` a fait echouer quatre
+      modules d'un coup, franchement, ce qui est exactement ce qu'on lui demande.
+      Commit [`364d9e6`](../../../commit/364d9e6).
+
+      **Suite, le 2026-12-31 — les deux dernieres lignes figees, d'une AUTRE cause.** Le controle
+      final a laisse `orders` a `2 en attente | 2 en quarantaine`, que la `V5` ne touche pas, et
+      c'est voulu : elle ne libere que ce que son propre motif a condamne. Ces deux-la etaient des
+      `OrderPlaced` du 30/12 condamnes par l'ANCIEN budget de tentatives sur
+      `TimeoutException : Topic shop.order.events.v1 not present in metadata` — la panne de broker
+      de P11-T7 elle-meme, donc l'echec le plus transitoire qui soit, et precisement ce que la
+      correction de P11-T7 a rendu non condamnable. Derriere chacun, l'`OrderCancelled` ecrit par le
+      balayage d'expiration cinq minutes plus tard attendait : la commande etait annulee en base et
+      **personne en aval n'en savait rien** — zero paiement, zero reservation, mesure a l'appui.
+      *Libere a la main*, par un `update` filtrant sur le texte de la cause et sur
+      `published_at is null`, la cause d'origine ayant d'abord ete verifiee disparue (l'indicateur
+      `kafkaBroker` d'order-service rend le `clusterId` du broker securise). Resultat : les quatre
+      lignes publiees en **98 ms**, chaque agregat dans l'ordre de ses sequences — le tourniquet
+      sert a PRENDRE le lot, le retri de `OutboxPublisher` a le PUBLIER, et les deux se voient ici
+      cote a cote. La saga a tout rattrape : autorisation puis remboursement en **93 ms**,
+      `PaymentAuthorized` et `PaymentRefunded` publies, reservation `CANCELLED`, **zero expedition**.
+      `orders` est a `0 | 0`.
+      *Au passage, une conclusion fausse evitee de justesse* : `select order_id, status, amount,
+      currency` rendait `AUTHORIZED`, donc « client debite, aucune compensation ». La ligne entiere
+      dit l'inverse — `refund_id` et `refunded_at` sont renseignes. Le remboursement ne vit pas dans
+      `status`, qui n'enregistre que la decision d'autorisation. Consigne dans CLAUDE.md §5.
+      *Lacune restante, non traitee* : la quarantaine est **a sens unique**. Aucun chemin de reprise
+      n'existe dans le code (`grep` sur `quarantined_at = null` : aucun site), alors que
+      `/admin/dlt/replay` existe pour la DLT. Une ligne condamnee ne se recupere donc que par un
+      `update` manuel sur la base — ce qui va pour un poste de developpement, pas pour le reste.
+
+      **Lacune traitee le 2027-01-01 — `/admin/outbox`, le jumeau de `/admin/dlt` cote outbox.**
+      Deux routes : `GET /admin/outbox/quarantined` pour **regarder** avant d'agir, et
+      `POST /admin/outbox/requeue` pour reprendre une ligne. Declarees dans `OutboxConfiguration`,
+      donc presentes dans les **quatre** services a outbox et nulle part ailleurs — recopier un
+      controleur quatre fois est la facon connue de n'en corriger que trois.
+      *Ce n'est pas une file d'attente*, et les **refus** sont le contenu du service : defaire une
+      quarantaine republie un evenement metier. Quatre refus, dont le dernier justifie le service a
+      lui seul — une ligne dont la sequence est retombee **sous la marque de progres** de son
+      agregat serait re-condamnee au tour suivant, en 500 ms, par le garde-fou de
+      `OutboxPublisher` : la reprendre donnerait a l'operateur une quarantaine qui « revient toute
+      seule ». Ce controle se derive du **fait** (la marque), jamais du texte de `last_error` —
+      une reprise ne doit pas dependre d'une chaine qu'un reformulage casserait.
+      *Trois choix a expliquer.* `attempts` repart de **zero** : le budget mesure une duree de
+      panne (P11-T7), le laisser a son plafond ferait re-condamner la ligne au premier echec, y
+      compris transitoire. `last_error` est **efface** — une ligne de nouveau en attente qui porte
+      une erreur ne se lit pas — mais la cause survit dans le rapport **et** dans un `WARN`, parce
+      que republier des evenements est une action d'operateur. Et les codes de retour sont du
+      contenu : **409** et non 400 pour un refus, la requete etant bien formee et l'**etat** seul
+      l'interdisant ; confondre les deux ferait chercher l'erreur dans l'appel.
+      *Verif* : **9 tests unitaires + 1 d'integration** ecrits avant le code, rouge franc d'abord ;
+      **7 sabotages -> 7 attrapes**, rapports FRAIS, temoins et controles finaux verts. Deux ont
+      demande une seconde passe, et c'est la partie instructive : ajouter un champ a la vue ne
+      **compilait pas**, donc le premier verdict reposait sur un rapport **perime** (cinquieme
+      route vers ce piege) ; et le garde SQL `and published_at is null` n'etait couvert par rien,
+      le service refusant **avant** d'y arriver — il a fallu l'eprouver par un appel direct au
+      depot. Sur le service reel, les cinq cas : `200` puis publication effective (`attempts` a 0,
+      quarantaine levee, erreur effacee), `409 « deja publiee »`, `404`, `400 « id est
+      obligatoire »`, et `409` nommant les deux chiffres de la marque.
+      *Une maladresse, et ce qu'elle a prouve* : la ligne de demonstration portait un payload
+      **recopie** d'une vraie commande, donc la reprise a republie un `OrderPlaced` reel. Rien n'a
+      bouge — `decided_at` du paiement est reste au 30/12 : le `on conflict (order_id) do nothing`
+      a refuse l'autorisation tardive, exactement comme la memoire d'annulation le promet.
+      *Limite assumee* : aucune authentification, comme `/admin/dlt/replay`. Ce endpoint republie
+      des evenements metier sur simple appel. **P12-T8** porte ce sujet.
+
+      **Durcissement, le 2027-01-01**, apres revue : la route est desormais **absente par defaut**.
+      Trois corrections. (1) `@ConditionalOnProperty("eda.outbox.admin.enabled")`, `matchIfMissing`
+      laisse a `false` : suivre le precedent de `/admin/dlt` — garde par **rien** — aurait ajoute
+      une seconde surface ouverte en comptant sur le bind loopback comme unique protection, or ce
+      bind **n'isole deja pas des conteneurs** sur Docker Desktop (mesure en P11-T2). Le service
+      de reprise, lui, reste toujours present : c'est la route HTTP qui est optionnelle, pas la
+      capacite. (2) `limit` est borne des **deux** cotes (plafond 100) : le parametre vient de la
+      requete, la methode charge chaque ligne en memoire puis les serialise, et un service bloque
+      en porte des milliers. (3) `lastError` est **garde tel quel**, et l'exposition est consignee
+      dans le javadoc de la vue : ce champ peut porter des fragments de donnee metier (une erreur
+      Postgres cite la valeur fautive), mais il est la raison d'etre de la vue, et une troncature
+      partielle serait l'assainisseur incomplet que §5 decrit comme pire qu'absent. La protection
+      est le drapeau, puis l'authentification de P12-T8.
+      *Verif* : 2 sabotages -> 2 attrapes, rapports FRAIS, dont `matchIfMissing = true` qui fait
+      tomber **les deux** niveaux a la fois (le test de l'annotation dans `common-kafka` et
+      l'absence du bean dans un vrai contexte Spring). Sur le service reel, sans le drapeau :
+      **404** sur les deux routes, `/actuator/health/liveness` toujours **200**. Avec :
+      **200**, et `?limit=101` -> **400 « limit doit etre entre 1 et 100 »**, `?limit=100` -> 200.
+      Build complet vert, 11 modules, 5 min 40, **864 tests**.
+
+      **Et la revue a decouvert un defaut qui n'etait pas le sien** : le test d'integration ecrit
+      la veille etait **instable**, 2 echecs sur 10 executions, sur `requeued()` faux. Cause : cette
+      classe fait tourner le `@Scheduled` de l'outbox pour de vrai (elle pose `poll-interval=200ms`
+      sans annuler `initial-delay`, seule des quatre tests a contexte du service), et un tour
+      publiait la ligne entre son ecriture et sa mise en quarantaine. Le symptome tombait trois
+      lignes sous sa cause, et le test etait passe vert **quatre fois** avant d'etre declare fait.
+      Corrige en faisant naitre la ligne condamnee en une seule instruction ; **6 essais sur 6**
+      verts ensuite. Consigne en §5.
+- [x] **P12-T6** Multi-broker (3 nœuds KRaft), `replication.factor=3`, `min.insync.replicas=2`. *(2027-01-01, commit [`da481a6`](../../../commit/da481a6122f6cfa48d5af403002e2ed60307fcbd))*
       *Vérif* : tuer un broker, le cluster reste disponible.
-- [ ] **P12-T7** `docs/patterns/12-prod-readiness.md`.
-- [ ] **P12-T8** Authentifier `POST /orders` : `customerId` lu dans le jeton et non dans le
+
+      Profil Compose `cluster` : `kafka-1`, `kafka-2`, `kafka-3`, noeuds 11/12/13 en mode combined
+      (broker + controleur), ports `127.0.0.1:9101-9103`, volumes et identifiant de cluster
+      propres. Il vit **a cote** du broker par defaut, qui garde ses donnees et ses 22 topics.
+      Les reglages partages viennent d'une **ancre YAML unique** : trois blocs recopies auraient
+      diverge, et la divergence serait invisible ici, `min.insync.replicas` etant applique par le
+      **leader** de la partition — un seul noeud reste a 1 ne casse rien tant qu'il ne mene aucune
+      partition, puis rend la garantie fausse au premier deplacement de leadership.
+      Les deux scripts de topics acceptent desormais `KAFKA_REPLICATION_FACTOR` et `KAFKA_MIN_ISR`,
+      **les deux**, defauts inchanges (1, et aucun minimum) : le piege des declarations paralleles
+      a deja coute `shop.fraud.events.v1` en P9-T5.
+
+      *Ce que la mesure a donne.* Cluster complet : RF 3, `min.insync.replicas=2`, ISR complet,
+      leaders repartis sur 11/12/13. **Un noeud arrete**, les trois partitions tombent a 2 ISR,
+      plus aucune n'est menee par le disparu, et 300 messages de plus partent en `acks=all` **sans
+      une erreur** — 600 au total, 600 relus. Et la vraie verification, le service reel :
+      `order-service` pointe sur les trois noeuds avec un broker mort repond **202 en 436 ms**,
+      la ligne d'outbox 307 est publiee (`attempts=0`, aucune quarantaine), l'evenement est dans le
+      topic **du cluster** (partition 1) et l'ancien broker mono-noeud n'a rien recu.
+
+      *Reelection : 5,9 s apres un arret propre, 18,4 s apres un `kill`* — facteur 3, et c'est
+      l'ecart entre un deploiement roulant et un plantage. D'ou la regle : un noeud a la fois, en
+      attendant le retour de l'ISR.
+
+      *La surprise, et elle vaut la tache a elle seule.* `acks=1` ne contourne pas
+      `min.insync.replicas` : il change un **refus** en **invisibilite**. Sur un topic a
+      `min.insync.replicas=3` avec ISR tombe a 2, `acks=all` rend `NOT_ENOUGH_REPLICAS` tout de
+      suite, tandis qu'`acks=1` rend `producer_send_success` aux offsets 4 et 5 — pendant que
+      `kafka-get-offsets` annonce le topic **vide** et qu'un consumer en lit **zero**. Le high
+      watermark n'avance pas sous le minimum d'ISR. Le noeud revient, ISR a 3 en 6,3 s, HW a 6,
+      les six records apparaissent : rien n'etait perdu, tout etait en attente. Deux instruments
+      se contredisaient, et le plus courant — `kafka-console-producer` — ne disait **rien du tout**
+      (code 0, aucune ligne). Consigne en CLAUDE.md §5, avec le corollaire de methode : on ne peut
+      **pas** observer `min.insync.replicas=2` mordre sur trois noeuds combines, perdre deux noeuds
+      emportant le quorum au meme instant.
+
+      *Garde-fou* : `ClusterProfileWiringTest`, 5 tests derives des **fichiers** (reglages partages
+      en un exemplaire, ecart RF / min ISR, les trois votants, tout port sur `127.0.0.1`,
+      symetrie des deux scripts). **6 sabotages -> 6 attrapes**, chacun par son seul test, rapports
+      FRAIS — dont le defaut realiste : un seul noeud qui garderait `min.insync.replicas=1`.
+      Build complet vert, 11 modules, 5 min 18, **869 tests**.
+- [x] **P12-T7** `docs/patterns/12-prod-readiness.md` : six reglages, et dans chacun deux moities
+      qui doivent s'accorder. *(2027-01-01, commit [`889b3c8`](../../../commit/889b3c8f2e392c951db6b60507c43113dac920be))*
+
+      La fiche est batie sur la these que la phase a degagee : **chaque reglage de production est
+      une paire dont les deux moities doivent s'accorder, le defaut de Kafka est toujours la moitie
+      qui dit « disponible » plutot que celle qui dit « sur », et lorsque les deux se contredisent
+      rien ne le signale.** Six sections, une par paire, dans l'ordre ou la phase les a rencontrees :
+      `partitions` / `concurrency` (P12-T1), `compact` / la **cle** du record (P12-T2),
+      strategie d'assignation / `heartbeat.interval.ms` (P12-T3), authentification / bind (P12-T4),
+      `authorizer.class.name` / `allow.everyone.if.no.acl.found` (P12-T5), et le triplet
+      `replication.factor` / `min.insync.replicas` / `acks` (P12-T6).
+
+      Chaque section porte le **chiffre mesure**, parce que dans ce domaine un raisonnement sans
+      mesure se retourne une fois sur deux — et la phase en a retourne trois. Puis les sections
+      habituelles : ce que seule une panne montre, comment le casser, comment verifier (commandes
+      reelles, plus les six garde-fous derives des fichiers), les pieges payes, et ce que la phase
+      ne couvre pas. Elle se termine sur l'avertissement de methode que la phase a le plus cher
+      paye : trois affirmations de ce depot ecrites « mesure a l'appui » se sont revelees fausses,
+      le chiffre existant a chaque fois mais se rapportant a autre chose.
+
+      *Verif* : 439 lignes, 12 sections, 4 tableaux, les trois liens internes
+      ([01](patterns/01-partitions-cles-groupes.md), [03](patterns/03-garanties-producer.md),
+      [11](patterns/11-observabilite.md)) pointent sur des fichiers existants. Trois corrections
+      apres relecture, toutes sur des faits verifiables plutot que sur la prose : le fichier de
+      proprietes de l'administrateur est `/tmp/acl-admin.properties` et non `/tmp/admin.properties`,
+      `kafka-acls.sh --list | wc -l` ne compte pas des liaisons mais des lignes, et
+      `TopicPartitionCoherenceTest` compare **trois** declarations paralleles et non deux.
+- [x] **P12-T8** Authentifier `POST /orders` : `customerId` lu dans le jeton et non dans le
       corps, prix lu dans un catalogue côté serveur et non fourni par le client.
       *Vérif* : un POST qui annonce un autre `customerId` ou un prix arbitraire est rejeté.
       Origine : revue de sécurité du commit `685cefd`, limites assumées en phase 1 (cf.
-      javadoc de `PlaceOrderRequest`).
+      javadoc de `PlaceOrderRequest`). *(2027-01-01, commit [`cf7be44`](../../../commit/cf7be44b0adc277c91d2c79e31e16bd70fb3820e))*
 
       **Ajout du 2026-12-25 — `GET /orders/{id}` entre dans le périmètre de cette tâche.** Revue de
       sécurité du commit `54805fd` (P8-T5), signalée MEDIUM puis HIGH : *Missing authorization
@@ -3458,7 +3985,125 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       fermer **un** des sept endpoints non authentifiés autrement que les six autres donne une
       fausse sécurité. La mitigation qui tient reste le **loopback** (`address:
       ${SERVER_ADDRESS:127.0.0.1}`, vérifié en place le 2026-12-26).
-- [ ] **P12-T9** Fermer le CSRF sur les endpoints qui écrivent dans Kafka sans authentification.
+      **Livre le 2027-01-01.** Deux moities, et la seconde n'etait pas dans le titre.
+
+      *L'identite.* `order-service` et `notification-service` refusent par defaut
+      (`anyRequest().authenticated()`), jeton JWT **HS256 a secret partage** — il n'y a pas de
+      serveur d'autorisation ici, et le prix est ecrit en toutes lettres dans
+      `ApiSecurityConfiguration` comme dans `mint-token.ps1` : **qui peut verifier peut signer**,
+      donc ce secret est une cle d'administration et le defaut de laboratoire est dans le depot.
+      Le service **refuse de demarrer** avec ce secret si `server.address` quitte le loopback ;
+      sinon il avertit. `/admin/**` exige le role `admin`, pose **avant** `anyRequest()`.
+      Le refus par defaut a ete prefere a une liste d'endpoints proteges pour une raison mesuree
+      ailleurs : c'est exactement le defaut d'`allow.everyone.if.no.acl.found` cote broker (P12-T5),
+      qui ne couvre plus que ce qu'on a oublie des qu'on commence a s'en servir.
+
+      *Le prix.* `customerId` et `unitPrice` sont **retires** du corps, pas compares : un champ
+      ignore est un mensonge silencieux. `POST /orders` lit le `customerId` dans le **sujet du
+      jeton** et le prix dans la table `product` (migration `V106`, dix articles amorces au prix
+      modal de l'historique). Un article inconnu ou retire est **refuse** en 400, jamais tarife
+      zero ; une commande qui melange deux devises est refusee **en entier**. La donnee justifiait
+      la tache a elle seule : `select sku, min(unit_price), max(unit_price) from order_line group
+      by sku` rendait **SKU-1 vendu de 9,00 a 600,00**, SKU-2 de 5 a 20, SKU-3 de 10 a 30.
+
+      *L'IDOR de `GET /orders/{id}`* (l'ajout du 2026-12-25 ci-dessus) est ferme lui aussi, et c'est
+      la moitie qu'on oublie : la lecture filtre sur l'appartenance et rend le **meme 404** pour une
+      commande absente et pour celle d'autrui. Un 403 aurait ete l'aveu exact que l'IDOR cherche.
+      L'extraction d'identite vit dans une classe **unique** (`CallerIdentity`), les deux cotes de
+      CQRS en ayant besoin — deux copies auraient diverge, comme les scripts de topics en P9-T5.
+      Piege paye au passage : un `@ExceptionHandler` est **local a son controleur**, donc le meme
+      type leve par deux controleurs a besoin de deux handlers ; sans le second, un jeton au sujet
+      inexploitable sortait en 500 et la faute semblait au service.
+
+      *Verif sur le service reel*, order-service relance, `V106` appliquee, jeton frappe par
+      `infra/secure/mint-token.ps1` — **13 cas sur 13** :
+
+      | verification | attendu | obtenu |
+      |---|---|---|
+      | `POST /orders` sans jeton | 401 | 401 |
+      | `POST /orders` avec jeton client | 202 | 202 |
+      | corps portant `customerId` | 400 | 400 |
+      | corps portant `unitPrice` | 400 | 400 |
+      | SKU inconnu | 400 | 400 |
+      | devise hors catalogue | 400 | 400 |
+      | `/admin/**` avec jeton client | 403 | 403 |
+      | `/admin/**` avec jeton admin | 405 | 405 |
+      | `GET /orders/{id}` sans jeton | 401 | 401 |
+      | `/lab/producer/one` sans jeton | 401 | 401 |
+      | `/actuator/health` sans jeton | 200 | 200 |
+      | `/actuator/prometheus` sans jeton | 200 | 200 |
+      | `/actuator/env` sans jeton | 401 | 401 |
+
+      Et la preuve est **en base**, pas seulement dans les codes de statut : la commande nee du
+      jeton `customer-p12t8` porte `customer_id = customer-p12t8` et `unit_price = 80.00`, soit le
+      prix du catalogue pour SKU-4, **alors que le client en demandait 0,01** ; et `select count(*)
+      from orders where customer_id = 'victime'` rend **0**. Le `status` seul n'aurait rien prouve :
+      §5 a deja coute une conclusion inversee pour une projection trop etroite.
+
+      *Garde-fous, et ce qu'ils ont coute.* `ApiSurfaceAuthenticationTest` derive la liste des
+      routes du **registre des mappings** et exige que chacune refuse un appel sans jeton, sauf une
+      liste nommee — une liste figee ne verrait pas la route ajoutee demain. Il repose sur un fait
+      de Spring Security : la chaine de filtres s'execute **avant** le dispatch, donc un GET non
+      authentifie sur une route POST rend 401 et non 405, ce qui permet de sonder toute la surface
+      avec un seul verbe. `JdbcProductCatalogIT` eprouve le `and active` du SQL contre une **vraie
+      base**, ce qu'un faux en memoire ne peut pas faire. Et un test porte un **vrai jeton signe**,
+      parce que le post-processeur `jwt()` court-circuite le decodeur : sans lui, supprimer le
+      `JwtAuthenticationConverter` ne cassait **aucun** test.
+
+      **11 sabotages, 11 attrapes.** Deux lecons de methode, toutes deux deja consignees ailleurs et
+      repayees ici. Les sabotages 3 et 4, poses dans `common-kafka`, ont d'abord rendu un verdict
+      juste sur une **preuve absente** : le reacteur s'arrete sur le module en echec, order-service
+      est saute, et ses rapports restent ceux du run precedent — relances en ne ciblant que les
+      tests d'order-service, ils donnent **19 echecs sur 25** et 2 sur 25. Et le sabotage du prefixe
+      de role a **corrige une affirmation fausse de CLAUDE.md** : `hasRole("ROLE_admin")` ne cherche
+      pas `ROLE_ROLE_admin` en silence, il fait **echouer le demarrage** sur un `Assert.isTrue`
+      explicite — les 19 echecs sont tous les tests a contexte. Le piege silencieux est le voisin,
+      la revendication lue par le convertisseur, et celui-la n'a fait tomber **qu'un seul test sur
+      28**.
+
+      *Ce que le build complet a ajoute, et qu'aucun test cible n'avait vu.* Deux garde-fous
+      existants ont mordu, tous deux a l'execution du reacteur entier. `JdbcOrderSagaStoreIT`
+      epingle la liste **exacte** des migrations appliquees et a refuse `V106` — c'est son travail,
+      deja exerce par `V103` en P8-T1, et il ne peut se voir qu'en IT puisqu'il part d'une base
+      vierge. Et `SagaEndToEndIT` — le seul appelant de `POST /orders` **dans le build** — est tombe
+      en **401**, franchement : il lance quatre vrais services et poste sans jeton. Corrige en
+      frappant un HS256 en dix lignes de JDK (ce module ne peut pas lire `LAB_SECRET`, de portee
+      paquet) et en amorcant le **prix** de `SKU-E2E-VIDE` a cote de son stock — le stock vit dans
+      la base d'inventory, le prix dans celle d'order, et c'est tout le sujet de la tache. Les deux
+      tests repassent, la compensation comprise. Build complet : **903 tests, 0 echec**, rapports
+      tous frais (32 a 385 s). Piege d'outillage au passage : la tache de fond a rendu **1** alors
+      que Maven rendait `CODE=0`, `tail` ayant bute sur un octet non-UTF-8 du journal — lire le code
+      de sortie de Maven, pas celui du dernier maillon du tube (meme famille que `docker ps | head`).
+
+      *Trois constats de la revue de securite du commit `cf7be44`, dont deux etaient reels.*
+      (1) **Le nom de la variable d'environnement etait faux** : le service lie
+      `eda.security.jwt.secret`, donc `EDA_SECURITY_JWT_SECRET`, alors que le message d'erreur et
+      `mint-token.ps1` annoncaient `EDA_JWT_SECRET` — qui se lie a `eda.jwt.secret`, que personne
+      ne lit. Le script la lisait, lui : un operateur qui l'aurait posee aurait signe avec le
+      nouveau secret pendant que le service verifiait avec l'ancien, soit **tous les jetons en
+      401** et le service annoncant toujours le secret de laboratoire. Corrige en **derivant** le
+      nom de la propriete, avec un test qui lit le script. (2) **`/lab/**` et `/stats/**` n'etaient
+      que `authenticated()`** : le premier ecrit des evenements **arbitraires** dans les topics
+      metier — donc peut falsifier les preuves de ce depot — et `/stats/reset` efface des compteurs
+      lus ensuite comme des faits. Passes sous le role `admin` (`OPERATOR_ROUTES`), avec un test
+      par route au point d'usage. L'objection « le secret est dans le depot, donc un jeton admin
+      est a la portee de tous » est juste et ne change rien : c'est le raisonnement refuse cote
+      broker en P12-T5 a propos d'`allow.everyone.if.no.acl.found`. (3) **La cle de laboratoire en
+      dur** est le compromis assume de la tache, enonce au meme endroit qu'elle. La suggestion
+      forte de la revue — ne pas **deduire** la surete de `server.address` mais exiger un profil
+      explicite — est juste sur le fond et reportee a **P12-T9** : elle change le contrat de
+      demarrage des six services. Build apres correction : **907 tests, 0 echec**.
+
+      *Ce que cette tache ne couvre pas.* Les quatre autres services (`payment`, `inventory`,
+      `shipping`, `analytics`) n'ont **aucune** chaine de filtres : c'est P12-T9. Le CSRF est
+      desactive ici — un jeton `Authorization` n'est jamais joint automatiquement par un navigateur
+      et la session est sans etat —, ce qui ne regle pas P12-T9 pour autant. Et les scripts
+      d'experience des phases 1 a 4 (`p1-t4`, `p1-t5`, `p1-t6`, `p1-t7`, `p11t7`) appellent
+      `POST /orders` sans jeton : ils devront en porter un pour etre rejoues. Rien ne les exerce,
+      donc rien ne le signalera — contrairement a `SagaEndToEndIT`, qui l'a dit des le premier build.
+      Signale, pas reecrit.
+
+- [x] **P12-T9** Fermer le CSRF sur les endpoints qui écrivent dans Kafka sans authentification. *(2027-01-01)*
       *Vérif* : une requête sans l'en-tête convenu est rejetée en 403, et un test le prouve par
       endpoint — un en-tête ajouté à moitié ne casse rien et ne se voit nulle part.
 
@@ -3510,6 +4155,166 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       Origine : revue de sécurité automatique du commit [`6f99830`](../../../commit/6f99830) (P7-T5).
       Le signalement portait sur `/lab/eos` seul ; l'inventaire ci-dessus montre qu'il concerne toute
       la surface et **pré-existe** à la phase 7.
+
+      **Livre le 2027-01-01 par [`72a694b`](../../../commit/72a694b), et la reponse n'est pas
+      celle que l'enonce prevoyait.**
+
+      *Le CSRF n'a rien a proteger ici, et ce n'est pas une dispense.* Une attaque CSRF repose sur
+      une credential **ambiante**, que le navigateur joint tout seul. Verifie plutot qu'affirme :
+      aucun `CookieCsrfTokenRepository`, aucun `formLogin`, aucun `httpBasic`, aucune configuration
+      CORS, et la politique de session est `STATELESS`. L'identite voyage dans `Authorization`, que
+      le navigateur ne joint jamais de lui-meme et qu'une requete **simple** cross-site ne peut pas
+      poser — l'ajouter declenche un pre-vol, qu'aucune configuration CORS n'autorise ici.
+      Autrement dit « l'en-tete convenu » que cette tache devait ajouter **existe deja** : c'est
+      `Authorization`, et il est verifie cryptographiquement plutot que seulement present. La seule
+      difference avec l'enonce est le code rendu, **401** et non 403. Un `X-Lab-Request` en plus
+      n'aurait rien ferme de nouveau, et aurait donne une seconde chose a oublier a moitie. Ce qui
+      doit etre garde, en revanche, ce n'est pas le `csrf.disable()` : c'est la politique
+      `STATELESS` et l'absence de CORS, sans lesquelles le raisonnement tombe.
+
+      *Les six services portent la meme chaine.* `payment` et `shipping` n'ont aucun controleur et
+      la recoivent quand meme : leurs endpoints d'actuator `metrics` et `info` exigent desormais un
+      jeton — `metrics` enumere les noms de metriques, donc les topics et les groupes de consumers.
+      `/stores/**` (les state stores d'`analytics-service`) passe sous le role `admin` : ces
+      agregats portent sur les commandes de **tous** les clients, rafales par `customerId`
+      comprises, et un agregat n'est pas moins sensible que ses termes — l'ouvrir a tout porteur de
+      jeton aurait refait l'IDOR de `GET /orders/{id}` en plus large.
+
+      *Le secret de laboratoire exige maintenant DEUX conditions.* La revue de P12-T8 avait raison
+      sur le fond : le garde-fou **deduisait** une intention d'un reglage voisin — « le service
+      ecoute sur 127.0.0.1, donc il est d'accord pour signer avec une cle publiee sur GitHub ». Il
+      faut desormais un opt-in explicite (`eda.security.jwt.allow-lab-secret: true`, une ligne par
+      service, visible dans un diff) **et** le bind loopback ; accepter une cle publique n'est pas
+      accepter de l'exposer. Le `@Value` du secret n'a plus **aucune** valeur par defaut : sans
+      secret ni opt-in, le service **ne demarre pas**.
+
+      **Revue de securite du commit, et une phrase de ce rapport a corriger.** J'ai ecrit que
+      l'opt-in est « visible dans un diff » ; c'est vrai et c'est tout ce qu'il est, parce que la
+      ligne vit dans l'`application.yml` **de base** des six services, donc elle est posee une fois
+      pour toutes dans le depot. Un deploiement qui oublierait son secret ne rencontrerait pas le
+      refus de demarrer : il rencontrerait le **garde-fou du bind**, qui est la seule protection
+      operationnelle ici. L'opt-in, lui, ne fait que rendre le choix lisible. C'est assume pour un
+      depot pedagogique dont chaque commande de CLAUDE.md §3 doit demarrer sans une variable
+      d'environnement — mais il ne faut pas lui preter plus que cela, et le rapport le faisait.
+
+      *Ce que la revue a trouve de reellement exploitable, en revanche, est corrige* : un secret
+      **declare mais vide** retombait en silence sur la cle du depot. Le `@Value` rend la meme
+      chaine vide qu'une propriete absente, donc les deux cas etaient traites pareil — alors qu'une
+      propriete absente veut dire « personne n'a configure ce service » et une propriete presente
+      et vide veut dire « quelqu'un a voulu poser un secret et sa valeur s'est perdue en route » :
+      substitution non resolue, secret monte vide par l'orchestrateur, ligne
+      `EDA_SECURITY_JWT_SECRET=` sans rien derriere. C'est un fail-open sur le chemin meme de celui
+      qui croyait avoir configure, donc la famille du **nom de variable faux** de P12-T8.
+      `Environment.containsProperty` separe les deux cas, liaison relachee comprise. Deux tests, et
+      le second compte autant que le premier : durcir le cas « vide » sans garder le cas « absent »
+      ferait echouer tous les lancements de §3 d'un coup. Eprouve par deux sabotages, **2 sur 2**
+      — la garde neutralisee fait tomber 1 test, la garde inversee en fait tomber 4.
+
+      **La cle en dur a ete supprimee le 2027-01-01 par [`8c2a99c`](../../../commit/8c2a99c), et non seulement encadree.** Le secret de
+      laboratoire est desormais tire au hasard **par poste** (`LabSecretFile`) : 32 octets de
+      `SecureRandom`, encodes en base64url, ecrits dans `infra/secure/jwt-secret` — 43 octets, sans
+      saut de ligne final — a cote des certificats du profil securise, ignores par git pour la meme
+      raison. `mint-token.ps1` lit ce meme fichier. Plus rien de publie dans ce depot ne permet donc
+      de signer un jeton `admin`, et le laboratoire demarre toujours sans une seule variable
+      d'environnement, ce que chaque commande de §3 suppose.
+
+      *Le cout de la cle en dur se lisait a ses copies.* En la retirant, elle est apparue en **cinq**
+      exemplaires — la configuration, `OrderApiSecurityTest`, `SagaEndToEndIT`, `mint-token.ps1` et
+      un javadoc — et le javadoc de `SagaEndToEndIT` **disait** recopier faute de pouvoir importer :
+      la constante etait de portee paquet, et l'ouvrir aurait donne a tout le depot un acces direct
+      a la cle. La sortie n'est ni la recopie ni l'ouverture : publier le **NOM** de la propriete
+      (`SECRET_PROPERTY`, qui n'est pas un secret) et faire voyager la valeur par la configuration.
+      `saga-e2e` tire maintenant son propre secret et le passe en argument a ses six processus, ce
+      qui eprouve en prime le chemin du secret configure plutot que celui du repli.
+
+      *Ce que le fichier doit garantir, et qui ne va pas de soi.* Les six services demarrent souvent
+      ensemble : deux qui generent chacun leur cle au meme endroit laisseraient un jeton frappe pour
+      l'un rejete par l'autre, en 401, sans que rien ne nomme la cause. D'ou un deplacement atomique
+      **sans** `REPLACE_EXISTING`, qui donne au perdant la seule conduite juste — relire la cle du
+      gagnant. C'est la forme du `on conflict do nothing` suivi d'une relecture, dont P7-T6 a mesure
+      qu'elle est fiable par construction. Huit lecteurs concurrents obtiennent une seule cle. Un
+      fichier present mais **vide** est refuse au lieu d'etre remplace, pour la meme raison que la
+      propriete declaree a vide. Et les blancs de bordure sont nettoyes des deux cotes (`.strip()`
+      en Java, `.Trim()` en PowerShell) : c'est ce qui accorde les deux lecteurs, et l'ecriture ne
+      pose deliberement aucun saut de ligne.
+
+      *Verifie sur le service reel*, `order-service` relance, **5 cas sur 5** : un jeton frappe
+      depuis le fichier passe (404 sur une commande inexistante), l'**ancienne cle publiee du depot**
+      rend desormais **401**, un appel sans jeton 401, `/actuator/health` 200, et le jeton du fichier
+      sur `/admin/**` 403 faute du role. La rotation a ete eprouvee elle aussi : fichier supprime,
+      service redemarre, cle differente, generation journalisee une fois, jeton d'avant **401** et
+      jeton d'apres accepte — le javadoc promet une rotation faite a la main, et c'en est une.
+
+      **9 sabotages, 8 attrapes, et le neuvieme est une limite a connaitre.** Sont attrapes : le
+      deplacement qui ecrase au lieu d'echouer (la course), le fichier vide remplace en silence, la
+      longueur minimale non verifiee a la lecture, les blancs non nettoyes, un saut de ligne final
+      ecrit, une cle tiree sous le plancher de HS256, l'emplacement par defaut sorti du dossier
+      ignore, et la cle publiee reintroduite en **litteral nu**. Le neuvieme — la meme cle
+      reintroduite **concatenee** — passe au vert, et aucune sonde textuelle ne peut faire autrement.
+      C'est assume parce que les deux formes n'ont pas le meme auteur : un retour accidentel s'ecrit
+      en litteral, et ce test l'a prouve en se declenchant **deux fois** sur des javadoc pendant son
+      propre developpement ; un retour concatene est une dissimulation deliberee. Au passage, ces
+      deux declenchements ont montre qu'un garde-fou d'**absence** ne doit surtout pas retirer les
+      commentaires avant d'asserter — le remede de P11-T3, qui vaut pour un garde-fou de presence,
+      serait ici un angle mort. On concatene l'aiguille, et la sonde reste stricte.
+
+      **Seconde revue de securite, sur le commit du secret par poste : deux constats, deux
+      traites** ([`6973f95`](../../../commit/6973f95)). (1) *La remontee jusqu'a un `.git` ne trouve pas « le depot », elle trouve UN
+      depot.* Un repertoire personnel versionne est un ancetre porteur de `.git`, et une resolution
+      lancee hors du projet s'y serait arretee en designant un chemin plausible, ailleurs — deux
+      services partis de deux repertoires auraient alors signe avec deux cles, pour un **401 sur un
+      jeton frappe a l'instant**, sans que rien ne nomme le chemin. `resolveRoot` exige desormais
+      un marqueur propre au projet en plus du `.git` (le `pom.xml` racine et son `artifactId`), et
+      trois tests le tiennent : un faux ancetre porteur d'un `.git` et d'un autre `pom.xml` est
+      ignore, la vraie racine est reconnue, et le marqueur correspond bien au pom de ce depot —
+      sans ce troisieme, les deux premiers seraient vrais d'un marqueur imaginaire. Deux sabotages,
+      deux attrapes. (2) *L'echec de restriction des droits etait journalise en DEBUG*, donc
+      invisible : il passe en WARN, en nommant ce qui reste protege et ce qui ne l'est pas. Une ACL
+      Windows proprietaire-seul a ete ecartee sciemment — une ACL a moitie juste se lit comme une
+      bonne et pourrait rendre le fichier illisible par les services eux-memes ; ce point-la n'est
+      donc pas garde par un test, et c'est dit plutot que sous-entendu.
+
+      *Effet de bord assume* : les contextes `@SpringBootTest` construisent le vrai bean, donc un
+      `./mvnw test` cree le fichier dans le depot. Il est ignore par git, et c'est ce qu'un poste de
+      developpement a de toute facon — le laboratoire est d'ailleurs utilisable juste apres un
+      build. Les tests unitaires de `LabSecretFile`, eux, visent un `@TempDir` : un test qui ecrirait
+      a l'emplacement par defaut dependrait de ce qu'un lancement precedent a laisse.
+
+      *Le garde-fou est un contrat partage, pas six copies.* L'enonce demandait qu'« un en-tete
+      ajoute a moitie » se voie ; six copies d'un test sont exactement la forme ou une protection
+      s'applique a cinq services sur six en silence. `ApiSurfaceAuthenticationContract` vit dans le
+      **test-jar** de `common-kafka` — une **interface** a methodes `default`, parce que
+      `analytics-service` fait deja heriter ses tests d'`OfflineStreamsTest` et que Java n'a qu'un
+      parent. Six implementations d'une quinzaine de lignes, 36 tests.
+
+      *Verifie sur les services reels*, inventory et analytics relances, jetons signes par
+      `mint-token.ps1` — **14 cas sur 14** : `/lab/eos/produce` et `/lab/transactions/hang` rendent
+      401 sans jeton et **403** avec un jeton de client ; `/stores/stock` de meme, et 200 avec un
+      jeton admin ; `/actuator/metrics` 401 sans jeton et 200 avec ; `/actuator/health` et
+      `/actuator/prometheus` restent ouverts. Ces cas-la comptent plus que les tests MockMvc : le
+      post-processeur `jwt()` **court-circuite le decodeur**, donc lui seul ne prouve rien d'un
+      jeton reellement signe.
+
+      **9 sabotages, 9 attrapes — apres correction, et c'est la campagne qui a paye.** Premiere
+      passe : **5 sur 8**. Les trois echecs etaient tous des defauts du garde-fou, pas du code.
+      (1) et (2) : le test de comportement **selectionnait** les routes a controler en les
+      confrontant a `OPERATOR_ROUTES`, donc il tirait sa liste de la chose meme qu'il verifiait —
+      retirer `/lab/**` ne le faisait pas echouer, il cessait de regarder ces routes. C'est la
+      tautologie de `SchemaCoherenceTest` (P9-T5) sous une forme que le nom ne trahit pas, et elle
+      portait sur exactement le defaut que le test nommait. (3) : la valeur par defaut d'un `@Value`
+      vit dans une **chaine d'annotation**, donc les trois tests qui appellent le decodeur en lui
+      passant `allowLab` en argument restaient verts quand ce defaut passait a `true`. Corriges par
+      une liste par service (dans un **autre fichier** que la regle, ce qui lui permet de la
+      contredire), par un test que ces routes existent vraiment — une route inexistante sous un
+      prefixe d'operateur rend 403 elle aussi — et par un test de l'annotation **par reflexion**.
+      Un neuvieme sabotage, « la liste nomme une route qui n'existe pas », a ete ajoute et mord.
+
+      *Piege trouve en ecrivant le contrat, avant tout sabotage* : `requestMappingHandlerMapping`
+      ne contient **pas** les routes de l'actuator (elles vivent dans
+      `WebMvcEndpointHandlerMapping`). Pour `payment` et `shipping`, sans controleur, la liste
+      sondee est donc **vide** et « aucune route joignable sans jeton » devient trivialement vrai —
+      le trou de `containsAll` sur un ensemble vide, par un autre chemin. D'ou la sonde hors
+      registre, vraie meme sans le moindre controleur.
 
 ---
 

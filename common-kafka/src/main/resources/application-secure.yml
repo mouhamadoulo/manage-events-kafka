@@ -1,0 +1,82 @@
+# Profil "secure" (P12-T4) — les clients parlent au broker SASL_SSL. LABORATOIRE UNIQUEMENT.
+#
+#   infra/secure/generate-certs.sh
+#   docker compose -f infra/docker-compose.yml --profile secure up -d kafka-secure
+#   ./mvnw -pl order-service spring-boot:run -Dspring-boot.run.profiles=lab,secure
+#
+# UN SEUL fichier pour les six services, et il vit dans common-kafka. Raison : P12-T2 a montre
+# que deux declarations paralleles divergent en silence — shop.fraud.events.v1 a manque a
+# create-topics.ps1 pendant cinq taches, et seul le script qu'on ne lance pas etait complet. Un
+# profil recopie dans six application.yml aurait le meme sort, et le service oublie serait celui
+# qui tenterait de parler en clair a un broker qui exige SASL.
+#
+# Boot charge classpath:/application-secure.yml depuis un jar de dependance comme depuis les
+# ressources du service — verifie par mesure, pas par memoire (cf. §6.6 de CLAUDE.md).
+
+spring:
+  kafka:
+    # Le broker securise ecoute sur un AUTRE port que celui en clair : les deux coexistent, pour
+    # qu'on puisse comparer un client authentifie et un client qui ne l'est pas sans redemarrer
+    # l'infra.
+    bootstrap-servers: ${KAFKA_SECURE_BOOTSTRAP:localhost:9094}
+
+    security:
+      # SASL_SSL = identite (SASL) + transport chiffre (TLS). Les deux sont independants, et
+      # c'est ce que les tests d'acces de P12-T4 separent : un client qui a le bon mot de passe
+      # mais pas TLS est refuse, et un client qui a TLS mais pas le mot de passe aussi.
+      protocol: SASL_SSL
+
+    ssl:
+      # Le magasin ne contient QUE l'autorite du labo : un certificat signe par n'importe qui
+      # d'autre est refuse, y compris un certificat parfaitement valide pour le reste du monde.
+      # C'est tout l'interet d'un magasin dedie plutot que celui du JDK.
+      #
+      # Chemin RELATIF au repertoire de travail du processus, qui est le dossier du module quand
+      # on lance par « ./mvnw -pl <service> spring-boot:run ». Lance autrement (java -jar depuis
+      # la racine), il faut poser KAFKA_TRUSTSTORE_LOCATION.
+      trust-store-location: ${KAFKA_TRUSTSTORE_LOCATION:file:../infra/secure/certs/kafka.truststore.p12}
+      trust-store-password: ${TLS_PASSWORD:labo-kafka-tls}
+      trust-store-type: PKCS12
+
+    properties:
+      sasl.mechanism: SCRAM-SHA-512
+      # Le mot de passe arrive par l'environnement, avec un defaut de labo — meme regle que pour
+      # Postgres et Grafana (CLAUDE.md §4). Ce qui change en production n'est pas la valeur mais
+      # sa provenance.
+      #
+      # UNE IDENTITE PAR SERVICE (P12-T5). Le defaut est `spring.application.name`, donc ce
+      # fichier unique donne six identites distinctes sans une ligne par service : order-service
+      # s'authentifie comme `order-service`, et les ACLs du broker peuvent enfin dire
+      # « payment-service n'ecrit pas dans shop.inventory.events.v1 ».
+      #
+      # WHY le compte `eda-app` de P12-T4 survit, sans aucune ACL : s'en servir authentifie
+      # parfaitement et fait refuser chaque operation. C'est la demonstration la plus courte de
+      # la difference entre authentification et autorisation — repondre « qui es-tu » ne repond
+      # jamais « as-tu le droit ».
+      #
+      # Le mot de passe, lui, reste commun : en labo, ce qui s'apprend est le cloisonnement par
+      # IDENTITE, pas la gestion de six secrets. En production, un secret par identite.
+      sasl.jaas.config: >-
+        org.apache.kafka.common.security.scram.ScramLoginModule required
+        username="${KAFKA_APP_USER:${spring.application.name}}"
+        password="${KAFKA_APP_PASSWORD:labo-app-scram}";
+
+  # --- analytics-service -------------------------------------------------------------------
+  # Le binder Kafka Streams ne lit PAS spring.kafka.* : il a sa propre branche de configuration,
+  # et une cle posee dans la mauvaise branche est ignoree sans un mot (piege deja paye en P9 sur
+  # use-native-decoding et start-offset). Ces cles sont inertes pour les cinq autres services.
+  cloud:
+    stream:
+      kafka:
+        binder:
+          brokers: ${KAFKA_SECURE_BOOTSTRAP:localhost:9094}
+          configuration:
+            security.protocol: SASL_SSL
+            sasl.mechanism: SCRAM-SHA-512
+            ssl.truststore.location: ${KAFKA_TRUSTSTORE_PATH:../infra/secure/certs/kafka.truststore.p12}
+            ssl.truststore.password: ${TLS_PASSWORD:labo-kafka-tls}
+            ssl.truststore.type: PKCS12
+            sasl.jaas.config: >-
+              org.apache.kafka.common.security.scram.ScramLoginModule required
+              username="${KAFKA_APP_USER:${spring.application.name}}"
+              password="${KAFKA_APP_PASSWORD:labo-app-scram}";

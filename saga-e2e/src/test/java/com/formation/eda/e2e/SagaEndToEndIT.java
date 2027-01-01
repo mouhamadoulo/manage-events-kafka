@@ -1,6 +1,9 @@
 package com.formation.eda.e2e;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -9,6 +12,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 import org.springframework.web.client.RestClient;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -46,6 +51,17 @@ class SagaEndToEndIT {
 
     private static final String EMPTY_SKU = "SKU-E2E-VIDE";
 
+    /**
+     * La cle avec laquelle ces tests signent, et que les six services verifient.
+     *
+     * <p>Une seule declaration, dans {@link SagaStack} : elle est tiree au demarrage du test et
+     * passee aux six processus en argument. La version precedente <b>recopiait</b> le secret de
+     * laboratoire, faute de pouvoir l'importer (portee paquet), et assumait ce risque de
+     * divergence ; depuis que ce secret est tire au hasard par poste, la recopie n'est plus
+     * seulement risquee, elle est impossible — ce qui est tout l'interet.
+     */
+    private static final String JWT_SECRET = SagaStack.JWT_SECRET;
+
     private static JdbcClient orders;
     private static JdbcClient payments;
     private static JdbcClient inventory;
@@ -68,6 +84,15 @@ class SagaEndToEndIT {
                 insert into stock (sku, available) values (?, 0)
                 on conflict (sku) do update set available = 0
                 """).param(EMPTY_SKU).update();
+
+        // Et son PRIX, depuis P12-T8 : le client ne fournit plus de montant, donc un article hors
+        // catalogue est refuse en 400 et le chemin de compensation ne demarrerait meme pas. Le
+        // stock et le prix sont deux moities de la meme donnee de test — celle-ci vit dans la base
+        // d'order-service, celle-la dans celle d'inventory-service, et c'est tout le sujet.
+        orders.sql("""
+                insert into product (sku, unit_price, currency) values (?, 15.00, 'EUR')
+                on conflict (sku) do nothing
+                """).param(EMPTY_SKU).update();
     }
 
     @AfterAll
@@ -80,7 +105,7 @@ class SagaEndToEndIT {
     void thehappyPathCompletesAcrossTheFourServices() {
         int availableBefore = availableOf("SKU-1");
 
-        String orderId = placeOrder("cust-e2e-ok", "SKU-1", 2, "10.00");
+        String orderId = placeOrder("cust-e2e-ok", "SKU-1", 2);
 
         await().atMost(SAGA_TIMEOUT).untilAsserted(() ->
                 assertThat(statusOf(orderId)).contains("COMPLETED"));
@@ -114,7 +139,7 @@ class SagaEndToEndIT {
         // le test a bien vu une compensation — mais celle du paiement REFUSE, pas celle de la
         // rupture de stock. Deux chemins de compensation differents, un seul symptome : la
         // commande annulee. Le test passait a cote de ce qu'il croyait eprouver.
-        String orderId = placeOrder("cust-e2e-stock", EMPTY_SKU, 1, "15.00");
+        String orderId = placeOrder("cust-e2e-stock", EMPTY_SKU, 1);
 
         await().atMost(SAGA_TIMEOUT).untilAsserted(() ->
                 assertThat(statusOf(orderId)).contains("CANCELLED"));
@@ -147,18 +172,25 @@ class SagaEndToEndIT {
 
     // ---------------------------------------------------------------- outils
 
-    private String placeOrder(String customerId, String sku, int quantity, String unitPrice) {
+    /**
+     * Passe une commande AU NOM de {@code customerId}, depuis P12-T8.
+     *
+     * <p>Ni l'identite ni le prix ne sont plus dans le corps : le premier vient du sujet du jeton,
+     * le second du catalogue. Les y laisser ferait desormais un <b>400</b> — un champ inconnu est
+     * refuse, et c'est voulu : un champ ignore en silence laisserait croire qu'on commande pour
+     * quelqu'un d'autre.
+     */
+    private String placeOrder(String customerId, String sku, int quantity) {
         Map<?, ?> response = http.post()
                 .uri("/orders")
                 .header("Content-Type", "application/json")
+                .header("Authorization", "Bearer " + tokenFor(customerId))
                 .body(Map.of(
-                        "customerId", customerId,
                         "currency", "EUR",
                         "channel", "WEB",
                         "lines", List.of(Map.of(
                                 "sku", sku,
-                                "quantity", quantity,
-                                "unitPrice", unitPrice))))
+                                "quantity", quantity))))
                 .retrieve()
                 .body(Map.class);
 
@@ -166,6 +198,36 @@ class SagaEndToEndIT {
         String orderId = String.valueOf(response.get("orderId"));
         assertThat(orderId).as("l'identifiant rendu par POST /orders").isNotBlank();
         return orderId;
+    }
+
+    /**
+     * Frappe un jeton HS256, comme {@code infra/secure/mint-token.ps1}.
+     *
+     * <p>WHY a la main plutot qu'avec Nimbus : ce module ne depend d'aucun artefact de securite, et
+     * un JWT signe tient en dix lignes de JDK. Le secret est celui du laboratoire, ecrit en clair
+     * dans {@code ApiSecurityConfiguration} — <b>qui peut verifier peut signer</b>, et c'est
+     * exactement pour cela que les services refusent de demarrer avec lui hors du loopback.
+     */
+    private static String tokenFor(String subject) {
+        long now = Instant.now().getEpochSecond();
+        String header = base64Url("{\"alg\":\"HS256\",\"typ\":\"JWT\"}");
+        String payload = base64Url(("{\"sub\":\"%s\",\"roles\":[\"customer\"],\"iat\":%d,"
+                + "\"exp\":%d}").formatted(subject, now, now + 3600));
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(JWT_SECRET.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            byte[] signature = mac.doFinal((header + "." + payload)
+                    .getBytes(StandardCharsets.UTF_8));
+            return header + "." + payload + "."
+                    + Base64.getUrlEncoder().withoutPadding().encodeToString(signature);
+        } catch (java.security.GeneralSecurityException e) {
+            throw new IllegalStateException("impossible de frapper le jeton de test", e);
+        }
+    }
+
+    private static String base64Url(String json) {
+        return Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(json.getBytes(StandardCharsets.UTF_8));
     }
 
     private Optional<String> statusOf(String orderId) {
