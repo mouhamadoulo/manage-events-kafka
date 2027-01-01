@@ -66,6 +66,25 @@ public class ApiSecurityConfiguration {
     static final String SECRET_PROPERTY = "eda.security.jwt.secret";
 
     /**
+     * L'opt-in EXPLICITE au secret de laboratoire (P12-T9).
+     *
+     * <p>WHY cette propriete alors que le bind loopback gardait deja la porte : parce que le
+     * garde-fou <b>deduisait</b> une intention d'un reglage voisin. « Le service ecoute sur
+     * 127.0.0.1 » ne veut pas dire « j'accepte de signer avec une cle publiee dans un depot
+     * git » ; cela veut dire ce que cela dit, et rien de plus. Un controle qui infere est
+     * exactement ce que ce depot demonte ailleurs — la constante {@code LISTENED_STAGES} de la
+     * phase 7 deduisait la couverture d'un <b>nombre</b>, et se laissait contredire par les faits.
+     *
+     * <p>Desormais il faut DEUX conditions, et la premiere est une ligne que quelqu'un a ecrite :
+     * cette propriete a {@code true} dans l'{@code application.yml} du service, plus le bind
+     * loopback. Sans elle, un service sans secret configure <b>ne demarre pas</b> — ce qui est le
+     * comportement recherche le jour ou ce depot sert de base a autre chose qu'un labo. La
+     * supprimer est un geste visible dans un diff ; l'absence d'une valeur par defaut ne l'etait
+     * pas.
+     */
+    static final String ALLOW_LAB_SECRET_PROPERTY = "eda.security.jwt.allow-lab-secret";
+
+    /**
      * La variable d'environnement qui alimente {@link #SECRET_PROPERTY}, <b>derivee</b> de lui.
      *
      * <p>WHY la deriver plutot que l'ecrire : la liaison relachee de Spring mappe
@@ -106,13 +125,20 @@ public class ApiSecurityConfiguration {
      * qui peut falsifier ses preuves — et {@code /stats/reset} efface des compteurs que l'on lit
      * ensuite comme des faits. Ni l'une ni l'autre n'est une action de client.
      *
+     * <p>{@code /stores/**} (P12-T9) est la lecture des state stores d'{@code analytics-service} :
+     * stock par SKU, chiffre d'affaires par fenetre, rafales de commandes <b>par client</b>. C'est
+     * une lecture, donc la tentation est de la laisser a tout porteur de jeton — et ce serait
+     * refaire l'IDOR de {@code GET /orders/{id}} en plus large, puisque ces agregats portent sur
+     * les commandes de TOUS les clients. Un agregat n'est pas moins sensible que ses termes.
+     *
      * <p>L'objection est juste et ne change rien : le secret etant dans le depot, quiconque peut
      * se frapper un jeton client peut s'en frapper un admin. Mais c'est exactement le raisonnement
      * qu'on a refuse cote broker en P12-T5 — laisser {@code allow.everyone.if.no.acl.found} a
      * {@code true} parce que « de toute facon c'est un labo ». Le role exprime QUI devrait pouvoir
      * appeler ; la force du secret est une question separee.
      */
-    static final String[] OPERATOR_ROUTES = {"/admin/**", "/lab/**", "/stats/**"};
+    static final String[] OPERATOR_ROUTES =
+            {"/admin/**", "/lab/**", "/stats/**", "/stores/**"};
 
     @Bean
     SecurityFilterChain apiSecurityFilterChain(HttpSecurity http,
@@ -168,8 +194,22 @@ public class ApiSecurityConfiguration {
      * service refuse de demarrer plutot que de l'ouvrir en silence.
      */
     @Bean
-    JwtDecoder jwtDecoder(@Value("${" + SECRET_PROPERTY + ":" + LAB_SECRET + "}") String secret,
+    JwtDecoder jwtDecoder(@Value("${" + SECRET_PROPERTY + ":}") String configured,
+                          @Value("${" + ALLOW_LAB_SECRET_PROPERTY + ":false}") boolean allowLab,
                           Environment environment) {
+        // Pas de valeur par defaut dans le @Value : une cle utilisable qui arrive toute seule est
+        // une cle que personne n'a choisie. Absente, soit l'opt-in est declare, soit on s'arrete.
+        String secret = configured;
+        if (secret == null || secret.isBlank()) {
+            if (!allowLab) {
+                throw new IllegalStateException(
+                        "aucun secret JWT configure : poser " + SECRET_ENV_VAR + ", ou declarer "
+                                + "explicitement " + ALLOW_LAB_SECRET_PROPERTY + ": true pour "
+                                + "accepter la cle de laboratoire publiee dans le depot");
+            }
+            secret = LAB_SECRET;
+        }
+
         if (LAB_SECRET.equals(secret)) {
             String address = environment.getProperty("server.address", "");
             if (!isLoopback(address)) {
@@ -177,7 +217,9 @@ public class ApiSecurityConfiguration {
                         "le secret JWT de laboratoire est encore en place alors que le service "
                                 + "ecoute sur « " + address + " » : poser "
                                 + SECRET_ENV_VAR + ", ou revenir a server.address=127.0.0.1 "
-                                + "(CLAUDE.md §1)");
+                                + "(CLAUDE.md §1). L'opt-in " + ALLOW_LAB_SECRET_PROPERTY
+                                + " ne couvre QUE le loopback : il dit qu'on accepte une cle "
+                                + "publique, pas qu'on accepte de l'exposer.");
             }
             log.warn("secret JWT de LABORATOIRE en place : n'importe qui ayant lu le depot peut "
                     + "signer un jeton admin. Acceptable uniquement lie au loopback.");

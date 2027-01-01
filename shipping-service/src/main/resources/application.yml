@@ -144,6 +144,19 @@ spring:
         max.poll.records: ${MAX_POLL_RECORDS:500}
 
 eda:
+  # P12-T9 : l'opt-in EXPLICITE a la cle JWT de laboratoire, celle qui est publiee dans ce depot.
+  #
+  # Cette ligne est la condition que personne ne peut poser par accident. Sans elle, le service
+  # REFUSE de demarrer tant qu'aucun secret n'est configure (EDA_SECURITY_JWT_SECRET) — ce qui est
+  # exactement le comportement voulu hors d'un labo. Le bind loopback reste exige en plus : cet
+  # opt-in dit qu'on accepte une cle publique, pas qu'on accepte de l'exposer.
+  #
+  # Avant P12-T9, la cle arrivait comme valeur par DEFAUT d'une propriete absente, et la seule
+  # garde etait une deduction a partir de server.address. Un controle qui deduit une intention
+  # d'un reglage voisin est precisement ce que ce depot demonte ailleurs.
+  security:
+    jwt:
+      allow-lab-secret: true
   outbox:
     # La latence moyenne de publication vaut la moitie de cet intervalle (mesure en P5-T6).
     poll-interval: ${OUTBOX_POLL_INTERVAL:500ms}

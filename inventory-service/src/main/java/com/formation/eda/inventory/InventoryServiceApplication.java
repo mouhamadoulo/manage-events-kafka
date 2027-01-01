@@ -1,5 +1,6 @@
 package com.formation.eda.inventory;
 
+import com.formation.eda.kafka.security.ApiSecurityConfiguration;
 import com.formation.eda.kafka.health.KafkaHealthConfiguration;
 import com.formation.eda.kafka.outbox.OutboxConfiguration;
 import com.formation.eda.kafka.reliability.ConsumerReliabilityConfiguration;
@@ -23,7 +24,8 @@ import org.springframework.scheduling.annotation.EnableScheduling;
  */
 @SpringBootApplication
 @EnableScheduling
-@Import({ConsumerReliabilityConfiguration.class, OutboxConfiguration.class, KafkaHealthConfiguration.class})
+@Import({ConsumerReliabilityConfiguration.class, OutboxConfiguration.class,
+        KafkaHealthConfiguration.class, ApiSecurityConfiguration.class})
 public class InventoryServiceApplication {
 
     public static void main(String[] args) {

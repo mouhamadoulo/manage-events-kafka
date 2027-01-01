@@ -228,6 +228,21 @@
             <artifactId>flyway-database-postgresql</artifactId>
             <scope>test</scope>
         </dependency>
+        <!--
+          Le contrat de surface HTTP (P12-T9) vit dans ces sources de test et est publie par le
+          test-jar : il lui faut donc MockMvc et les post-processeurs de securite ici. Sous Boot 4,
+          MockMvc n'est PAS dans spring-boot-starter-test (CLAUDE.md §5).
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-webmvc-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-security-test</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>

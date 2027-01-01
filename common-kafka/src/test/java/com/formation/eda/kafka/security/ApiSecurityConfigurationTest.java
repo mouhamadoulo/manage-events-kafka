@@ -2,6 +2,11 @@ package com.formation.eda.kafka.security;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.env.Environment;
+import org.springframework.mock.env.MockEnvironment;
+
+import java.lang.reflect.Parameter;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -9,6 +14,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Ce que la configuration de securite promet, epingle au plus pres de sa declaration.
@@ -81,8 +87,12 @@ class ApiSecurityConfigurationTest {
         // les preuves de ce depot — et /stats/reset efface des compteurs lus ensuite comme des
         // faits. Les laisser derriere un simple authenticated() etait le defaut signale par la
         // revue du commit cf7be44.
+        // /stores/** ajoute en P12-T9 : la lecture des state stores d'analytics agrege les
+        // commandes de TOUS les clients, rafales par customerId comprises. Un agregat n'est pas
+        // moins sensible que ses termes, et l'ouvrir a tout porteur de jeton referait l'IDOR de
+        // GET /orders/{id} en plus large.
         assertThat(ApiSecurityConfiguration.OPERATOR_ROUTES)
-                .containsExactly("/admin/**", "/lab/**", "/stats/**");
+                .containsExactly("/admin/**", "/lab/**", "/stats/**", "/stores/**");
     }
 
     private static Path repositoryRoot() {
@@ -96,5 +106,94 @@ class ApiSecurityConfigurationTest {
         }
         throw new IllegalStateException("racine du depot introuvable depuis "
                 + System.getProperty("user.dir"));
+    }
+
+    @Test
+    @DisplayName("sans secret et sans opt-in, le service NE DEMARRE PAS")
+    void withoutASecretAndWithoutTheOptInTheServiceRefusesToStart() {
+        // P12-T9. Avant, la cle de laboratoire arrivait comme valeur par DEFAUT d'une propriete
+        // absente : elle etait donc utilisee par quelqu'un qui n'avait rien choisi. La seule
+        // garde etait une DEDUCTION a partir de server.address — « il ecoute sur le loopback,
+        // donc il est d'accord pour signer avec une cle publiee sur GitHub ». Un controle qui
+        // infere une intention d'un reglage voisin est ce que ce depot demonte ailleurs.
+        MockEnvironment env = new MockEnvironment().withProperty("server.address", "127.0.0.1");
+
+        assertThatThrownBy(() -> new ApiSecurityConfiguration().jwtDecoder("", false, env))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(ApiSecurityConfiguration.SECRET_ENV_VAR)
+                .hasMessageContaining(ApiSecurityConfiguration.ALLOW_LAB_SECRET_PROPERTY);
+    }
+
+    @Test
+    @DisplayName("l'opt-in ne couvre QUE le loopback")
+    void theOptInDoesNotCoverANonLoopbackBind() {
+        // Les deux conditions sont independantes : accepter une cle publique n'est pas accepter
+        // de l'exposer. C'est la raison pour laquelle l'opt-in s'AJOUTE au bind et ne le remplace
+        // pas — exactement comme SASL s'ajoute au bind loopback du broker securise (CLAUDE.md §1).
+        MockEnvironment expose = new MockEnvironment().withProperty("server.address", "0.0.0.0");
+
+        assertThatThrownBy(() -> new ApiSecurityConfiguration().jwtDecoder("", true, expose))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("0.0.0.0");
+    }
+
+    @Test
+    @DisplayName("un vrai secret rend l'opt-in et le bind sans objet")
+    void aRealSecretNeedsNeitherTheOptInNorTheLoopback() {
+        // Le pendant des deux precedents. Sans lui, un garde-fou qui refuserait TOUT les
+        // passerait : « ca leve » est trivialement vrai quand rien ne demarre jamais.
+        MockEnvironment expose = new MockEnvironment().withProperty("server.address", "0.0.0.0");
+
+        assertThat(new ApiSecurityConfiguration()
+                .jwtDecoder("un-secret-bien-a-nous-de-32-octets-au-moins", false, expose))
+                .isNotNull();
+    }
+
+    @Test
+    @DisplayName("les six services declarent l'opt-in, ou aucun ne demarrerait")
+    void everyServiceDeclaresTheOptIn() throws Exception {
+        // Derive des FICHIERS : un service ajoute demain sans cette ligne ne demarrera pas, et il
+        // vaut mieux l'apprendre ici qu'au premier lancement.
+        for (String service : new String[]{"order-service", "payment-service", "inventory-service",
+                "shipping-service", "notification-service", "analytics-service"}) {
+            Path yml = repositoryRoot().resolve(service).resolve("src/main/resources/application.yml");
+            assertThat(withoutComments(Files.readString(yml, StandardCharsets.UTF_8)))
+                    .as("%s doit declarer l'opt-in a la cle de laboratoire", service)
+                    .contains("allow-lab-secret: true");
+        }
+    }
+
+    /**
+     * WHY retirer les commentaires : un garde-fou satisfait par le commentaire qui l'explique est
+     * un garde-fou qui garde sa documentation — paye en P11-T3, et ce depot commente chacun de ses
+     * reglages juste au-dessus de lui-meme, donc la probabilite est elevee.
+     */
+    private static String withoutComments(String yaml) {
+        StringBuilder sb = new StringBuilder();
+        for (String line : yaml.split("\n", -1)) {
+            int hash = line.indexOf('#');
+            sb.append(hash < 0 ? line : line.substring(0, hash)).append('\n');
+        }
+        return sb.toString();
+    }
+
+    @Test
+    @DisplayName("les VALEURS PAR DEFAUT des deux proprietes, lues dans l'annotation")
+    void theAnnotatedDefaultsShipNoUsableKeyAndNoImplicitOptIn() throws Exception {
+        // WHY par reflexion : un defaut de @Value vit dans une chaine d'annotation, donc aucun
+        // test qui APPELLE la methode ne peut le voir — les trois tests ci-dessus passent
+        // `allowLab` en argument et resteraient verts si le defaut passait a true. Mesure : ce
+        // sabotage exact est passe au travers de la premiere campagne de P12-T9.
+        Parameter[] parametres = ApiSecurityConfiguration.class
+                .getDeclaredMethod("jwtDecoder", String.class, boolean.class, Environment.class)
+                .getParameters();
+
+        assertThat(parametres[0].getAnnotation(Value.class).value())
+                .as("le secret n'a AUCUNE valeur par defaut utilisable : une cle qui arrive toute "
+                        + "seule est une cle que personne n'a choisie")
+                .isEqualTo("${" + ApiSecurityConfiguration.SECRET_PROPERTY + ":}");
+        assertThat(parametres[1].getAnnotation(Value.class).value())
+                .as("l'opt-in a la cle de laboratoire est REFUSE par defaut")
+                .isEqualTo("${" + ApiSecurityConfiguration.ALLOW_LAB_SECRET_PROPERTY + ":false}");
     }
 }

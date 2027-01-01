@@ -4103,7 +4103,7 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       donc rien ne le signalera — contrairement a `SagaEndToEndIT`, qui l'a dit des le premier build.
       Signale, pas reecrit.
 
-- [ ] **P12-T9** Fermer le CSRF sur les endpoints qui écrivent dans Kafka sans authentification.
+- [x] **P12-T9** Fermer le CSRF sur les endpoints qui écrivent dans Kafka sans authentification. *(2027-01-01)*
       *Vérif* : une requête sans l'en-tête convenu est rejetée en 403, et un test le prouve par
       endpoint — un en-tête ajouté à moitié ne casse rien et ne se voit nulle part.
 
@@ -4155,6 +4155,73 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       Origine : revue de sécurité automatique du commit [`6f99830`](../../../commit/6f99830) (P7-T5).
       Le signalement portait sur `/lab/eos` seul ; l'inventaire ci-dessus montre qu'il concerne toute
       la surface et **pré-existe** à la phase 7.
+
+      **Livre le 2027-01-01, et la reponse n'est pas celle que l'enonce prevoyait.**
+
+      *Le CSRF n'a rien a proteger ici, et ce n'est pas une dispense.* Une attaque CSRF repose sur
+      une credential **ambiante**, que le navigateur joint tout seul. Verifie plutot qu'affirme :
+      aucun `CookieCsrfTokenRepository`, aucun `formLogin`, aucun `httpBasic`, aucune configuration
+      CORS, et la politique de session est `STATELESS`. L'identite voyage dans `Authorization`, que
+      le navigateur ne joint jamais de lui-meme et qu'une requete **simple** cross-site ne peut pas
+      poser — l'ajouter declenche un pre-vol, qu'aucune configuration CORS n'autorise ici.
+      Autrement dit « l'en-tete convenu » que cette tache devait ajouter **existe deja** : c'est
+      `Authorization`, et il est verifie cryptographiquement plutot que seulement present. La seule
+      difference avec l'enonce est le code rendu, **401** et non 403. Un `X-Lab-Request` en plus
+      n'aurait rien ferme de nouveau, et aurait donne une seconde chose a oublier a moitie. Ce qui
+      doit etre garde, en revanche, ce n'est pas le `csrf.disable()` : c'est la politique
+      `STATELESS` et l'absence de CORS, sans lesquelles le raisonnement tombe.
+
+      *Les six services portent la meme chaine.* `payment` et `shipping` n'ont aucun controleur et
+      la recoivent quand meme : leurs endpoints d'actuator `metrics` et `info` exigent desormais un
+      jeton — `metrics` enumere les noms de metriques, donc les topics et les groupes de consumers.
+      `/stores/**` (les state stores d'`analytics-service`) passe sous le role `admin` : ces
+      agregats portent sur les commandes de **tous** les clients, rafales par `customerId`
+      comprises, et un agregat n'est pas moins sensible que ses termes — l'ouvrir a tout porteur de
+      jeton aurait refait l'IDOR de `GET /orders/{id}` en plus large.
+
+      *Le secret de laboratoire exige maintenant DEUX conditions.* La revue de P12-T8 avait raison
+      sur le fond : le garde-fou **deduisait** une intention d'un reglage voisin — « le service
+      ecoute sur 127.0.0.1, donc il est d'accord pour signer avec une cle publiee sur GitHub ». Il
+      faut desormais un opt-in explicite (`eda.security.jwt.allow-lab-secret: true`, une ligne par
+      service, visible dans un diff) **et** le bind loopback ; accepter une cle publique n'est pas
+      accepter de l'exposer. Le `@Value` du secret n'a plus **aucune** valeur par defaut : sans
+      secret ni opt-in, le service **ne demarre pas**.
+
+      *Le garde-fou est un contrat partage, pas six copies.* L'enonce demandait qu'« un en-tete
+      ajoute a moitie » se voie ; six copies d'un test sont exactement la forme ou une protection
+      s'applique a cinq services sur six en silence. `ApiSurfaceAuthenticationContract` vit dans le
+      **test-jar** de `common-kafka` — une **interface** a methodes `default`, parce que
+      `analytics-service` fait deja heriter ses tests d'`OfflineStreamsTest` et que Java n'a qu'un
+      parent. Six implementations d'une quinzaine de lignes, 36 tests.
+
+      *Verifie sur les services reels*, inventory et analytics relances, jetons signes par
+      `mint-token.ps1` — **14 cas sur 14** : `/lab/eos/produce` et `/lab/transactions/hang` rendent
+      401 sans jeton et **403** avec un jeton de client ; `/stores/stock` de meme, et 200 avec un
+      jeton admin ; `/actuator/metrics` 401 sans jeton et 200 avec ; `/actuator/health` et
+      `/actuator/prometheus` restent ouverts. Ces cas-la comptent plus que les tests MockMvc : le
+      post-processeur `jwt()` **court-circuite le decodeur**, donc lui seul ne prouve rien d'un
+      jeton reellement signe.
+
+      **9 sabotages, 9 attrapes — apres correction, et c'est la campagne qui a paye.** Premiere
+      passe : **5 sur 8**. Les trois echecs etaient tous des defauts du garde-fou, pas du code.
+      (1) et (2) : le test de comportement **selectionnait** les routes a controler en les
+      confrontant a `OPERATOR_ROUTES`, donc il tirait sa liste de la chose meme qu'il verifiait —
+      retirer `/lab/**` ne le faisait pas echouer, il cessait de regarder ces routes. C'est la
+      tautologie de `SchemaCoherenceTest` (P9-T5) sous une forme que le nom ne trahit pas, et elle
+      portait sur exactement le defaut que le test nommait. (3) : la valeur par defaut d'un `@Value`
+      vit dans une **chaine d'annotation**, donc les trois tests qui appellent le decodeur en lui
+      passant `allowLab` en argument restaient verts quand ce defaut passait a `true`. Corriges par
+      une liste par service (dans un **autre fichier** que la regle, ce qui lui permet de la
+      contredire), par un test que ces routes existent vraiment — une route inexistante sous un
+      prefixe d'operateur rend 403 elle aussi — et par un test de l'annotation **par reflexion**.
+      Un neuvieme sabotage, « la liste nomme une route qui n'existe pas », a ete ajoute et mord.
+
+      *Piege trouve en ecrivant le contrat, avant tout sabotage* : `requestMappingHandlerMapping`
+      ne contient **pas** les routes de l'actuator (elles vivent dans
+      `WebMvcEndpointHandlerMapping`). Pour `payment` et `shipping`, sans controleur, la liste
+      sondee est donc **vide** et « aucune route joignable sans jeton » devient trivialement vrai —
+      le trou de `containsAll` sur un ensemble vide, par un autre chemin. D'ou la sonde hors
+      registre, vraie meme sans le moindre controleur.
 
 ---
 
