@@ -4210,7 +4210,7 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       ferait echouer tous les lancements de §3 d'un coup. Eprouve par deux sabotages, **2 sur 2**
       — la garde neutralisee fait tomber 1 test, la garde inversee en fait tomber 4.
 
-      **La cle en dur a ete supprimee le 2027-01-01, et non seulement encadree.** Le secret de
+      **La cle en dur a ete supprimee le 2027-01-01 par [`8c2a99c`](../../../commit/8c2a99c), et non seulement encadree.** Le secret de
       laboratoire est desormais tire au hasard **par poste** (`LabSecretFile`) : 32 octets de
       `SecureRandom`, encodes en base64url, ecrits dans `infra/secure/jwt-secret` — 43 octets, sans
       saut de ligne final — a cote des certificats du profil securise, ignores par git pour la meme
