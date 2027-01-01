@@ -3865,7 +3865,7 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       lignes sous sa cause, et le test etait passe vert **quatre fois** avant d'etre declare fait.
       Corrige en faisant naitre la ligne condamnee en une seule instruction ; **6 essais sur 6**
       verts ensuite. Consigne en §5.
-- [x] **P12-T6** Multi-broker (3 nœuds KRaft), `replication.factor=3`, `min.insync.replicas=2`. *(2027-01-01)*
+- [x] **P12-T6** Multi-broker (3 nœuds KRaft), `replication.factor=3`, `min.insync.replicas=2`. *(2027-01-01, commit [`da481a6`](../../../commit/da481a6122f6cfa48d5af403002e2ed60307fcbd))*
       *Vérif* : tuer un broker, le cluster reste disponible.
 
       Profil Compose `cluster` : `kafka-1`, `kafka-2`, `kafka-3`, noeuds 11/12/13 en mode combined
@@ -3909,7 +3909,7 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       FRAIS — dont le defaut realiste : un seul noeud qui garderait `min.insync.replicas=1`.
       Build complet vert, 11 modules, 5 min 18, **869 tests**.
 - [x] **P12-T7** `docs/patterns/12-prod-readiness.md` : six reglages, et dans chacun deux moities
-      qui doivent s'accorder. *(2027-01-01)*
+      qui doivent s'accorder. *(2027-01-01, commit [`889b3c8`](../../../commit/889b3c8f2e392c951db6b60507c43113dac920be))*
 
       La fiche est batie sur la these que la phase a degagee : **chaque reglage de production est
       une paire dont les deux moities doivent s'accorder, le defaut de Kafka est toujours la moitie
@@ -3939,7 +3939,7 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       corps, prix lu dans un catalogue côté serveur et non fourni par le client.
       *Vérif* : un POST qui annonce un autre `customerId` ou un prix arbitraire est rejeté.
       Origine : revue de sécurité du commit `685cefd`, limites assumées en phase 1 (cf.
-      javadoc de `PlaceOrderRequest`). *(2027-01-01)*
+      javadoc de `PlaceOrderRequest`). *(2027-01-01, commit [`cf7be44`](../../../commit/cf7be44b0adc277c91d2c79e31e16bd70fb3820e))*
 
       **Ajout du 2026-12-25 — `GET /orders/{id}` entre dans le périmètre de cette tâche.** Revue de
       sécurité du commit `54805fd` (P8-T5), signalée MEDIUM puis HIGH : *Missing authorization
