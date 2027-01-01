@@ -4188,6 +4188,34 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       accepter de l'exposer. Le `@Value` du secret n'a plus **aucune** valeur par defaut : sans
       secret ni opt-in, le service **ne demarre pas**.
 
+      **Revue de securite du commit, et une phrase de ce rapport a corriger.** J'ai ecrit que
+      l'opt-in est « visible dans un diff » ; c'est vrai et c'est tout ce qu'il est, parce que la
+      ligne vit dans l'`application.yml` **de base** des six services, donc elle est posee une fois
+      pour toutes dans le depot. Un deploiement qui oublierait son secret ne rencontrerait pas le
+      refus de demarrer : il rencontrerait le **garde-fou du bind**, qui est la seule protection
+      operationnelle ici. L'opt-in, lui, ne fait que rendre le choix lisible. C'est assume pour un
+      depot pedagogique dont chaque commande de CLAUDE.md §3 doit demarrer sans une variable
+      d'environnement — mais il ne faut pas lui preter plus que cela, et le rapport le faisait.
+
+      *Ce que la revue a trouve de reellement exploitable, en revanche, est corrige* : un secret
+      **declare mais vide** retombait en silence sur la cle du depot. Le `@Value` rend la meme
+      chaine vide qu'une propriete absente, donc les deux cas etaient traites pareil — alors qu'une
+      propriete absente veut dire « personne n'a configure ce service » et une propriete presente
+      et vide veut dire « quelqu'un a voulu poser un secret et sa valeur s'est perdue en route » :
+      substitution non resolue, secret monte vide par l'orchestrateur, ligne
+      `EDA_SECURITY_JWT_SECRET=` sans rien derriere. C'est un fail-open sur le chemin meme de celui
+      qui croyait avoir configure, donc la famille du **nom de variable faux** de P12-T8.
+      `Environment.containsProperty` separe les deux cas, liaison relachee comprise. Deux tests, et
+      le second compte autant que le premier : durcir le cas « vide » sans garder le cas « absent »
+      ferait echouer tous les lancements de §3 d'un coup. Eprouve par deux sabotages, **2 sur 2**
+      — la garde neutralisee fait tomber 1 test, la garde inversee en fait tomber 4.
+
+      *Reste ouvert, et c'est une decision de conception, pas un defaut de cette tache* : supprimer
+      la cle en dur plutot que l'encadrer, par un secret tire au hasard **par poste**, ecrit dans
+      un fichier ignore par git et relu par `mint-token.ps1`. Plus rien de publie dans le depot ne
+      serait alors une cle de signature valide, et le laboratoire demarrerait toujours sans
+      variable d'environnement. Cela touche le script, `SagaEndToEndIT` et les commandes de §3.
+
       *Le garde-fou est un contrat partage, pas six copies.* L'enonce demandait qu'« un en-tete
       ajoute a moitie » se voie ; six copies d'un test sont exactement la forme ou une protection
       s'applique a cinq services sur six en silence. `ApiSurfaceAuthenticationContract` vit dans le

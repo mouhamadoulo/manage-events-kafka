@@ -200,6 +200,25 @@ public class ApiSecurityConfiguration {
         // Pas de valeur par defaut dans le @Value : une cle utilisable qui arrive toute seule est
         // une cle que personne n'a choisie. Absente, soit l'opt-in est declare, soit on s'arrete.
         String secret = configured;
+
+        // WHY distinguer « absente » de « declaree et vide » : le @Value rend la meme chaine vide
+        // dans les deux cas, mais les deux situations n'ont rien a voir. Une propriete ABSENTE
+        // veut dire que personne n'a encore configure ce service. Une propriete PRESENTE et vide
+        // veut dire que quelqu'un a voulu poser un secret et que sa valeur s'est perdue en route —
+        // substitution de variable non resolue, secret monte vide par l'orchestrateur, ligne
+        // `EDA_SECURITY_JWT_SECRET=` sans rien derriere. Retomber alors sur la cle du depot est un
+        // fail-open sur le chemin meme de celui qui croyait avoir configure : c'est la famille du
+        // nom de variable faux (§5), ou l'operateur pose quelque chose et rien ne se produit.
+        // `containsProperty` voit la liaison relachee, donc la variable d'environnement aussi.
+        if ((secret == null || secret.isBlank()) && environment.containsProperty(SECRET_PROPERTY)) {
+            throw new IllegalStateException(
+                    SECRET_PROPERTY + " est DECLARE mais vide. Ce n'est pas « pas de secret » : "
+                            + "c'est un secret qui s'est perdu en route. Le service refuse de "
+                            + "retomber sur la cle de laboratoire publiee dans le depot, qui "
+                            + "rendrait tout jeton admin forgeable — verifier la valeur de "
+                            + SECRET_ENV_VAR + ", ou retirer la cle pour assumer le laboratoire.");
+        }
+
         if (secret == null || secret.isBlank()) {
             if (!allowLab) {
                 throw new IllegalStateException(

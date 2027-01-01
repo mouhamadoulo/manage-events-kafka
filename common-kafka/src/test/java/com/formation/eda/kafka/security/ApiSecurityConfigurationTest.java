@@ -196,4 +196,33 @@ class ApiSecurityConfigurationTest {
                 .as("l'opt-in a la cle de laboratoire est REFUSE par defaut")
                 .isEqualTo("${" + ApiSecurityConfiguration.ALLOW_LAB_SECRET_PROPERTY + ":false}");
     }
+
+    @Test
+    @DisplayName("un secret DECLARE mais vide ne retombe PAS sur la cle de laboratoire")
+    void aDeclaredButEmptySecretIsRefusedRatherThanReplaced() {
+        // Revue de securite du commit 72a694b. Le @Value rend la meme chaine vide qu'une propriete
+        // absente, donc la premiere version traitait les deux pareil : elle remplacait par la cle
+        // publiee dans le depot un secret que quelqu'un avait VOULU poser. Substitution non
+        // resolue, secret monte vide, ligne `EDA_SECURITY_JWT_SECRET=` : l'operateur croit avoir
+        // configure, et le service signe avec une cle que tout le monde a lue.
+        MockEnvironment declare = new MockEnvironment()
+                .withProperty("server.address", "127.0.0.1")
+                .withProperty(ApiSecurityConfiguration.SECRET_PROPERTY, "");
+
+        // Meme avec l'opt-in : il dit « j'accepte la cle de laboratoire », pas « remplace la
+        // mienne par elle si elle se perd ».
+        assertThatThrownBy(() -> new ApiSecurityConfiguration().jwtDecoder("", true, declare))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("DECLARE mais vide");
+    }
+
+    @Test
+    @DisplayName("et une propriete ABSENTE reste le cas du laboratoire, pas une erreur de l'operateur")
+    void anAbsentSecretIsStillTheLabCase() {
+        // Le pendant du precedent : sans lui, durcir le cas « vide » pourrait durcir les deux, et
+        // plus aucun `./mvnw spring-boot:run` de CLAUDE.md §3 ne demarrerait.
+        MockEnvironment absent = new MockEnvironment().withProperty("server.address", "127.0.0.1");
+
+        assertThat(new ApiSecurityConfiguration().jwtDecoder("", true, absent)).isNotNull();
+    }
 }
