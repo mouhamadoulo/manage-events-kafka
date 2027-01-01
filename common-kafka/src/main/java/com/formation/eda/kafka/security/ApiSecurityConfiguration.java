@@ -1,0 +1,156 @@
+package com.formation.eda.kafka.security;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.oauth2.jose.jws.MacAlgorithm;
+import org.springframework.security.oauth2.jwt.JwtDecoder;
+import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
+import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationConverter;
+import org.springframework.security.oauth2.server.resource.authentication.JwtGrantedAuthoritiesConverter;
+import org.springframework.security.web.SecurityFilterChain;
+
+import javax.crypto.spec.SecretKeySpec;
+import java.nio.charset.StandardCharsets;
+
+/**
+ * Authentification de l'API HTTP (P12-T8).
+ *
+ * <p>Jusqu'ici aucun endpoint de ce depot n'etait authentifie, et la seule protection etait le
+ * bind loopback de CLAUDE.md §1 — dont P11-T2 a mesure qu'il <b>ne protege pas d'un conteneur</b>
+ * sur Docker Desktop : {@code host.docker.internal} atteint un service lie a {@code 127.0.0.1}.
+ * Tout ce qui tourne dans Docker sur ce poste pouvait donc passer une commande au nom de
+ * n'importe qui, et rejouer n'importe quel message de la DLT dans un topic metier.
+ *
+ * <h2>Pourquoi un jeton, et pas un mot de passe</h2>
+ *
+ * <p>Le defaut que cette tache corrige n'est pas « il manque un mot de passe » : c'est que
+ * <b>le corps de la requete affirmait l'identite</b>. Un jeton signe deplace cette affirmation
+ * dans un champ que le client ne peut pas forger sans la cle. Le {@code customerId} d'une
+ * commande est desormais le <b>sujet</b> du jeton, et le corps n'a plus de champ pour le dire.
+ *
+ * <h2>Pourquoi HS256 et un secret partage</h2>
+ *
+ * <p>Un laboratoire n'a pas de serveur d'autorisation. HS256 permet de signer et de verifier avec
+ * le meme secret, donc de fabriquer un jeton depuis un script
+ * ({@code infra/secure/mint-token.ps1}) sans monter d'infrastructure. Le prix est explicite :
+ * <b>qui peut verifier peut signer</b>, donc ce secret est une cle d'administration, pas une cle
+ * publique. En production on attend un {@code jwk-set-uri} et des signatures asymetriques, ou le
+ * service ne detient que de quoi verifier.
+ *
+ * <h2>Pourquoi CSRF est desactive, et ce que cela ne dit pas</h2>
+ *
+ * <p>La protection CSRF existe parce qu'un navigateur joint <b>automatiquement</b> les cookies
+ * d'un site a une requete declenchee par un autre. Un jeton porte dans l'en-tete
+ * {@code Authorization} n'est jamais joint automatiquement : il n'y a donc rien a contrefaire
+ * ici, et la session est sans etat. Cela ne regle <b>pas</b> P12-T9, qui porte sur les endpoints
+ * d'ecriture des services ou cette configuration n'est pas encore active.
+ */
+@Configuration
+public class ApiSecurityConfiguration {
+
+    private static final Logger log = LoggerFactory.getLogger(ApiSecurityConfiguration.class);
+
+    /**
+     * Secret de laboratoire. Assez long pour HS256 (256 bits minimum, sinon Nimbus refuse de
+     * construire le decodeur) et volontairement reconnaissable.
+     */
+    static final String LAB_SECRET = "labo-eda-jwt-secret-a-remplacer-32o+";
+
+    /** Le role que {@code /admin/**} exige. Prefixe {@code ROLE_} ajoute par Spring Security. */
+    static final String ADMIN_ROLE = "admin";
+
+    /**
+     * Les seules routes ouvertes, et chacune pour une raison nommee.
+     *
+     * <p>{@code /actuator/health} et ses sondes : un orchestrateur n'a pas de jeton, et une sonde
+     * de vivacite qui repondrait 401 ferait redemarrer le conteneur en boucle. {@code prometheus}
+     * : le collecteur de P11-T2 scrute sans jeton — c'est un choix, pas un oubli, et il expose
+     * des noms de topics et des volumetries a qui atteint le port.
+     */
+    static final String[] OPEN_ROUTES = {
+            "/actuator/health", "/actuator/health/**", "/actuator/prometheus"
+    };
+
+    @Bean
+    SecurityFilterChain apiSecurityFilterChain(HttpSecurity http,
+                                               JwtAuthenticationConverter converter)
+            throws Exception {
+        return http
+                .authorizeHttpRequests(routes -> routes
+                        .requestMatchers(OPEN_ROUTES).permitAll()
+                        // WHY /admin/** avant anyRequest : l'ordre des regles est celui de
+                        // l'evaluation, et la premiere qui correspond gagne. Poser
+                        // anyRequest().authenticated() en premier rendrait la regle admin
+                        // inatteignable — sans erreur, et tout aurait l'air protege.
+                        .requestMatchers("/admin/**").hasRole(ADMIN_ROLE)
+                        // Refus par defaut. C'est ce qui fait qu'un endpoint ajoute demain est
+                        // couvert sans qu'on y pense : l'inverse, une liste d'endpoints proteges,
+                        // laisse passer tout ce qu'on oublie d'y mettre — exactement le defaut
+                        // d'`allow.everyone.if.no.acl.found` cote broker (P12-T5).
+                        .anyRequest().authenticated())
+                .csrf(csrf -> csrf.disable())
+                .sessionManagement(session -> session
+                        .sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .oauth2ResourceServer(oauth2 -> oauth2
+                        .jwt(jwt -> jwt.jwtAuthenticationConverter(converter)))
+                .build();
+    }
+
+    /**
+     * Les roles sont lus dans la revendication {@code roles}.
+     *
+     * <p>WHY pas le defaut : le convertisseur par defaut lit {@code scope} / {@code scp} et
+     * prefixe {@code SCOPE_}. Un {@code hasRole("admin")} cherche alors {@code ROLE_admin} et ne
+     * trouve jamais rien — la regle est correcte, le jeton est correct, et l'appel est refuse en
+     * 403 sans que rien ne designe le convertisseur.
+     */
+    @Bean
+    JwtAuthenticationConverter jwtAuthenticationConverter() {
+        JwtGrantedAuthoritiesConverter authorities = new JwtGrantedAuthoritiesConverter();
+        authorities.setAuthoritiesClaimName("roles");
+        authorities.setAuthorityPrefix("ROLE_");
+
+        JwtAuthenticationConverter converter = new JwtAuthenticationConverter();
+        converter.setJwtGrantedAuthoritiesConverter(authorities);
+        return converter;
+    }
+
+    /**
+     * Decodeur HS256.
+     *
+     * <p>Le garde-fou n'est pas decoratif : le secret par defaut est dans le depot, donc
+     * quiconque le lit peut signer un jeton {@code roles: [admin]}. Tant que le service n'ecoute
+     * que sur le loopback, c'est la meme surface que celle qu'on avait deja. Des que
+     * {@code server.address} s'en ecarte, ce secret devient une porte ouverte annoncee, et le
+     * service refuse de demarrer plutot que de l'ouvrir en silence.
+     */
+    @Bean
+    JwtDecoder jwtDecoder(@Value("${eda.security.jwt.secret:" + LAB_SECRET + "}") String secret,
+                          Environment environment) {
+        if (LAB_SECRET.equals(secret)) {
+            String address = environment.getProperty("server.address", "");
+            if (!isLoopback(address)) {
+                throw new IllegalStateException(
+                        "le secret JWT de laboratoire est encore en place alors que le service "
+                                + "ecoute sur « " + address + " » : poser EDA_JWT_SECRET, ou "
+                                + "revenir a server.address=127.0.0.1 (CLAUDE.md §1)");
+            }
+            log.warn("secret JWT de LABORATOIRE en place : n'importe qui ayant lu le depot peut "
+                    + "signer un jeton admin. Acceptable uniquement lie au loopback.");
+        }
+
+        SecretKeySpec key = new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8),
+                "HmacSHA256");
+        return NimbusJwtDecoder.withSecretKey(key).macAlgorithm(MacAlgorithm.HS256).build();
+    }
+
+    private static boolean isLoopback(String address) {
+        return "127.0.0.1".equals(address) || "localhost".equals(address) || "::1".equals(address);
+    }
+}

@@ -1,19 +1,18 @@
 package com.formation.eda.order.application;
 
 import com.formation.eda.events.order.OrderChannel;
-import com.formation.eda.events.order.OrderLine;
 import com.formation.eda.kafka.outbox.OutboxRecord;
 import com.formation.eda.kafka.outbox.OutboxRepository;
 import com.formation.eda.kafka.observability.TracePropagation;
 import com.formation.eda.kafka.outbox.OutboxWriter;
 import com.formation.eda.order.infrastructure.persistence.OrderEntity;
+import com.formation.eda.order.domain.RequestedLine;
 import com.formation.eda.order.infrastructure.persistence.OrderRepository;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.json.JsonMapper;
 
-import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -41,14 +40,16 @@ class PlaceOrderServiceTest {
             orders,
             new OutboxWriter(outbox, JsonMapper.builder().build(),
                     TracePropagation.disabled()),
-            history.appender());
+            history.appender(),
+            new InMemoryProductCatalog()
+                    .withProduct("SKU-1", "10.00", "EUR"));
 
     @Test
     @DisplayName("ecrit la commande et son evenement, cle = orderId")
     void writesTheOrderAndItsEventKeyedByOrderId() {
         var placed = service.placeOrder(
                 "customer-7",
-                List.of(new OrderLine("SKU-1", 2, new BigDecimal("10.00"))),
+                List.of(new RequestedLine("SKU-1", 2)),
                 "EUR",
                 OrderChannel.WEB);
 
@@ -69,7 +70,7 @@ class PlaceOrderServiceTest {
     @Test
     @DisplayName("deux commandes du meme client recoivent deux orderId distincts")
     void eachOrderGetsItsOwnIdentity() {
-        List<OrderLine> lines = List.of(new OrderLine("SKU-1", 1, BigDecimal.ONE));
+        List<RequestedLine> lines = List.of(new RequestedLine("SKU-1", 1));
 
         var first = service.placeOrder("customer-7", lines, "EUR", OrderChannel.WEB);
         var second = service.placeOrder("customer-7", lines, "EUR", OrderChannel.WEB);
@@ -82,8 +83,8 @@ class PlaceOrderServiceTest {
         assertThat(second.outboxSequence()).isEqualTo(1L);
     }
 
-    private static final class CapturingOutbox implements OutboxRepository {
-        private final List<OutboxRecord> inserted = new ArrayList<>();
+    static final class CapturingOutbox implements OutboxRepository {
+        final List<OutboxRecord> inserted = new ArrayList<>();
         private final Map<String, Long> sequences = new HashMap<>();
 
         @Override
@@ -110,8 +111,8 @@ class PlaceOrderServiceTest {
         }
     }
 
-    private static final class CapturingOrders implements OrderRepository {
-        private final List<OrderEntity> saved = new ArrayList<>();
+    static final class CapturingOrders implements OrderRepository {
+        final List<OrderEntity> saved = new ArrayList<>();
 
         @Override
         public <S extends OrderEntity> S save(S entity) {

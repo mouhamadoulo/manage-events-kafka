@@ -4,8 +4,11 @@ import com.formation.eda.events.Topics;
 import com.formation.eda.events.order.OrderChannel;
 import com.formation.eda.events.order.OrderLine;
 import com.formation.eda.events.order.OrderPlaced;
+import com.formation.eda.kafka.observability.LogSafe;
 import com.formation.eda.kafka.outbox.OutboxWriter;
 import com.formation.eda.order.domain.OrderStatus;
+import com.formation.eda.order.domain.ProductCatalog;
+import com.formation.eda.order.domain.RequestedLine;
 import com.formation.eda.order.infrastructure.persistence.OrderEntity;
 import com.formation.eda.order.infrastructure.persistence.OrderLineEmbeddable;
 import com.formation.eda.order.infrastructure.persistence.OrderRepository;
@@ -13,6 +16,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
@@ -52,17 +56,27 @@ public class PlaceOrderService {
     private final OrderRepository orders;
     private final OutboxWriter outbox;
     private final OrderEventAppender history;
+    private final ProductCatalog catalogue;
 
     public PlaceOrderService(OrderRepository orders, OutboxWriter outbox,
-                             OrderEventAppender history) {
+                             OrderEventAppender history, ProductCatalog catalogue) {
         this.orders = orders;
         this.outbox = outbox;
         this.history = history;
+        this.catalogue = catalogue;
     }
 
+    /**
+     * @param customerId l'identite de l'appelant, etablie par le jeton et <b>jamais</b> par le
+     *                   corps de la requete (P12-T8)
+     * @param requested  ce que le client demande : des articles et des quantites, sans prix
+     */
     @Transactional
-    public PlacedOrder placeOrder(String customerId, List<OrderLine> lines, String currency,
-                                  OrderChannel channel) {
+    public PlacedOrder placeOrder(String customerId, List<RequestedLine> requested,
+                                  String currency, OrderChannel channel) {
+        // La tarification est la PREMIERE chose faite, avant toute ecriture : un article inconnu
+        // ou une devise incoherente doit refuser la commande entiere, pas en laisser la moitie.
+        List<OrderLine> lines = priceLines(requested, currency);
         // L'identite est generee cote serveur : elle devient la cle de partition, donc elle
         // doit exister AVANT l'ecriture. Un identifiant attribue par la base obligerait a
         // publier sans cle — donc a perdre l'ordre — ou a attendre l'insert.
@@ -96,5 +110,37 @@ public class PlaceOrderService {
         long sequence = outbox.write(Topics.ORDER_EVENTS, event);
 
         return new PlacedOrder(orderId, event.envelope().eventId(), sequence);
+    }
+
+    /**
+     * Tarife les lignes demandees, ou refuse la commande.
+     *
+     * <p>WHY le refus est TOTAL : accepter les lignes connues et ignorer les autres rendrait une
+     * commande partielle que le client n'a pas demandee, avec un total plus bas que celui qu'il
+     * a vu. Et WHY un article inconnu n'est pas tarife zero : « gratuit » et « inexistant » sont
+     * deux reponses differentes, et la premiere se facture.
+     */
+    private List<OrderLine> priceLines(List<RequestedLine> requested, String currency) {
+        List<OrderLine> priced = new ArrayList<>(requested.size());
+        for (RequestedLine line : requested) {
+            ProductCatalog.CatalogPrice price = catalogue.priceOf(line.sku())
+                    .orElseThrow(() -> new IllegalArgumentException(
+                            // LogSafe : ce message part dans la reponse HTTP ET potentiellement
+                            // dans un journal, et le sku vient du client. Un saut de ligne y
+                            // fabriquerait une ligne de journal entiere (piege paye en P9-T4),
+                            // et dans ce depot les journaux servent de PREUVE.
+                            "article inconnu ou retire de la vente : "
+                                    + LogSafe.oneLine(line.sku())));
+
+            if (!price.currency().equals(currency)) {
+                throw new IllegalArgumentException(
+                        "l'article " + LogSafe.oneLine(line.sku()) + " est tarife en "
+                                + price.currency() + ", commande demandee en "
+                                + LogSafe.oneLine(currency));
+            }
+
+            priced.add(new OrderLine(line.sku(), line.quantity(), price.unitPrice()));
+        }
+        return priced;
     }
 }

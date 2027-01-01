@@ -23,6 +23,12 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-web</artifactId>
         </dependency>
+        <!-- P12-T8 : POST /orders et /admin/** sont authentifies. Cf. le commentaire du meme
+             artefact dans common-kafka/pom.xml pour le nom et le paquet. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-security-oauth2-resource-server</artifactId>
+        </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-actuator</artifactId>
@@ -119,6 +125,13 @@
           chercher la classe dans spring-boot-test-autoconfigure fait perdre du temps : elle n'y
           est pas, et le nom du paquet a change en meme temps que le module.
         -->
+        <!-- P12-T8 : SecurityMockMvcRequestPostProcessors.jwt(), et de quoi signer un vrai
+             jeton HS256 dans un test (Nimbus vient du starter resource-server). -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-security-test</artifactId>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-webmvc-test</artifactId>

@@ -3935,11 +3935,11 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       proprietes de l'administrateur est `/tmp/acl-admin.properties` et non `/tmp/admin.properties`,
       `kafka-acls.sh --list | wc -l` ne compte pas des liaisons mais des lignes, et
       `TopicPartitionCoherenceTest` compare **trois** declarations paralleles et non deux.
-- [ ] **P12-T8** Authentifier `POST /orders` : `customerId` lu dans le jeton et non dans le
+- [x] **P12-T8** Authentifier `POST /orders` : `customerId` lu dans le jeton et non dans le
       corps, prix lu dans un catalogue côté serveur et non fourni par le client.
       *Vérif* : un POST qui annonce un autre `customerId` ou un prix arbitraire est rejeté.
       Origine : revue de sécurité du commit `685cefd`, limites assumées en phase 1 (cf.
-      javadoc de `PlaceOrderRequest`).
+      javadoc de `PlaceOrderRequest`). *(2027-01-01)*
 
       **Ajout du 2026-12-25 — `GET /orders/{id}` entre dans le périmètre de cette tâche.** Revue de
       sécurité du commit `54805fd` (P8-T5), signalée MEDIUM puis HIGH : *Missing authorization
@@ -3985,6 +3985,105 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       fermer **un** des sept endpoints non authentifiés autrement que les six autres donne une
       fausse sécurité. La mitigation qui tient reste le **loopback** (`address:
       ${SERVER_ADDRESS:127.0.0.1}`, vérifié en place le 2026-12-26).
+      **Livre le 2027-01-01.** Deux moities, et la seconde n'etait pas dans le titre.
+
+      *L'identite.* `order-service` et `notification-service` refusent par defaut
+      (`anyRequest().authenticated()`), jeton JWT **HS256 a secret partage** — il n'y a pas de
+      serveur d'autorisation ici, et le prix est ecrit en toutes lettres dans
+      `ApiSecurityConfiguration` comme dans `mint-token.ps1` : **qui peut verifier peut signer**,
+      donc ce secret est une cle d'administration et le defaut de laboratoire est dans le depot.
+      Le service **refuse de demarrer** avec ce secret si `server.address` quitte le loopback ;
+      sinon il avertit. `/admin/**` exige le role `admin`, pose **avant** `anyRequest()`.
+      Le refus par defaut a ete prefere a une liste d'endpoints proteges pour une raison mesuree
+      ailleurs : c'est exactement le defaut d'`allow.everyone.if.no.acl.found` cote broker (P12-T5),
+      qui ne couvre plus que ce qu'on a oublie des qu'on commence a s'en servir.
+
+      *Le prix.* `customerId` et `unitPrice` sont **retires** du corps, pas compares : un champ
+      ignore est un mensonge silencieux. `POST /orders` lit le `customerId` dans le **sujet du
+      jeton** et le prix dans la table `product` (migration `V106`, dix articles amorces au prix
+      modal de l'historique). Un article inconnu ou retire est **refuse** en 400, jamais tarife
+      zero ; une commande qui melange deux devises est refusee **en entier**. La donnee justifiait
+      la tache a elle seule : `select sku, min(unit_price), max(unit_price) from order_line group
+      by sku` rendait **SKU-1 vendu de 9,00 a 600,00**, SKU-2 de 5 a 20, SKU-3 de 10 a 30.
+
+      *L'IDOR de `GET /orders/{id}`* (l'ajout du 2026-12-25 ci-dessus) est ferme lui aussi, et c'est
+      la moitie qu'on oublie : la lecture filtre sur l'appartenance et rend le **meme 404** pour une
+      commande absente et pour celle d'autrui. Un 403 aurait ete l'aveu exact que l'IDOR cherche.
+      L'extraction d'identite vit dans une classe **unique** (`CallerIdentity`), les deux cotes de
+      CQRS en ayant besoin — deux copies auraient diverge, comme les scripts de topics en P9-T5.
+      Piege paye au passage : un `@ExceptionHandler` est **local a son controleur**, donc le meme
+      type leve par deux controleurs a besoin de deux handlers ; sans le second, un jeton au sujet
+      inexploitable sortait en 500 et la faute semblait au service.
+
+      *Verif sur le service reel*, order-service relance, `V106` appliquee, jeton frappe par
+      `infra/secure/mint-token.ps1` — **13 cas sur 13** :
+
+      | verification | attendu | obtenu |
+      |---|---|---|
+      | `POST /orders` sans jeton | 401 | 401 |
+      | `POST /orders` avec jeton client | 202 | 202 |
+      | corps portant `customerId` | 400 | 400 |
+      | corps portant `unitPrice` | 400 | 400 |
+      | SKU inconnu | 400 | 400 |
+      | devise hors catalogue | 400 | 400 |
+      | `/admin/**` avec jeton client | 403 | 403 |
+      | `/admin/**` avec jeton admin | 405 | 405 |
+      | `GET /orders/{id}` sans jeton | 401 | 401 |
+      | `/lab/producer/one` sans jeton | 401 | 401 |
+      | `/actuator/health` sans jeton | 200 | 200 |
+      | `/actuator/prometheus` sans jeton | 200 | 200 |
+      | `/actuator/env` sans jeton | 401 | 401 |
+
+      Et la preuve est **en base**, pas seulement dans les codes de statut : la commande nee du
+      jeton `customer-p12t8` porte `customer_id = customer-p12t8` et `unit_price = 80.00`, soit le
+      prix du catalogue pour SKU-4, **alors que le client en demandait 0,01** ; et `select count(*)
+      from orders where customer_id = 'victime'` rend **0**. Le `status` seul n'aurait rien prouve :
+      §5 a deja coute une conclusion inversee pour une projection trop etroite.
+
+      *Garde-fous, et ce qu'ils ont coute.* `ApiSurfaceAuthenticationTest` derive la liste des
+      routes du **registre des mappings** et exige que chacune refuse un appel sans jeton, sauf une
+      liste nommee — une liste figee ne verrait pas la route ajoutee demain. Il repose sur un fait
+      de Spring Security : la chaine de filtres s'execute **avant** le dispatch, donc un GET non
+      authentifie sur une route POST rend 401 et non 405, ce qui permet de sonder toute la surface
+      avec un seul verbe. `JdbcProductCatalogIT` eprouve le `and active` du SQL contre une **vraie
+      base**, ce qu'un faux en memoire ne peut pas faire. Et un test porte un **vrai jeton signe**,
+      parce que le post-processeur `jwt()` court-circuite le decodeur : sans lui, supprimer le
+      `JwtAuthenticationConverter` ne cassait **aucun** test.
+
+      **11 sabotages, 11 attrapes.** Deux lecons de methode, toutes deux deja consignees ailleurs et
+      repayees ici. Les sabotages 3 et 4, poses dans `common-kafka`, ont d'abord rendu un verdict
+      juste sur une **preuve absente** : le reacteur s'arrete sur le module en echec, order-service
+      est saute, et ses rapports restent ceux du run precedent — relances en ne ciblant que les
+      tests d'order-service, ils donnent **19 echecs sur 25** et 2 sur 25. Et le sabotage du prefixe
+      de role a **corrige une affirmation fausse de CLAUDE.md** : `hasRole("ROLE_admin")` ne cherche
+      pas `ROLE_ROLE_admin` en silence, il fait **echouer le demarrage** sur un `Assert.isTrue`
+      explicite — les 19 echecs sont tous les tests a contexte. Le piege silencieux est le voisin,
+      la revendication lue par le convertisseur, et celui-la n'a fait tomber **qu'un seul test sur
+      28**.
+
+      *Ce que le build complet a ajoute, et qu'aucun test cible n'avait vu.* Deux garde-fous
+      existants ont mordu, tous deux a l'execution du reacteur entier. `JdbcOrderSagaStoreIT`
+      epingle la liste **exacte** des migrations appliquees et a refuse `V106` — c'est son travail,
+      deja exerce par `V103` en P8-T1, et il ne peut se voir qu'en IT puisqu'il part d'une base
+      vierge. Et `SagaEndToEndIT` — le seul appelant de `POST /orders` **dans le build** — est tombe
+      en **401**, franchement : il lance quatre vrais services et poste sans jeton. Corrige en
+      frappant un HS256 en dix lignes de JDK (ce module ne peut pas lire `LAB_SECRET`, de portee
+      paquet) et en amorcant le **prix** de `SKU-E2E-VIDE` a cote de son stock — le stock vit dans
+      la base d'inventory, le prix dans celle d'order, et c'est tout le sujet de la tache. Les deux
+      tests repassent, la compensation comprise. Build complet : **903 tests, 0 echec**, rapports
+      tous frais (32 a 385 s). Piege d'outillage au passage : la tache de fond a rendu **1** alors
+      que Maven rendait `CODE=0`, `tail` ayant bute sur un octet non-UTF-8 du journal — lire le code
+      de sortie de Maven, pas celui du dernier maillon du tube (meme famille que `docker ps | head`).
+
+      *Ce que cette tache ne couvre pas.* Les quatre autres services (`payment`, `inventory`,
+      `shipping`, `analytics`) n'ont **aucune** chaine de filtres : c'est P12-T9. Le CSRF est
+      desactive ici — un jeton `Authorization` n'est jamais joint automatiquement par un navigateur
+      et la session est sans etat —, ce qui ne regle pas P12-T9 pour autant. Et les scripts
+      d'experience des phases 1 a 4 (`p1-t4`, `p1-t5`, `p1-t6`, `p1-t7`, `p11t7`) appellent
+      `POST /orders` sans jeton : ils devront en porter un pour etre rejoues. Rien ne les exerce,
+      donc rien ne le signalera — contrairement a `SagaEndToEndIT`, qui l'a dit des le premier build.
+      Signale, pas reecrit.
+
 - [ ] **P12-T9** Fermer le CSRF sur les endpoints qui écrivent dans Kafka sans authentification.
       *Vérif* : une requête sans l'en-tête convenu est rejetée en 403, et un test le prouve par
       endpoint — un en-tête ajouté à moitié ne casse rien et ne se voit nulle part.

@@ -1,8 +1,8 @@
 package com.formation.eda.order.application;
 
 import com.formation.eda.events.order.OrderChannel;
-import com.formation.eda.events.order.OrderLine;
 import com.formation.eda.order.infrastructure.persistence.OrderEntity;
+import com.formation.eda.order.domain.RequestedLine;
 import com.formation.eda.order.infrastructure.persistence.OrderLineEmbeddable;
 import com.formation.eda.order.infrastructure.persistence.OrderRepository;
 import jakarta.persistence.EntityManager;
@@ -222,7 +222,13 @@ class SingleTransactionIT {
         return JdbcClient.create(dataSource);
     }
 
-    private static List<OrderLine> lines() {
-        return List.of(new OrderLine("SKU-1", 1, new BigDecimal("9.90")));
+    /**
+     * WHY {@code SKU-RARE} depuis P12-T8 : le prix ne vient plus d'ici mais du catalogue, et cet
+     * article y est tarife <b>9,90</b>. Le choix n'est pas anodin — l'assertion d'echelle
+     * monetaire de ce fichier vaut parce que le montant n'est pas rond. Avec {@code SKU-1}, a
+     * 10,00, elle passerait en ne prouvant plus rien.
+     */
+    private static List<RequestedLine> lines() {
+        return List.of(new RequestedLine("SKU-RARE", 1));
     }
 }

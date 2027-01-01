@@ -8,7 +8,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
-import java.math.BigDecimal;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -45,8 +44,10 @@ class PlaceOrderRequestValidationTest {
     }
 
     private static PlaceOrderRequest withSku(String sku) {
-        return new PlaceOrderRequest("cli-1",
-                List.of(new PlaceOrderRequest.Line(sku, 1, new BigDecimal("10.00"))),
+        // Ni customerId ni prix depuis P12-T8 : le premier vient du jeton, le second du
+        // catalogue. Ce test ne porte plus que sur ce que le client a encore le droit de dire.
+        return new PlaceOrderRequest(
+                List.of(new PlaceOrderRequest.Line(sku, 1)),
                 "EUR", null);
     }
 

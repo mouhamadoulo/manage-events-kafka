@@ -50,6 +50,17 @@ spring:
     # A false, la connexion n'est prise qu'au moment de la transaction.
     open-in-view: false
 
+  # P12-T8. WHY cette cle et pas l'annotation : `@JsonIgnoreProperties(ignoreUnknown = false)`
+  # sur le DTO ne rejette RIEN. Elle ne fait que ne pas *supprimer* le controle ; c'est ce
+  # drapeau qui decide, et Spring Boot le laisse a false. Mesure : avec la seule annotation, un
+  # corps portant `"customerId": "quelqu-un-d-autre"` etait accepte en silence et la commande
+  # partait au nom de l'appelant. Les deux champs retires par P12-T8 doivent provoquer une
+  # ERREUR, pas un non-evenement : un client qui croit avoir commande pour un tiers doit
+  # l'apprendre.
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: true
+
   flyway:
     # DEUX emplacements, et ils sont FRERES, jamais imbriques.
     #   shared  vient du jar de common-kafka : processed_event (phase 4) et outbox (phase 5),

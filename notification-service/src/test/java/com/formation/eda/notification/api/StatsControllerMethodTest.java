@@ -9,6 +9,7 @@ import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.web.servlet.MockMvc;
 
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -42,13 +43,13 @@ class StatsControllerMethodTest {
     @Test
     @DisplayName("/stats/reset repond en POST")
     void resetAnswersToPost() throws Exception {
-        mockMvc.perform(post("/stats/reset")).andExpect(status().isOk());
+        mockMvc.perform(post("/stats/reset").with(jwt())).andExpect(status().isOk());
     }
 
     @Test
     @DisplayName("/stats/reset REFUSE le GET : un GET qui mute se declenche par une balise img")
     void resetRefusesGet() throws Exception {
-        mockMvc.perform(get("/stats/reset")).andExpect(status().isMethodNotAllowed());
+        mockMvc.perform(get("/stats/reset").with(jwt())).andExpect(status().isMethodNotAllowed());
     }
 
     @Test
@@ -56,6 +57,6 @@ class StatsControllerMethodTest {
     void statsStaysOnGet() throws Exception {
         // Le pendant du test precedent : la regle est « ce qui mute est en POST », pas « tout passe
         // en POST ». Sans ce test, passer /stats en POST pour « faire pareil » serait invisible.
-        mockMvc.perform(get("/stats")).andExpect(status().isOk());
+        mockMvc.perform(get("/stats").with(jwt())).andExpect(status().isOk());
     }
 }

@@ -4,6 +4,9 @@ import com.formation.eda.order.domain.OrderSummary;
 import com.formation.eda.order.domain.OrderSummaryStore;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -20,19 +23,18 @@ import org.springframework.web.bind.annotation.RestController;
  * l'event store » n'aurait plus rien a garder : il suffirait qu'un champ existe pour qu'il soit a
  * portee de main. La separation de CQRS n'est pas seulement conceptuelle, elle se cable.
  *
- * <p><b>AUCUNE AUTORISATION ICI, ET C'EST UNE DETTE CONNUE.</b> Ce endpoint rend n'importe quelle
- * commande a quiconque en connait l'identifiant, {@code customerId} compris : un IDOR
- * (CWE-639), signale par la revue de securite du commit de P8-T5 et inscrit au perimetre de
- * <b>P12-T8</b>. Il n'est pas corrige ici parce qu'il n'y a <b>aucune identite d'appelant</b> a
- * comparer : filtrer sur un {@code customerId} lu dans un en-tete ou un parametre serait pire que
- * rien — une autorisation que le client choisit lui-meme n'en est pas une, et elle donnerait
- * l'apparence d'un controle. Ce qui limite la portee en attendant : le service est lie au
- * <b>loopback</b> (CLAUDE.md §1), les identifiants sont des UUID, et aucune configuration CORS
- * n'existe, donc une page ne peut pas lire la reponse. Ce qui ne la limite pas : un identifiant
- * fuit par une URL, un log ou un message de DLT, et c'est le mode d'exploitation normal d'un IDOR.
+ * <p><b>L'IDOR est ferme depuis P12-T8</b> (CWE-639, signale par la revue de securite de P8-T5
+ * puis a nouveau par celle de P8-T10) : ce endpoint rendait n'importe quelle commande a quiconque
+ * en connaissait l'identifiant, {@code customerId} compris. Il ne l'etait pas plus tot parce qu'il
+ * n'y avait <b>aucune identite d'appelant</b> a comparer — filtrer sur un {@code customerId} lu
+ * dans un en-tete ou un parametre aurait ete pire que rien, une autorisation que le client choisit
+ * lui-meme n'en etant pas une, et elle aurait donne l'apparence d'un controle. C'est le jeton qui
+ * rend la correction possible, donc elle appartenait a cette tache-la et pas a une autre.
  *
- * <p>Le correctif se glissera sans changer le contrat : le 404 ci-dessous est deja ambigu <b>par
- * conception</b>, donc rendre le meme 404 pour la commande d'autrui ne revelera pas son existence.
+ * <p>Et elle se glisse <b>sans changer le contrat</b>, comme annonce : le 404 ci-dessous est deja
+ * ambigu <b>par conception</b>, donc rendre le <b>meme</b> 404 pour la commande d'autrui ne revele
+ * pas son existence. Un 403 la revelerait — il dirait « cette commande existe, elle n'est pas a
+ * vous », ce qui est exactement l'information qu'un IDOR cherche a obtenir.
  *
  * <p><b>Ce controleur ne lit JAMAIS l'event store</b>, et pas seulement parce qu'il n'en a pas
  * besoin : rejouer une histoire a chaque {@code GET} rendrait le temps de reponse proportionnel a
@@ -71,10 +73,37 @@ public class OrderQueryController {
      * pas n'apparaitra jamais.
      */
     @GetMapping("/{orderId}")
-    public OrderSummaryResponse findOrder(@PathVariable String orderId) {
+    public OrderSummaryResponse findOrder(@PathVariable String orderId,
+                                          @AuthenticationPrincipal Jwt caller) {
+        String callerId = CallerIdentity.customerIdOf(caller);
         OrderSummary summary = summaries.find(orderId)
                 .orElseThrow(() -> new OrderNotProjectedException(orderId));
+
+        // WHY la MEME exception, et non un 403 : voir le javadoc de classe. Le statut est la seule
+        // chose que l'appelant observe, donc c'est lui qui fuit ou ne fuit pas — et « absente » et
+        // « pas a vous » doivent etre indiscernables. Le prix a payer est reel : le detail du
+        // ProblemDetail enonce alors deux causes possibles alors qu'il y en a trois, et c'est
+        // assume. Ne jamais journaliser le rapprochement non plus ; une trace « customer-A a
+        // demande la commande de customer-B » serait le meme aveu, par un autre canal.
+        if (!callerId.equals(summary.customerId())) {
+            throw new OrderNotProjectedException(orderId);
+        }
         return OrderSummaryResponse.from(summary);
+    }
+
+    /**
+     * WHY ce handler est recopie depuis {@link OrderController} : un {@code @ExceptionHandler} est
+     * LOCAL a son controleur, donc le meme type leve par deux controleurs a besoin de deux
+     * handlers. Sans celui-ci, un jeton au sujet inexploitable sortirait d'ici en 500 — et le
+     * 500 serait mis au compte du service alors que la requete est en faute.
+     */
+    @ExceptionHandler(CallerIdentity.MalformedTokenException.class)
+    @ResponseStatus(HttpStatus.FORBIDDEN)
+    public ProblemDetail onMalformedToken(CallerIdentity.MalformedTokenException exception) {
+        ProblemDetail problem = ProblemDetail.forStatus(HttpStatus.FORBIDDEN);
+        problem.setTitle("Jeton inexploitable");
+        problem.setDetail(exception.getMessage());
+        return problem;
     }
 
     /**
