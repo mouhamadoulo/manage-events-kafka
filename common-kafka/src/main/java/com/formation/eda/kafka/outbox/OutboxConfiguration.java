@@ -89,6 +89,25 @@ public class OutboxConfiguration {
         return new OutboxQuarantine(outboxRepository, properties);
     }
 
+    /**
+     * La reprise d'une ligne condamnee, et son endpoint.
+     *
+     * <p>WHY les deux ici plutot que dans chaque service : les quatre services a outbox ont
+     * exactement le meme besoin, et recopier un controleur quatre fois est la facon connue de
+     * n'en corriger que trois. Le bean n'existe donc que la ou {@code OutboxConfiguration} est
+     * importee — order, payment, inventory, shipping —, et pas chez les deux services qui n'ont
+     * pas d'outbox a eux.
+     */
+    @Bean
+    OutboxRequeueService outboxRequeueService(OutboxRepository outboxRepository) {
+        return new OutboxRequeueService(outboxRepository);
+    }
+
+    @Bean
+    OutboxAdminController outboxAdminController(OutboxRequeueService outboxRequeueService) {
+        return new OutboxAdminController(outboxRequeueService);
+    }
+
     @Bean
     OutboxPublisher outboxPublisher(OutboxRepository outboxRepository,
                                     OutboxRowPublisher outboxRowPublisher,

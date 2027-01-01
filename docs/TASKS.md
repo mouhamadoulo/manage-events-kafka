@@ -3801,6 +3801,42 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       n'existe dans le code (`grep` sur `quarantined_at = null` : aucun site), alors que
       `/admin/dlt/replay` existe pour la DLT. Une ligne condamnee ne se recupere donc que par un
       `update` manuel sur la base — ce qui va pour un poste de developpement, pas pour le reste.
+
+      **Lacune traitee le 2027-01-01 — `/admin/outbox`, le jumeau de `/admin/dlt` cote outbox.**
+      Deux routes : `GET /admin/outbox/quarantined` pour **regarder** avant d'agir, et
+      `POST /admin/outbox/requeue` pour reprendre une ligne. Declarees dans `OutboxConfiguration`,
+      donc presentes dans les **quatre** services a outbox et nulle part ailleurs — recopier un
+      controleur quatre fois est la facon connue de n'en corriger que trois.
+      *Ce n'est pas une file d'attente*, et les **refus** sont le contenu du service : defaire une
+      quarantaine republie un evenement metier. Quatre refus, dont le dernier justifie le service a
+      lui seul — une ligne dont la sequence est retombee **sous la marque de progres** de son
+      agregat serait re-condamnee au tour suivant, en 500 ms, par le garde-fou de
+      `OutboxPublisher` : la reprendre donnerait a l'operateur une quarantaine qui « revient toute
+      seule ». Ce controle se derive du **fait** (la marque), jamais du texte de `last_error` —
+      une reprise ne doit pas dependre d'une chaine qu'un reformulage casserait.
+      *Trois choix a expliquer.* `attempts` repart de **zero** : le budget mesure une duree de
+      panne (P11-T7), le laisser a son plafond ferait re-condamner la ligne au premier echec, y
+      compris transitoire. `last_error` est **efface** — une ligne de nouveau en attente qui porte
+      une erreur ne se lit pas — mais la cause survit dans le rapport **et** dans un `WARN`, parce
+      que republier des evenements est une action d'operateur. Et les codes de retour sont du
+      contenu : **409** et non 400 pour un refus, la requete etant bien formee et l'**etat** seul
+      l'interdisant ; confondre les deux ferait chercher l'erreur dans l'appel.
+      *Verif* : **9 tests unitaires + 1 d'integration** ecrits avant le code, rouge franc d'abord ;
+      **7 sabotages -> 7 attrapes**, rapports FRAIS, temoins et controles finaux verts. Deux ont
+      demande une seconde passe, et c'est la partie instructive : ajouter un champ a la vue ne
+      **compilait pas**, donc le premier verdict reposait sur un rapport **perime** (cinquieme
+      route vers ce piege) ; et le garde SQL `and published_at is null` n'etait couvert par rien,
+      le service refusant **avant** d'y arriver — il a fallu l'eprouver par un appel direct au
+      depot. Sur le service reel, les cinq cas : `200` puis publication effective (`attempts` a 0,
+      quarantaine levee, erreur effacee), `409 « deja publiee »`, `404`, `400 « id est
+      obligatoire »`, et `409` nommant les deux chiffres de la marque.
+      *Une maladresse, et ce qu'elle a prouve* : la ligne de demonstration portait un payload
+      **recopie** d'une vraie commande, donc la reprise a republie un `OrderPlaced` reel. Rien n'a
+      bouge — `decided_at` du paiement est reste au 30/12 : le `on conflict (order_id) do nothing`
+      a refuse l'autorisation tardive, exactement comme la memoire d'annulation le promet.
+      *Limite assumee* : aucune authentification, comme `/admin/dlt/replay`. Ce endpoint republie
+      des evenements metier sur simple appel, et sa seule protection est le bind loopback de §1.
+      **P12-T8** porte ce sujet.
 - [ ] **P12-T6** Multi-broker (3 nœuds KRaft), `replication.factor=3`, `min.insync.replicas=2`.
       *Vérif* : tuer un broker, le cluster reste disponible.
 - [ ] **P12-T7** `docs/patterns/12-prod-readiness.md`.

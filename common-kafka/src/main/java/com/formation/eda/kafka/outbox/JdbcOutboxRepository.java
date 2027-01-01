@@ -144,6 +144,40 @@ public class JdbcOutboxRepository implements OutboxRepository {
     // mettrait son agregat entier de cote (le `not exists` de PENDING_CANDIDATES) pour un
     // evenement qui a pourtant atteint le broker : le pire des deux mondes, un arret complet
     // sans qu'il manque quoi que ce soit. Le where rend l'instruction sans effet dans ce cas.
+    // Les trois requetes de la REPRISE (OutboxRequeueService). Le payload est exclu a dessein :
+    // ces lignes partent dans une reponse HTTP, et le payload d'un evenement metier porte un
+    // client, des articles et un montant.
+    private static final String ROW_STATE = """
+            select id, aggregate_id, aggregate_sequence, event_type, attempts, last_error,
+                   quarantined_at, published_at
+            from outbox
+            where id = ?
+            """;
+
+    private static final String QUARANTINED_ROWS = """
+            select id, aggregate_id, aggregate_sequence, event_type, attempts, last_error,
+                   quarantined_at, published_at
+            from outbox
+            where quarantined_at is not null
+            order by quarantined_at
+            limit ?
+            """;
+
+    // Les memes conditions que celles que le service a verifiees : entre sa lecture et cette
+    // mise a jour, le publisher a pu publier la ligne ou un autre operateur la reprendre. Sans
+    // elles, la reprise annoncerait un succes en n'ayant rien fait — ou rouvrirait une ligne
+    // deja partie. Zero ligne touchee est donc une reponse, pas une anomalie.
+    private static final String REQUEUE = """
+            update outbox
+               set quarantined_at = null,
+                   last_error = null,
+                   attempts = 0,
+                   next_attempt_at = null
+             where id = ?
+               and quarantined_at is not null
+               and published_at is null
+            """;
+
     private static final String QUARANTINE = """
             update outbox
                set attempts = attempts + 1,
@@ -272,6 +306,40 @@ public class JdbcOutboxRepository implements OutboxRepository {
     @Override
     public long quarantinedCount() {
         return jdbcClient.sql(QUARANTINED_COUNT).query(Long.class).single();
+    }
+
+    // WHY un mapper explicite plutot que query(OutboxRowState.class) : la conversion d'un
+    // timestamptz vers Instant par convention ne leve qu'a l'EXECUTION, et seulement sur la
+    // premiere ligne lue — donc jamais dans un test qui n'en lit aucune. getTimestamp rend null
+    // pour une colonne nulle, et les deux dates le sont dans le cas normal.
+    private static final org.springframework.jdbc.core.RowMapper<OutboxRowState> ROW_STATE_MAPPER =
+            (rs, numero) -> new OutboxRowState(
+                    rs.getLong("id"),
+                    rs.getString("aggregate_id"),
+                    rs.getLong("aggregate_sequence"),
+                    rs.getString("event_type"),
+                    rs.getInt("attempts"),
+                    rs.getString("last_error"),
+                    instant(rs.getTimestamp("quarantined_at")),
+                    instant(rs.getTimestamp("published_at")));
+
+    private static java.time.Instant instant(java.sql.Timestamp valeur) {
+        return valeur == null ? null : valeur.toInstant();
+    }
+
+    @Override
+    public java.util.Optional<OutboxRowState> rowState(long id) {
+        return jdbcClient.sql(ROW_STATE).param(id).query(ROW_STATE_MAPPER).optional();
+    }
+
+    @Override
+    public List<OutboxRowState> quarantinedRows(int limit) {
+        return jdbcClient.sql(QUARANTINED_ROWS).param(limit).query(ROW_STATE_MAPPER).list();
+    }
+
+    @Override
+    public boolean requeue(long id) {
+        return jdbcClient.sql(REQUEUE).param(id).update() == 1;
     }
 
     @Override

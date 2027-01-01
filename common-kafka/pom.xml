@@ -99,6 +99,15 @@
           NoClassDefFoundError pour tout service qui importerait KafkaHealthConfiguration sans
           actuator — exactement l'argument de micrometer-core ci-dessus.
         -->
+        <!-- optional : seuls les services qui importent OutboxConfiguration ont besoin du web,
+             et une dependance optionnelle n'est pas transitive — analytics-service, qui ne
+             l'importe pas, ne la recoit donc pas d'ici. Elle sert au seul OutboxAdminController,
+             dont le bean n'est declare que par cette configuration. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+            <optional>true</optional>
+        </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-actuator</artifactId>

@@ -6,6 +6,8 @@ import com.formation.eda.events.order.OrderLine;
 import com.formation.eda.events.order.OrderPlaced;
 import com.formation.eda.kafka.json.SchemaCatalog;
 import com.formation.eda.kafka.outbox.OutboxPublisher;
+import com.formation.eda.kafka.outbox.OutboxRequeueService;
+import com.formation.eda.kafka.outbox.OutboxRowState;
 import com.formation.eda.kafka.outbox.OutboxWriter;
 import io.confluent.kafka.schemaregistry.client.SchemaRegistryClient;
 import io.confluent.kafka.schemaregistry.testutil.MockSchemaRegistry;
@@ -98,6 +100,12 @@ class OutboxPublisherIT {
 
     @Autowired
     private TransactionTemplate transactions;
+
+    @Autowired
+    private com.formation.eda.kafka.outbox.OutboxRequeueService requeueService;
+
+    @Autowired
+    private com.formation.eda.kafka.outbox.OutboxRepository outboxRepository;
 
     @Autowired
     private EmbeddedKafkaBroker broker;
@@ -242,6 +250,54 @@ class OutboxPublisherIT {
         assertThat(sequencesPendingOf("aaa-bloque"))
                 .as("et l'agregat bloque doit le rester : son ordre passe avant le debit")
                 .hasSize(101);
+    }
+
+    @Test
+    @DisplayName("une ligne condamnee se reprend, et une ligne publiee ne se rouvre jamais")
+    void aQuarantinedRowCanBeRequeuedAndAPublishedOneCannot() {
+        // Le SQL de la reprise, contre une vraie base : ce qui ne se voit pas dans un double est
+        // que l'update porte les MEMES conditions que les controles du service. Sans elles, une
+        // ligne publiee entre la lecture et l'ecriture serait rouverte, et son evenement partirait
+        // deux fois.
+        writeRaw("order-requeue", 1);
+        Long id = jdbc().sql("select id from outbox where aggregate_id = 'order-requeue'")
+                .query(Long.class).single();
+        jdbc().sql("update outbox set quarantined_at = clock_timestamp(), attempts = 10, "
+                        + "last_error = 'panne simulee' where id = ?")
+                .param(id).update();
+
+        assertThat(requeueService.quarantined(10)).extracting(OutboxRowState::id).contains(id);
+
+        OutboxRequeueService.RequeueReport rapport = requeueService.requeue(id);
+
+        assertThat(rapport.requeued()).isTrue();
+        assertThat(rapport.previousError()).isEqualTo("panne simulee");
+        assertThat(jdbc().sql("select attempts from outbox where id = ?").param(id)
+                .query(Integer.class).single())
+                .as("le budget de tentatives mesure une duree de panne : il repart de zero")
+                .isZero();
+        assertThat(requeueService.quarantined(10)).extracting(OutboxRowState::id)
+                .doesNotContain(id);
+
+        // Et elle repart vraiment : la reprise n'a de sens que si le publisher la reprend.
+        publisher.publishPending();
+        assertThat(sequencesPendingOf("order-requeue")).isEmpty();
+
+        // Publiee, puis condamnee a la main : l'update doit refuser de la rouvrir.
+        jdbc().sql("update outbox set quarantined_at = clock_timestamp() where id = ?")
+                .param(id).update();
+        assertThat(requeueService.requeue(id).outcome())
+                .isEqualTo(OutboxRequeueService.Outcome.CONFLICT);
+        // Et le garde SQL pour lui-meme : le service refuse AVANT d'y arriver, donc sans cet
+        // appel direct, `and published_at is null` ne serait couvert par rien. C'est la seule
+        // protection qui reste si la ligne est publiee entre la lecture du service et son update.
+        assertThat(outboxRepository.requeue(id))
+                .as("l'update doit refuser une ligne publiee, meme appele directement")
+                .isFalse();
+        assertThat(jdbc().sql("select quarantined_at is not null from outbox where id = ?")
+                .param(id).query(Boolean.class).single())
+                .as("rien ne doit avoir bouge sur une ligne deja publiee")
+                .isTrue();
     }
 
     private Long progressOf(String aggregateId) {
