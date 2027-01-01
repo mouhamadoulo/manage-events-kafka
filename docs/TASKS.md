@@ -4259,7 +4259,7 @@ Objectif : ce qui séparerait ce labo d'un vrai déploiement.
       serait ici un angle mort. On concatene l'aiguille, et la sonde reste stricte.
 
       **Seconde revue de securite, sur le commit du secret par poste : deux constats, deux
-      traites.** (1) *La remontee jusqu'a un `.git` ne trouve pas « le depot », elle trouve UN
+      traites** ([`6973f95`](../../../commit/6973f95)). (1) *La remontee jusqu'a un `.git` ne trouve pas « le depot », elle trouve UN
       depot.* Un repertoire personnel versionne est un ancetre porteur de `.git`, et une resolution
       lancee hors du projet s'y serait arretee en designant un chemin plausible, ailleurs — deux
       services partis de deux repertoires auraient alors signe avec deux cles, pour un **401 sur un
